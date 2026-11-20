@@ -12,6 +12,10 @@ import {
   GoogleOAuthService,
   StoredGoogleServiceCredentials,
   OperatorRightsDeclaration,
+  BulkBatch,
+  BulkQueueItem,
+  BulkBatchStatus,
+  BulkQueueItemStatus,
 } from '@/types';
 import {
   createInitialMonitoredProfiles,
@@ -78,6 +82,8 @@ class DataStore {
   oauthStates: Map<string, OAuthStateRecord> = new Map();
   recordedReels: Set<string> = new Set();
   rightsDeclaration: OperatorRightsDeclaration | null = null;
+  bulkBatches: BulkBatch[] = [];
+  bulkQueueItems: BulkQueueItem[] = [];
 
   reset() {
     this.profiles = createInitialMonitoredProfiles();
@@ -91,6 +97,8 @@ class DataStore {
     this.oauthStates.clear();
     this.recordedReels.clear();
     this.rightsDeclaration = null;
+    this.bulkBatches = [];
+    this.bulkQueueItems = [];
   }
 }
 
@@ -945,6 +953,8 @@ export class Repository {
       youtube_title: r.youtube_title ?? null,
       youtube_description: r.youtube_description ?? null,
       youtube_tags_json: r.youtube_tags_json ?? null,
+      bulk_batch_id: r.bulk_batch_id ?? null,
+      bulk_item_id: r.bulk_item_id ?? null,
       created_at: r.created_at,
       updated_at: r.updated_at,
     };
@@ -1233,7 +1243,7 @@ export class Repository {
   static async addUploadJob(job: Partial<UploadJob>): Promise<UploadJob> {
     const now = new Date().toISOString();
     const newJob: UploadJob = {
-      id: crypto.randomUUID(),
+      id: job.id || crypto.randomUUID(),
       reel_id: job.reel_id || `reel_${Date.now()}`,
       instagram_account_id: job.instagram_account_id || '',
       account_username: job.account_username || 'creator',
@@ -2459,5 +2469,631 @@ export class Repository {
     );
 
     return record;
+  }
+
+  // =========================================================================
+  // Bulk Reel URL Submission and Sequential Processing Queue Methods
+  // =========================================================================
+
+  private static mapRowToBulkBatch(r: any): BulkBatch {
+    return {
+      id: r.id,
+      name: r.name || null,
+      total_count: Number(r.total_count || 0),
+      valid_count: Number(r.valid_count || 0),
+      invalid_count: Number(r.invalid_count || 0),
+      pending_count: Number(r.pending_count || 0),
+      processing_count: Number(r.processing_count || 0),
+      completed_count: Number(r.completed_count || 0),
+      failed_count: Number(r.failed_count || 0),
+      skipped_count: Number(r.skipped_count || 0),
+      status: r.status as BulkBatchStatus,
+      is_paused: Boolean(r.is_paused),
+      created_at: r.created_at,
+      updated_at: r.updated_at,
+    };
+  }
+
+  private static mapRowToBulkQueueItem(r: any): BulkQueueItem {
+    return {
+      id: r.id,
+      batch_id: r.batch_id,
+      position: Number(r.position),
+      original_url: r.original_url,
+      shortcode: r.shortcode,
+      job_id: r.job_id || null,
+      status: r.status as BulkQueueItemStatus,
+      lease_token: r.lease_token || null,
+      lease_expires_at: r.lease_expires_at ? Number(r.lease_expires_at) : null,
+      attempts: Number(r.attempts || 0),
+      max_attempts: Number(r.max_attempts || 3),
+      error_details: r.error_details || null,
+      result_summary: r.result_summary || null,
+      started_at: r.started_at || null,
+      completed_at: r.completed_at || null,
+      created_at: r.created_at,
+      updated_at: r.updated_at,
+    };
+  }
+
+  static async createBulkBatch(data: {
+    id?: string;
+    name?: string;
+    totalCount: number;
+    validCount: number;
+    invalidCount: number;
+  }): Promise<BulkBatch> {
+    const id = data.id || crypto.randomUUID();
+    const now = new Date().toISOString();
+    const batch: BulkBatch = {
+      id,
+      name: data.name || `Batch ${new Date().toLocaleString()}`,
+      total_count: data.totalCount,
+      valid_count: data.validCount,
+      invalid_count: data.invalidCount,
+      pending_count: data.validCount,
+      processing_count: 0,
+      completed_count: 0,
+      failed_count: 0,
+      skipped_count: 0,
+      status: data.validCount > 0 ? 'PENDING' : 'FAILED',
+      is_paused: false,
+      created_at: now,
+      updated_at: now,
+    };
+
+    const d1 = getD1Database();
+    if (d1) {
+      await d1
+        .prepare(`
+          INSERT INTO bulk_batches (
+            id, name, total_count, valid_count, invalid_count, pending_count,
+            processing_count, completed_count, failed_count, skipped_count,
+            status, is_paused, created_at, updated_at
+          ) VALUES (?, ?, ?, ?, ?, ?, 0, 0, 0, 0, ?, 0, ?, ?)
+        `)
+        .bind(
+          batch.id,
+          batch.name,
+          batch.total_count,
+          batch.valid_count,
+          batch.invalid_count,
+          batch.pending_count,
+          batch.status,
+          now,
+          now
+        )
+        .run();
+    } else {
+      store.bulkBatches.unshift(batch);
+    }
+
+    return batch;
+  }
+
+  static async getBulkBatchById(batchId: string): Promise<BulkBatch | null> {
+    const d1 = getD1Database();
+    if (d1) {
+      const r = await d1
+        .prepare('SELECT * FROM bulk_batches WHERE id = ? LIMIT 1')
+        .bind(batchId)
+        .first<any>();
+      if (!r) return null;
+      return this.mapRowToBulkBatch(r);
+    }
+    return store.bulkBatches.find((b) => b.id === batchId) || null;
+  }
+
+  static async getLatestBulkBatch(): Promise<BulkBatch | null> {
+    const d1 = getD1Database();
+    if (d1) {
+      const r = await d1
+        .prepare('SELECT * FROM bulk_batches ORDER BY created_at DESC LIMIT 1')
+        .first<any>();
+      if (!r) return null;
+      return this.mapRowToBulkBatch(r);
+    }
+    return store.bulkBatches[0] || null;
+  }
+
+  static async updateBulkBatch(
+    batchId: string,
+    updates: Partial<BulkBatch>
+  ): Promise<BulkBatch | null> {
+    const existing = await this.getBulkBatchById(batchId);
+    if (!existing) return null;
+
+    const now = new Date().toISOString();
+    const updated: BulkBatch = {
+      ...existing,
+      ...updates,
+      updated_at: now,
+    };
+
+    const d1 = getD1Database();
+    if (d1) {
+      await d1
+        .prepare(`
+          UPDATE bulk_batches
+          SET name = ?, total_count = ?, valid_count = ?, invalid_count = ?,
+              pending_count = ?, processing_count = ?, completed_count = ?,
+              failed_count = ?, skipped_count = ?, status = ?, is_paused = ?,
+              updated_at = ?
+          WHERE id = ?
+        `)
+        .bind(
+          updated.name,
+          updated.total_count,
+          updated.valid_count,
+          updated.invalid_count,
+          updated.pending_count,
+          updated.processing_count,
+          updated.completed_count,
+          updated.failed_count,
+          updated.skipped_count,
+          updated.status,
+          updated.is_paused ? 1 : 0,
+          now,
+          batchId
+        )
+        .run();
+    } else {
+      const idx = store.bulkBatches.findIndex((b) => b.id === batchId);
+      if (idx !== -1) {
+        store.bulkBatches[idx] = updated;
+      }
+    }
+
+    return updated;
+  }
+
+  static async addBulkQueueItems(
+    items: Array<{
+      batchId: string;
+      position: number;
+      originalUrl: string;
+      shortcode: string;
+    }>
+  ): Promise<BulkQueueItem[]> {
+    if (items.length === 0) return [];
+    const now = new Date().toISOString();
+    const createdItems: BulkQueueItem[] = [];
+
+    const d1 = getD1Database();
+    for (const item of items) {
+      const queueItem: BulkQueueItem = {
+        id: crypto.randomUUID(),
+        batch_id: item.batchId,
+        position: item.position,
+        original_url: item.originalUrl,
+        shortcode: item.shortcode,
+        job_id: null,
+        status: 'PENDING',
+        lease_token: null,
+        lease_expires_at: null,
+        attempts: 0,
+        max_attempts: 3,
+        error_details: null,
+        result_summary: null,
+        started_at: null,
+        completed_at: null,
+        created_at: now,
+        updated_at: now,
+      };
+
+      if (d1) {
+        await d1
+          .prepare(`
+            INSERT INTO bulk_queue_items (
+              id, batch_id, position, original_url, shortcode, job_id,
+              status, lease_token, lease_expires_at, attempts, max_attempts,
+              error_details, result_summary, started_at, completed_at,
+              created_at, updated_at
+            ) VALUES (?, ?, ?, ?, ?, NULL, 'PENDING', NULL, NULL, 0, 3, NULL, NULL, NULL, NULL, ?, ?)
+          `)
+          .bind(
+            queueItem.id,
+            queueItem.batch_id,
+            queueItem.position,
+            queueItem.original_url,
+            queueItem.shortcode,
+            now,
+            now
+          )
+          .run();
+      } else {
+        store.bulkQueueItems.push(queueItem);
+      }
+
+      createdItems.push(queueItem);
+    }
+
+    return createdItems;
+  }
+
+  static async getBulkQueueItems(batchId: string): Promise<BulkQueueItem[]> {
+    const d1 = getD1Database();
+    if (d1) {
+      const res = await d1
+        .prepare('SELECT * FROM bulk_queue_items WHERE batch_id = ? ORDER BY position ASC')
+        .bind(batchId)
+        .all<any>();
+      return (res.results || []).map((r) => this.mapRowToBulkQueueItem(r));
+    }
+    return store.bulkQueueItems
+      .filter((i) => i.batch_id === batchId)
+      .sort((a, b) => a.position - b.position);
+  }
+
+  static async getBulkQueueItemById(itemId: string): Promise<BulkQueueItem | null> {
+    const d1 = getD1Database();
+    if (d1) {
+      const r = await d1
+        .prepare('SELECT * FROM bulk_queue_items WHERE id = ? LIMIT 1')
+        .bind(itemId)
+        .first<any>();
+      if (!r) return null;
+      return this.mapRowToBulkQueueItem(r);
+    }
+    return store.bulkQueueItems.find((i) => i.id === itemId) || null;
+  }
+
+  static async updateBulkQueueItem(
+    itemId: string,
+    updates: Partial<BulkQueueItem>
+  ): Promise<BulkQueueItem | null> {
+    const existing = await this.getBulkQueueItemById(itemId);
+    if (!existing) return null;
+
+    const now = new Date().toISOString();
+    const updated: BulkQueueItem = {
+      ...existing,
+      ...updates,
+      updated_at: now,
+    };
+
+    const d1 = getD1Database();
+    if (d1) {
+      await d1
+        .prepare(`
+          UPDATE bulk_queue_items
+          SET job_id = ?, status = ?, lease_token = ?, lease_expires_at = ?,
+              attempts = ?, error_details = ?, result_summary = ?,
+              started_at = ?, completed_at = ?, updated_at = ?
+          WHERE id = ?
+        `)
+        .bind(
+          updated.job_id,
+          updated.status,
+          updated.lease_token,
+          updated.lease_expires_at,
+          updated.attempts,
+          updated.error_details,
+          updated.result_summary,
+          updated.started_at,
+          updated.completed_at,
+          now,
+          itemId
+        )
+        .run();
+    } else {
+      const idx = store.bulkQueueItems.findIndex((i) => i.id === itemId);
+      if (idx !== -1) {
+        store.bulkQueueItems[idx] = updated;
+      }
+    }
+
+    return updated;
+  }
+
+  static async getActiveProcessingQueueItem(): Promise<BulkQueueItem | null> {
+    const d1 = getD1Database();
+    if (d1) {
+      const r = await d1
+        .prepare(`
+          SELECT * FROM bulk_queue_items
+          WHERE status = 'PROCESSING'
+          ORDER BY batch_id, position ASC
+          LIMIT 1
+        `)
+        .first<any>();
+      if (!r) return null;
+      return this.mapRowToBulkQueueItem(r);
+    }
+    return (
+      store.bulkQueueItems
+        .filter((i) => i.status === 'PROCESSING')
+        .sort((a, b) => a.position - b.position)[0] || null
+    );
+  }
+
+  static async recalculateBatchCounts(batchId: string): Promise<BulkBatch | null> {
+    const items = await this.getBulkQueueItems(batchId);
+    let pending = 0;
+    let processing = 0;
+    let completed = 0;
+    let failed = 0;
+    let skipped = 0;
+
+    for (const item of items) {
+      if (item.status === 'PENDING') pending++;
+      else if (item.status === 'PROCESSING') processing++;
+      else if (item.status === 'COMPLETED') completed++;
+      else if (item.status === 'FAILED') failed++;
+      else if (item.status === 'SKIPPED') skipped++;
+    }
+
+    const batch = await this.getBulkBatchById(batchId);
+    if (!batch) return null;
+
+    let newStatus = batch.status;
+    if (batch.is_paused) {
+      newStatus = 'PAUSED';
+    } else if (processing > 0) {
+      newStatus = 'PROCESSING';
+    } else if (pending > 0) {
+      newStatus = batch.status === 'PROCESSING' ? 'PROCESSING' : 'PENDING';
+    } else if (items.length > 0) {
+      if (failed > 0 && completed === 0) {
+        newStatus = 'FAILED';
+      } else {
+        newStatus = 'COMPLETED';
+      }
+    }
+
+    return this.updateBulkBatch(batchId, {
+      pending_count: pending,
+      processing_count: processing,
+      completed_count: completed,
+      failed_count: failed,
+      skipped_count: skipped,
+      status: newStatus,
+    });
+  }
+
+  static async claimNextPendingQueueItem(
+    leaseMs = 180_000
+  ): Promise<{ item: BulkQueueItem | null; reason?: string }> {
+    const latestBatch = await this.getLatestBulkBatch();
+    if (!latestBatch) {
+      return { item: null, reason: 'NO_BATCH' };
+    }
+
+    if (latestBatch.is_paused) {
+      return { item: null, reason: 'QUEUE_PAUSED' };
+    }
+
+    // Step A: Check if an item is already actively processing
+    const activeItem = await this.getActiveProcessingQueueItem();
+    if (activeItem) {
+      const nowMs = Date.now();
+      const leaseExpired = !activeItem.lease_expires_at || activeItem.lease_expires_at <= nowMs;
+
+      if (activeItem.job_id) {
+        const job = await this.getUploadJobById(activeItem.job_id);
+        if (job) {
+          if (job.status === 'COMPLETED') {
+            await this.updateBulkQueueItem(activeItem.id, {
+              status: 'COMPLETED',
+              result_summary: `YouTube: ${job.youtube_video_id || 'Completed'}`,
+              completed_at: new Date().toISOString(),
+              lease_token: null,
+              lease_expires_at: null,
+            });
+            await this.recalculateBatchCounts(activeItem.batch_id);
+          } else if (job.status === 'FAILED') {
+            await this.updateBulkQueueItem(activeItem.id, {
+              status: 'FAILED',
+              error_details: job.error_details || 'Job execution failed',
+              completed_at: new Date().toISOString(),
+              lease_token: null,
+              lease_expires_at: null,
+            });
+            await this.recalculateBatchCounts(activeItem.batch_id);
+          } else if (!leaseExpired) {
+            return { item: activeItem, reason: 'ITEM_ALREADY_PROCESSING' };
+          } else {
+            const jobUpdatedMs = job.updated_at ? new Date(job.updated_at).getTime() : 0;
+            const STALE_JOB_THRESHOLD_MS = 300_000;
+            if (nowMs - jobUpdatedMs > STALE_JOB_THRESHOLD_MS) {
+              await this.updateBulkQueueItem(activeItem.id, {
+                status: 'FAILED',
+                error_details: 'Processing lease expired and job stalled without completion.',
+                completed_at: new Date().toISOString(),
+                lease_token: null,
+                lease_expires_at: null,
+              });
+              await this.recalculateBatchCounts(activeItem.batch_id);
+            } else {
+              const newLeaseExpires = nowMs + leaseMs;
+              const renewed = await this.updateBulkQueueItem(activeItem.id, {
+                lease_expires_at: newLeaseExpires,
+              });
+              return { item: renewed, reason: 'ITEM_ALREADY_PROCESSING' };
+            }
+          }
+        }
+      } else {
+        if (!leaseExpired) {
+          return { item: activeItem, reason: 'ITEM_ALREADY_PROCESSING' };
+        } else {
+          if (activeItem.attempts >= activeItem.max_attempts) {
+            await this.updateBulkQueueItem(activeItem.id, {
+              status: 'FAILED',
+              error_details: 'Initial dispatch timed out before job creation.',
+              completed_at: new Date().toISOString(),
+              lease_token: null,
+              lease_expires_at: null,
+            });
+            await this.recalculateBatchCounts(activeItem.batch_id);
+          } else {
+            await this.updateBulkQueueItem(activeItem.id, {
+              status: 'PENDING',
+              lease_token: null,
+              lease_expires_at: null,
+            });
+          }
+        }
+      }
+    }
+
+    // Step B: Atomically claim next pending item in submission order
+    const nowIso = new Date().toISOString();
+    const leaseToken = crypto.randomUUID();
+    const leaseExpiresAt = Date.now() + leaseMs;
+
+    const d1 = getD1Database();
+    if (d1) {
+      const nextPending = await d1
+        .prepare(`
+          SELECT * FROM bulk_queue_items
+          WHERE status = 'PENDING'
+          ORDER BY batch_id, position ASC
+          LIMIT 1
+        `)
+        .first<any>();
+
+      if (!nextPending) {
+        return { item: null, reason: 'NO_PENDING_ITEMS' };
+      }
+
+      const claimResult = await d1
+        .prepare(`
+          UPDATE bulk_queue_items
+          SET status = 'PROCESSING',
+              lease_token = ?,
+              lease_expires_at = ?,
+              attempts = attempts + 1,
+              started_at = ?,
+              updated_at = ?
+          WHERE id = ? AND status = 'PENDING'
+        `)
+        .bind(leaseToken, leaseExpiresAt, nowIso, nowIso, nextPending.id)
+        .run();
+
+      const changes = claimResult.meta?.changes ?? 0;
+      if (changes === 0) {
+        return { item: null, reason: 'RACE_LOST' };
+      }
+
+      await d1
+        .prepare("UPDATE bulk_batches SET status = 'PROCESSING', updated_at = ? WHERE id = ?")
+        .bind(nowIso, nextPending.batch_id)
+        .run();
+
+      const claimed = await this.getBulkQueueItemById(nextPending.id);
+      return { item: claimed };
+    } else {
+      const pendingItems = store.bulkQueueItems
+        .filter((i) => i.status === 'PENDING')
+        .sort((a, b) => a.position - b.position);
+
+      if (pendingItems.length === 0) {
+        return { item: null, reason: 'NO_PENDING_ITEMS' };
+      }
+
+      const candidate = pendingItems[0];
+      candidate.status = 'PROCESSING';
+      candidate.lease_token = leaseToken;
+      candidate.lease_expires_at = leaseExpiresAt;
+      candidate.attempts += 1;
+      candidate.started_at = nowIso;
+      candidate.updated_at = nowIso;
+
+      const batch = store.bulkBatches.find((b) => b.id === candidate.batch_id);
+      if (batch) {
+        batch.status = 'PROCESSING';
+        batch.updated_at = nowIso;
+      }
+
+      return { item: { ...candidate } };
+    }
+  }
+
+  static async pauseBulkQueue(batchId?: string): Promise<boolean> {
+    const now = new Date().toISOString();
+    const d1 = getD1Database();
+    if (d1) {
+      if (batchId) {
+        await d1
+          .prepare("UPDATE bulk_batches SET is_paused = 1, status = 'PAUSED', updated_at = ? WHERE id = ?")
+          .bind(now, batchId)
+          .run();
+      } else {
+        await d1
+          .prepare("UPDATE bulk_batches SET is_paused = 1, status = 'PAUSED', updated_at = ?")
+          .bind(now)
+          .run();
+      }
+      return true;
+    } else {
+      for (const b of store.bulkBatches) {
+        if (!batchId || b.id === batchId) {
+          b.is_paused = true;
+          b.status = 'PAUSED';
+          b.updated_at = now;
+        }
+      }
+      return true;
+    }
+  }
+
+  static async resumeBulkQueue(batchId?: string): Promise<boolean> {
+    const now = new Date().toISOString();
+    const d1 = getD1Database();
+    if (d1) {
+      if (batchId) {
+        await d1
+          .prepare("UPDATE bulk_batches SET is_paused = 0, status = 'PROCESSING', updated_at = ? WHERE id = ?")
+          .bind(now, batchId)
+          .run();
+      } else {
+        await d1
+          .prepare("UPDATE bulk_batches SET is_paused = 0, status = 'PROCESSING', updated_at = ?")
+          .bind(now)
+          .run();
+      }
+      return true;
+    } else {
+      for (const b of store.bulkBatches) {
+        if (!batchId || b.id === batchId) {
+          b.is_paused = false;
+          b.status = 'PROCESSING';
+          b.updated_at = now;
+        }
+      }
+      return true;
+    }
+  }
+
+  static async clearPendingQueueItems(batchId?: string): Promise<number> {
+    const now = new Date().toISOString();
+    const d1 = getD1Database();
+    if (d1) {
+      const sql = batchId
+        ? "UPDATE bulk_queue_items SET status = 'SKIPPED', error_details = 'Cancelled by user', updated_at = ? WHERE batch_id = ? AND status = 'PENDING'"
+        : "UPDATE bulk_queue_items SET status = 'SKIPPED', error_details = 'Cancelled by user', updated_at = ? WHERE status = 'PENDING'";
+      const stmt = batchId ? d1.prepare(sql).bind(now, batchId) : d1.prepare(sql).bind(now);
+      const res = await stmt.run();
+      const changed = res.meta?.changes ?? 0;
+      if (batchId) {
+        await this.recalculateBatchCounts(batchId);
+      }
+      return changed;
+    } else {
+      let count = 0;
+      for (const i of store.bulkQueueItems) {
+        if ((!batchId || i.batch_id === batchId) && i.status === 'PENDING') {
+          i.status = 'SKIPPED';
+          i.error_details = 'Cancelled by user';
+          i.updated_at = now;
+          count++;
+        }
+      }
+      if (batchId) {
+        await this.recalculateBatchCounts(batchId);
+      }
+      return count;
+    }
   }
 }

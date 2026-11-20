@@ -7,6 +7,7 @@ import { TopHeader } from '@/components/layout/TopHeader';
 import { MetricsGrid } from '@/components/dashboard/MetricsGrid';
 import { ActiveSourceCard } from '@/components/dashboard/ActiveSourceCard';
 import { QuickControls } from '@/components/dashboard/QuickControls';
+import { BulkQueueSection } from '@/components/dashboard/BulkQueueSection';
 import { RecentActivityFeed } from '@/components/dashboard/RecentActivityFeed';
 import { fetchJsonWithTimeout } from '@/lib/apiClient';
 import {
@@ -180,6 +181,9 @@ export default function DashboardPage() {
           onUpdate={fetchData}
           onNotice={setNotice}
         />
+
+        {/* 3b. Bulk Reel Queue Section */}
+        <BulkQueueSection />
 
         {/* 4. Recent Activity Event Feed */}
         <RecentActivityFeed activities={metrics.recent_activity} />

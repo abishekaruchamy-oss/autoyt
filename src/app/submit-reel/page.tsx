@@ -4,6 +4,7 @@ import React, { useState, useEffect, useCallback, useMemo } from 'react';
 import Link from 'next/link';
 import {
   Film,
+  ListOrdered,
   UploadCloud,
   CheckCircle2,
   AlertCircle,
@@ -19,6 +20,7 @@ import { UploadJob, OperatorRightsDeclaration } from '@/types';
 import { getJobStatusBadge, formatRelativeTime } from '@/lib/utils';
 import { fetchJsonWithTimeout } from '@/lib/apiClient';
 import { InlineNoticeBanner } from '@/components/ui/PageStateCard';
+import { BulkQueueSection } from '@/components/dashboard/BulkQueueSection';
 
 const PIPELINE_STAGES: ReadonlyArray<{ key: string; label: string }> = [
   { key: 'RECEIVED', label: 'Received' },
@@ -31,6 +33,7 @@ const PIPELINE_STAGES: ReadonlyArray<{ key: string; label: string }> = [
 ];
 
 export default function SubmitReelPage() {
+  const [submissionMode, setSubmissionMode] = useState<'single' | 'bulk'>('single');
   const [reelUrl, setReelUrl] = useState('');
   const [submitting, setSubmitting] = useState(false);
   const [retryingJobId, setRetryingJobId] = useState<string | null>(null);
@@ -259,8 +262,40 @@ export default function SubmitReelPage() {
         </div>
       </div>
 
-      {/* Standing Account Policy Strip */}
-      <div className="bg-zinc-900/60 border border-zinc-800 rounded-2xl p-4 flex flex-col md:flex-row md:items-center justify-between gap-3">
+      {/* Mode Switcher Tabs */}
+      <div className="flex items-center gap-2 border-b border-zinc-800 pb-3">
+        <button
+          type="button"
+          onClick={() => setSubmissionMode('single')}
+          className={`flex items-center gap-2 px-4 py-2 rounded-xl text-xs font-semibold transition-all cursor-pointer ${
+            submissionMode === 'single'
+              ? 'bg-rose-500/15 text-rose-400 border border-rose-500/30 shadow-sm'
+              : 'text-zinc-400 hover:text-zinc-200 hover:bg-zinc-900'
+          }`}
+        >
+          <Film className="w-4 h-4" />
+          <span>Single Reel (1-Click)</span>
+        </button>
+        <button
+          type="button"
+          onClick={() => setSubmissionMode('bulk')}
+          className={`flex items-center gap-2 px-4 py-2 rounded-xl text-xs font-semibold transition-all cursor-pointer ${
+            submissionMode === 'bulk'
+              ? 'bg-cyan-500/15 text-cyan-400 border border-cyan-500/30 shadow-sm'
+              : 'text-zinc-400 hover:text-zinc-200 hover:bg-zinc-900'
+          }`}
+        >
+          <ListOrdered className="w-4 h-4" />
+          <span>Bulk Queue (Sequential)</span>
+        </button>
+      </div>
+
+      {submissionMode === 'bulk' ? (
+        <BulkQueueSection />
+      ) : (
+        <>
+          {/* Standing Account Policy Strip */}
+          <div className="bg-zinc-900/60 border border-zinc-800 rounded-2xl p-4 flex flex-col md:flex-row md:items-center justify-between gap-3">
         <div className="flex flex-wrap items-center gap-2.5 text-xs">
           <span
             className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full font-semibold border ${
@@ -506,6 +541,8 @@ export default function SubmitReelPage() {
           </div>
         </div>
       </div>
+      </>
+      )}
     </div>
   );
 }

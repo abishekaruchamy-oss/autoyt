@@ -158,6 +158,8 @@ export interface UploadJob {
   youtube_title?: string | null;
   youtube_description?: string | null;
   youtube_tags_json?: string | null;
+  bulk_batch_id?: string | null;
+  bulk_item_id?: string | null;
   created_at: string;
   updated_at: string;
 }
@@ -330,4 +332,119 @@ export interface IMonitoringAdapter {
   readonly name: string;
   checkProfile(profileUrl: string): Promise<ProfileCheckResult>;
   discoverReels(profile: MonitoredProfile, since?: string | null): Promise<ReelsDiscoveryResult>;
+}
+
+// =========================================================================
+// Bulk Reel URL Submission and Sequential Processing Queue Types
+// =========================================================================
+
+export type BulkBatchStatus =
+  | 'PENDING'
+  | 'PROCESSING'
+  | 'PAUSED'
+  | 'COMPLETED'
+  | 'FAILED'
+  | 'CANCELLED';
+
+export type BulkQueueItemStatus =
+  | 'PENDING'
+  | 'PROCESSING'
+  | 'COMPLETED'
+  | 'FAILED'
+  | 'SKIPPED';
+
+export interface BulkBatch {
+  id: string;
+  name: string | null;
+  total_count: number;
+  valid_count: number;
+  invalid_count: number;
+  pending_count: number;
+  processing_count: number;
+  completed_count: number;
+  failed_count: number;
+  skipped_count: number;
+  status: BulkBatchStatus;
+  is_paused: boolean;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface BulkQueueItem {
+  id: string;
+  batch_id: string;
+  position: number;
+  original_url: string;
+  shortcode: string;
+  job_id: string | null;
+  status: BulkQueueItemStatus;
+  lease_token: string | null;
+  lease_expires_at: number | null;
+  attempts: number;
+  max_attempts: number;
+  error_details: string | null;
+  result_summary: string | null;
+  started_at: string | null;
+  completed_at: string | null;
+  created_at: string;
+  updated_at: string;
+  // Hydrated associated UploadJob for UI display
+  job?: UploadJob | null;
+}
+
+export interface BulkValidationItem {
+  line: number;
+  originalUrl: string;
+  normalizedUrl: string;
+  shortcode: string;
+}
+
+export interface BulkInvalidItem {
+  line: number;
+  rawText: string;
+  reason: string;
+}
+
+export interface BulkDuplicateItem {
+  line: number;
+  rawText: string;
+  shortcode: string;
+  reason: string;
+}
+
+export interface BulkValidationResult {
+  rawCount: number;
+  validCount: number;
+  invalidCount: number;
+  duplicateCount: number;
+  validItems: BulkValidationItem[];
+  invalidItems: BulkInvalidItem[];
+  duplicateItems: BulkDuplicateItem[];
+}
+
+export interface BulkSubmissionPayload {
+  rawUrlsText: string;
+  batchName?: string;
+  confirmedRights?: boolean;
+}
+
+export interface BulkQueueProgressSummary {
+  totalSubmitted: number;
+  validUrls: number;
+  invalidUrls: number;
+  waiting: number;
+  processing: number;
+  completed: number;
+  failed: number;
+  skipped: number;
+  isPaused: boolean;
+}
+
+export interface BulkQueueStatusResponse {
+  success: boolean;
+  activeBatch: BulkBatch | null;
+  summary: BulkQueueProgressSummary;
+  items: BulkQueueItem[];
+  currentlyProcessingItem?: BulkQueueItem | null;
+  error?: string;
 }
