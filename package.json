@@ -43,7 +43,8 @@
     "clean": "node scripts/clean.js",
     "test:media-safety": "tsx tests/phase10-safe-media-resolution.test.ts",
     "test:d1-coordinator": "tsx tests/phase10-3-d1-global-coordinator.test.ts",
-    "test:rc5": "tsx tests/rc5-zackdfilms-and-pipeline-validation.test.ts"
+    "test:rc5": "tsx tests/rc5-zackdfilms-and-pipeline-validation.test.ts",
+    "test:master": "tsx tests/master-pipeline-and-manifest-validation.test.ts"
   },
   "dependencies": {
     "lucide-react": "^1.70.0",

@@ -554,3 +554,44 @@ export function createSimulationReceipt(params: {
     signature,
   };
 }
+
+/**
+ * Creates a verified production receipt for genuine verified uploads.
+ */
+export function createProductionReceipt(params: {
+  profileId: string;
+  reelId: string;
+  shortcode: string;
+  attemptId: string;
+  channelId: string;
+  youtubeVideoId: string;
+  attemptTag: string;
+  signingSecret?: string;
+  expiresAt?: number;
+}): VerifiedUploadReceipt {
+  const now = Date.now();
+  const expiresAt = params.expiresAt ?? (now + MAX_RECEIPT_LIFETIME_MS);
+
+  const receiptBase: Omit<VerifiedUploadReceipt, 'signature'> = {
+    version: RECEIPT_VERSION,
+    receiptId: crypto.randomUUID(),
+    receiptType: 'PRODUCTION_VERIFIED',
+    profileId: params.profileId,
+    reelId: params.reelId,
+    shortcode: params.shortcode,
+    attemptId: params.attemptId,
+    channelId: params.channelId,
+    youtubeVideoId: params.youtubeVideoId,
+    youtubeVideoUrl: `https://youtube.com/shorts/${params.youtubeVideoId}`,
+    privacyStatus: 'private',
+    attemptTag: params.attemptTag,
+    verifiedAt: now,
+    expiresAt,
+  };
+
+  const signature = signUploadReceipt(receiptBase, params.signingSecret);
+  return {
+    ...receiptBase,
+    signature,
+  };
+}

@@ -9,7 +9,15 @@ export async function POST(request: NextRequest) {
 
   try {
     const body = (await request.json().catch(() => ({}))) as any;
-    const { profileUrl, confirmedRights, authorizationText, operatorIdentity } = body;
+    const {
+      profileUrl,
+      confirmedRights,
+      authorizationText,
+      operatorIdentity,
+      manifestJson,
+      manifestUrl,
+      candidates,
+    } = body;
 
     if (!profileUrl || typeof profileUrl !== 'string') {
       return NextResponse.json(
@@ -23,6 +31,9 @@ export async function POST(request: NextRequest) {
       confirmedRights: Boolean(confirmedRights),
       authorizationText,
       operatorIdentity,
+      manifestJson,
+      manifestUrl,
+      candidates,
     });
 
     if (!result.success) {

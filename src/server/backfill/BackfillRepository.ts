@@ -1523,6 +1523,16 @@ export class BackfillRepository {
         providerHealth,
         lastSuccessfulUploadAt: null,
         nextScheduledTime: null,
+        profilesSubmittedCount: 0,
+        reelsDiscoveredCount: 0,
+        reelsWithMetadataCount: 0,
+        authorizedMediaCount: 0,
+        mediaArchivedCount: 0,
+        waitingForMediaCount: 0,
+        queuedReelsCount: 0,
+        successfullyUploadedCount: 0,
+        failedReelsCount: 0,
+        newArrivalsCount: 0,
       };
     }
 
@@ -1530,13 +1540,24 @@ export class BackfillRepository {
     const todayUsage = await this.getDailyUsage(profile.id, today);
 
     // Counts
+    const profileCountRow = await d1
+      .prepare('SELECT COUNT(*) as count FROM ig_backfill_profiles')
+      .first<any>();
+    const profilesSubmittedCount = Number(profileCountRow?.count || 0);
+
     const counts = await d1
       .prepare(`
         SELECT
           COUNT(*) as total,
           SUM(CASE WHEN queue_type = 'HISTORICAL' THEN 1 ELSE 0 END) as historical_count,
+          SUM(CASE WHEN queue_type = 'NEW_ARRIVAL' THEN 1 ELSE 0 END) as new_arrivals_count,
           SUM(CASE WHEN processing_status = 'COMPLETED' THEN 1 ELSE 0 END) as completed_count,
-          SUM(CASE WHEN processing_status = 'FAILED' THEN 1 ELSE 0 END) as failed_count
+          SUM(CASE WHEN processing_status = 'FAILED' THEN 1 ELSE 0 END) as failed_count,
+          SUM(CASE WHEN processing_status = 'PENDING' THEN 1 ELSE 0 END) as queued_count,
+          SUM(CASE WHEN caption IS NOT NULL OR duration_seconds IS NOT NULL OR thumbnail_url IS NOT NULL THEN 1 ELSE 0 END) as with_metadata_count,
+          SUM(CASE WHEN media_source_url IS NOT NULL THEN 1 ELSE 0 END) as authorized_media_count,
+          SUM(CASE WHEN drive_file_id IS NOT NULL THEN 1 ELSE 0 END) as media_archived_count,
+          SUM(CASE WHEN media_source_url IS NULL AND processing_status != 'COMPLETED' THEN 1 ELSE 0 END) as waiting_media_count
         FROM ig_backfill_reels
         WHERE profile_id = ?
       `)
@@ -1590,7 +1611,43 @@ export class BackfillRepository {
       providerHealth,
       lastSuccessfulUploadAt: checkpoint?.last_successful_upload_at || null,
       nextScheduledTime: checkpoint?.next_scheduled_at || null,
+      profilesSubmittedCount,
+      reelsDiscoveredCount: Number(counts?.total || 0),
+      reelsWithMetadataCount: Number(counts?.with_metadata_count || 0),
+      authorizedMediaCount: Number(counts?.authorized_media_count || 0),
+      mediaArchivedCount: Number(counts?.media_archived_count || 0),
+      waitingForMediaCount: Number(counts?.waiting_media_count || 0),
+      queuedReelsCount: Number(counts?.queued_count || 0),
+      successfullyUploadedCount: Number(counts?.completed_count || 0),
+      failedReelsCount: Number(counts?.failed_count || 0),
+      newArrivalsCount: Number(counts?.new_arrivals_count || 0),
     };
+  }
+
+  /**
+   * Resets a failed reel to PENDING so it can be safely reprocessed in the next batch.
+   */
+  static async resetReelForRetry(reelId: string): Promise<{ success: boolean; reel?: BackfillReel; error?: string }> {
+    const d1 = this.getDb();
+    const existing = await this.getReelById(reelId);
+    if (!existing) {
+      return { success: false, error: `Reel ${reelId} not found.` };
+    }
+    if (existing.processing_status !== 'FAILED') {
+      return { success: false, error: `Reel ${existing.shortcode} is in status ${existing.processing_status}, only FAILED reels can be reset for retry.` };
+    }
+    const now = new Date().toISOString();
+    await d1
+      .prepare(`
+        UPDATE ig_backfill_reels
+        SET processing_status = 'PENDING', last_error = NULL, updated_at = ?
+        WHERE id = ?
+      `)
+      .bind(now, reelId)
+      .run();
+
+    const updated = await this.getReelById(reelId);
+    return { success: true, reel: updated! };
   }
 
   // ==========================================================================

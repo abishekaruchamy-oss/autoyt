@@ -1,3 +1,7 @@
+import { GoogleDriveService } from '../services/googleDriveService';
+import { YouTubeService } from '../services/youtubeService';
+import { MediaResolver } from '../media/MediaResolver';
+import { signUploadReceipt, createProductionReceipt } from './uploadProvenance';
 /**
  * InstagramBackfillService.ts
  *
@@ -239,8 +243,14 @@ export class InstagramBackfillService {
       discoveryStatus: 'IN_PROGRESS',
     });
 
-    // 4. Run historical discovery
-    const discovery = await this.discoverProfileReels(profile.profile_url, profile.username, options);
+    // 4. Run historical discovery with merged payload manifest/candidate options
+    const mergedOptions = {
+      customHtml: options?.customHtml,
+      customCandidates: options?.customCandidates || payload.candidates,
+      manifestJson: options?.manifestJson || payload.manifestJson,
+      manifestUrl: payload.manifestUrl,
+    };
+    const discovery = await this.discoverProfileReels(profile.profile_url, profile.username, mergedOptions);
 
     // Record provider health
     await BackfillRepository.updateProviderHealth(
@@ -302,13 +312,15 @@ export class InstagramBackfillService {
       customHtml?: string;
       customCandidates?: DiscoveredReelCandidate[];
       manifestJson?: string;
+      manifestUrl?: string;
     }
   ): Promise<BackfillDiscoveryResult> {
-    // If explicit manifest or test candidates provided, Provider C takes precedence
-    if (options?.customCandidates || options?.manifestJson) {
+    // If explicit manifest, test candidates, or manifestUrl provided, Provider C takes precedence
+    if (options?.customCandidates || options?.manifestJson || options?.manifestUrl) {
       return this.manifestProvider.discoverReels(profileUrl, username, {
         candidates: options.customCandidates,
         manifestJson: options.manifestJson,
+        manifestUrl: options.manifestUrl,
       });
     }
 
@@ -334,8 +346,78 @@ export class InstagramBackfillService {
       }
     }
 
+    // If Provider A was login-gated, provide an actionable explanation
+    if (resA.status === 'LOGIN_GATED') {
+      resA.error = `${resA.error || 'Instagram profile returned an unauthenticated login wall (anonymous web requests are login-gated).'}\nBecause you own or are authorized for @${username}, provide an authorized reel manifest (JSON), direct manifest URL, or candidate list to ingest the reels without bypassing access controls.`;
+    }
+
     // Return the specific reason from Provider A if Provider B was not configured
     return resA;
+  }
+
+  /**
+   * Attaches an owner-authorized manifest to an existing profile (e.g. after initial public discovery was LOGIN_GATED).
+   */
+  static async attachManifest(
+    profileId: string,
+    params: {
+      manifestJson?: string;
+      manifestUrl?: string;
+      candidates?: DiscoveredReelCandidate[];
+    }
+  ): Promise<{
+    success: boolean;
+    profile?: BackfillProfile;
+    discoveryResult?: BackfillDiscoveryResult;
+    inventoryCount?: number;
+    error?: string;
+  }> {
+    const profile = await BackfillRepository.getProfileById(profileId);
+    if (!profile) {
+      return { success: false, error: `Profile ${profileId} not found.` };
+    }
+
+    const discovery = await this.manifestProvider.discoverReels(profile.profile_url, profile.username, {
+      candidates: params.candidates,
+      manifestJson: params.manifestJson,
+      manifestUrl: params.manifestUrl,
+    });
+
+    if (!discovery.success) {
+      await BackfillRepository.updateProfile(profile.id, {
+        discovery_status: discovery.status,
+        last_error: discovery.error,
+      });
+      return {
+        success: false,
+        profile: (await BackfillRepository.getProfileById(profile.id))!,
+        discoveryResult: discovery,
+        error: discovery.error,
+      };
+    }
+
+    // Save discovered reels
+    const saveRes = await BackfillRepository.saveDiscoveredReels(
+      profile.id,
+      discovery.reels,
+      discovery.provider,
+      true
+    );
+
+    await BackfillRepository.updateProfile(profile.id, {
+      discovery_status: 'DISCOVERED',
+      discovery_provider: discovery.provider,
+      last_error: null,
+    });
+
+    const updatedProfile = await BackfillRepository.getProfileById(profile.id);
+
+    return {
+      success: true,
+      profile: updatedProfile!,
+      discoveryResult: discovery,
+      inventoryCount: saveRes.inserted,
+    };
   }
 
   /**
@@ -615,5 +697,105 @@ export class InstagramBackfillService {
    */
   static async getDashboardSummary(profileId?: string): Promise<BackfillDashboardSummary> {
     return BackfillRepository.getDashboardSummary(profileId);
+  }
+  /**
+   * Constructs an authorized production upload adapter that wires:
+   * 1. Media resolution & in-RAM MP4 validation (zero disk writes)
+   * 2. Resumable Google Drive archival to 'AutoShorts Backfill' folder with deduplication
+   * 3. YouTube Shorts upload with server-side enforced private visibility
+   * 4. Verification and cryptographic HMAC receipt generation
+   */
+  public static createProductionUploadAdapter(params: {
+    googleAccessToken: string;
+    targetChannelId: string;
+    receiptSigningSecret?: string;
+  }): BackfillUploadAdapter {
+    return async (reel: BackfillReel): Promise<UploadResult> => {
+      // 1. Resolve media source
+      let mediaUrl = reel.media_source_url;
+      if (!mediaUrl) {
+        const res = await MediaResolver.resolveReel(reel.canonical_url);
+        if (res.success && res.mediaUrl) {
+          mediaUrl = res.mediaUrl;
+        } else {
+          return {
+            success: false,
+            error: `WAITING_FOR_AUTHORIZED_MEDIA: Unable to resolve media for ${reel.shortcode}: ${res.reason}`,
+          };
+        }
+      }
+
+      // 2. Validate media stream in RAM
+      const val = await MediaResolver.validateMediaStream(mediaUrl);
+      if (!val.isValid && val.status !== 'MEDIA_AVAILABLE') {
+        return {
+          success: false,
+          error: `${val.status}: ${val.error || 'Media stream validation failed'}`,
+        };
+      }
+
+      // 3. Google Drive Archival
+      let driveFileId = reel.drive_file_id;
+      let driveFileUrl = reel.drive_file_url;
+      if (!driveFileId) {
+        const folderId = await GoogleDriveService.getOrCreateFolder(
+          'AutoShorts Backfill',
+          params.googleAccessToken
+        );
+        const fileName = `instagram_${reel.shortcode}.mp4`;
+        const driveRes = await GoogleDriveService.streamVideoToDrive(
+          mediaUrl,
+          fileName,
+          folderId,
+          params.googleAccessToken
+        );
+        driveFileId = driveRes.fileId;
+        driveFileUrl = driveRes.webViewLink || `https://drive.google.com/file/d/${driveRes.fileId}/view`;
+      }
+
+      // 4. YouTube Shorts Upload (Strictly Private)
+      const privacy = enforceServerSidePrivateVisibility('private');
+      const ytUpload = await YouTubeService.streamVideoToYouTube(
+        mediaUrl,
+        {
+          caption: reel.caption || undefined,
+          title: `Instagram Reel #${reel.shortcode} #shorts`,
+          description: reel.caption || `Instagram Reel #${reel.shortcode}`,
+          privacyStatus: privacy,
+        },
+        params.googleAccessToken
+      );
+
+      if (!ytUpload.videoId || !isGenuineYouTubeVideoId(ytUpload.videoId)) {
+        return {
+          success: false,
+          uncertain: true,
+          videoId: ytUpload.videoId,
+          error: 'YouTube upload response did not return a verified genuine video ID.',
+        };
+      }
+
+      // 5. Generate HMAC-SHA256 durable upload receipt
+      const secret = params.receiptSigningSecret || process.env.RECEIPT_SIGNING_SECRET;
+      const receipt = createProductionReceipt({
+        profileId: reel.profile_id,
+        reelId: reel.id,
+        shortcode: reel.shortcode,
+        attemptId: crypto.randomUUID(),
+        channelId: params.targetChannelId,
+        youtubeVideoId: ytUpload.videoId,
+        attemptTag: `backfill_${reel.shortcode}_${Date.now()}`,
+        signingSecret: secret,
+      });
+
+      return {
+        success: true,
+        videoId: ytUpload.videoId,
+        videoUrl: ytUpload.videoUrl || `https://youtube.com/shorts/${ytUpload.videoId}`,
+        driveFileId: driveFileId || undefined,
+        driveFileUrl: driveFileUrl || undefined,
+        receipt,
+      };
+    };
   }
 }

@@ -163,6 +163,9 @@ export interface BackfillProfileSubmissionPayload {
   authorizationText?: string;
   operatorIdentity?: string;
   maxUploadsPerDay?: number;
+  manifestJson?: string;
+  manifestUrl?: string;
+  candidates?: DiscoveredReelCandidate[];
 }
 
 export interface BackfillDashboardSummary {
@@ -183,4 +186,15 @@ export interface BackfillDashboardSummary {
   providerHealth: BackfillProviderHealth[];
   lastSuccessfulUploadAt: string | null;
   nextScheduledTime: string | null;
+  // Comprehensive diagnostic counts
+  profilesSubmittedCount?: number;
+  reelsDiscoveredCount?: number;
+  reelsWithMetadataCount?: number;
+  authorizedMediaCount?: number;
+  mediaArchivedCount?: number;
+  waitingForMediaCount?: number;
+  queuedReelsCount?: number;
+  successfullyUploadedCount?: number;
+  failedReelsCount?: number;
+  newArrivalsCount?: number;
 }

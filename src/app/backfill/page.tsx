@@ -18,6 +18,11 @@ import {
   ArrowRight,
   TrendingUp,
   AlertTriangle,
+  HardDrive,
+  FileCode,
+  RotateCcw,
+  ChevronDown,
+  ChevronUp,
 } from 'lucide-react';
 import { fetchJsonWithTimeout } from '@/lib/apiClient';
 import {
@@ -31,9 +36,14 @@ import {
 export default function BackfillDashboardPage() {
   const [profileUrl, setProfileUrl] = useState('');
   const [confirmedRights, setConfirmedRights] = useState(false);
+  const [manifestJson, setManifestJson] = useState('');
+  const [manifestUrl, setManifestUrl] = useState('');
+  const [showManifestInput, setShowManifestInput] = useState(false);
   const [submitting, setSubmitting] = useState(false);
   const [processingBatch, setProcessingBatch] = useState(false);
   const [checkingNew, setCheckingNew] = useState(false);
+  const [attachingManifest, setAttachingManifest] = useState(false);
+  const [retryingReelId, setRetryingReelId] = useState<string | null>(null);
   const [loadingSummary, setLoadingSummary] = useState(true);
 
   const [summary, setSummary] = useState<BackfillDashboardSummary | null>(null);
@@ -87,7 +97,7 @@ export default function BackfillDashboardPage() {
 
     try {
       setSubmitting(true);
-      setFeedback({ type: 'info', message: `Discovering public Reels for @${validatedUsername}...` });
+      setFeedback({ type: 'info', message: `Discovering Reels for @${validatedUsername}...` });
 
       const res = await fetchJsonWithTimeout<{
         success: boolean;
@@ -100,6 +110,8 @@ export default function BackfillDashboardPage() {
         body: JSON.stringify({
           profileUrl,
           confirmedRights: true,
+          manifestJson: manifestJson.trim() || undefined,
+          manifestUrl: manifestUrl.trim() || undefined,
         }),
       });
 
@@ -109,17 +121,85 @@ export default function BackfillDashboardPage() {
           message: `Successfully indexed ${res.data.inventoryCount || 0} Reels from @${validatedUsername}! Historical backfill queue established.`,
         });
         setProfileUrl('');
+        setManifestJson('');
+        setManifestUrl('');
         loadSummary();
       } else {
         setFeedback({
           type: 'error',
           message: res.data?.error || 'Failed to submit profile for backfill.',
         });
+        loadSummary();
       }
     } catch (err) {
       setFeedback({ type: 'error', message: `Submission error: ${(err as Error).message}` });
     } finally {
       setSubmitting(false);
+    }
+  };
+
+  const handleAttachManifest = async (profileId: string) => {
+    if (!manifestJson.trim() && !manifestUrl.trim()) {
+      setFeedback({ type: 'error', message: 'Please provide manifest JSON or a manifest URL.' });
+      return;
+    }
+
+    try {
+      setAttachingManifest(true);
+      setFeedback({ type: 'info', message: 'Attaching creator-authorized manifest to profile...' });
+
+      const res = await fetchJsonWithTimeout<{
+        success: boolean;
+        profile?: BackfillProfile;
+        inventoryCount?: number;
+        error?: string;
+      }>(`/api/backfill/profiles/${profileId}/manifest`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          manifestJson: manifestJson.trim() || undefined,
+          manifestUrl: manifestUrl.trim() || undefined,
+        }),
+      });
+
+      if (res.ok && res.data?.success) {
+        setFeedback({
+          type: 'success',
+          message: `Manifest attached successfully! ${res.data.inventoryCount || 0} Reels indexed into historical queue.`,
+        });
+        setManifestJson('');
+        setManifestUrl('');
+        loadSummary();
+      } else {
+        setFeedback({
+          type: 'error',
+          message: res.data?.error || 'Failed to attach manifest to profile.',
+        });
+      }
+    } catch (err) {
+      setFeedback({ type: 'error', message: `Manifest attachment error: ${(err as Error).message}` });
+    } finally {
+      setAttachingManifest(false);
+    }
+  };
+
+  const handleRetryReel = async (reelId: string) => {
+    try {
+      setRetryingReelId(reelId);
+      const res = await fetchJsonWithTimeout<{ success: boolean; reel?: BackfillReel; error?: string }>(
+        `/api/backfill/reels/${reelId}/retry`,
+        { method: 'POST' }
+      );
+      if (res.ok && res.data?.success) {
+        setFeedback({ type: 'success', message: `Reel #${res.data.reel?.shortcode} reset to PENDING for retry.` });
+        loadSummary();
+      } else {
+        setFeedback({ type: 'error', message: res.data?.error || 'Failed to reset reel for retry.' });
+      }
+    } catch (err) {
+      setFeedback({ type: 'error', message: `Retry error: ${(err as Error).message}` });
+    } finally {
+      setRetryingReelId(null);
     }
   };
 
@@ -271,7 +351,7 @@ export default function BackfillDashboardPage() {
           ) : (
             <RefreshCw className="w-5 h-5 shrink-0 mt-0.5 animate-spin" />
           )}
-          <span className="text-sm">{feedback.message}</span>
+          <span className="text-sm whitespace-pre-line">{feedback.message}</span>
         </div>
       )}
 
@@ -293,7 +373,7 @@ export default function BackfillDashboardPage() {
             <div className="flex flex-col sm:flex-row gap-3">
               <input
                 type="text"
-                placeholder="https://www.instagram.com/creator_handle/"
+                placeholder="https://www.instagram.com/zackdfilms/"
                 value={profileUrl}
                 onChange={(e) => setProfileUrl(e.target.value)}
                 className="flex-1 bg-black/50 border border-gray-700 rounded-lg px-4 py-2.5 text-sm text-white placeholder-gray-500 focus:outline-none focus:ring-2 focus:ring-pink-500/50"
@@ -336,13 +416,119 @@ export default function BackfillDashboardPage() {
               <strong className="text-white">Content Rights Confirmation:</strong> I hereby certify that I own, or hold express written licensing/reuse authorization for, all Reels published on this profile. I understand that AutoShorts operates strictly with authorized content and enforces zero-evasion compliance.
             </label>
           </div>
+
+          {/* Expandable Creator Manifest Section */}
+          <div className="border border-gray-800 rounded-lg overflow-hidden bg-black/20">
+            <button
+              type="button"
+              onClick={() => setShowManifestInput(!showManifestInput)}
+              className="w-full px-4 py-2.5 text-xs font-medium text-gray-300 hover:text-white flex items-center justify-between bg-gray-900/40 hover:bg-gray-900/60 transition"
+            >
+              <span className="flex items-center gap-2">
+                <FileCode className="w-4 h-4 text-purple-400" />
+                Creator-Authorized Manifest / Direct Media Ingestion (Optional — For Login-Gated Profiles)
+              </span>
+              {showManifestInput ? <ChevronUp className="w-4 h-4" /> : <ChevronDown className="w-4 h-4" />}
+            </button>
+
+            {showManifestInput && (
+              <div className="p-4 space-y-4 border-t border-gray-800 bg-black/40">
+                <p className="text-xs text-gray-400">
+                  If Instagram web discovery is login-gated for your profile (such as for `@zackdfilms`), provide your authorized Reel manifest or direct media URLs below. AutoShorts will index your inventory without bypassing any platform access controls.
+                </p>
+
+                <div>
+                  <label className="block text-[11px] font-semibold text-gray-400 uppercase tracking-wider mb-1">
+                    Manifest URL (Optional)
+                  </label>
+                  <input
+                    type="url"
+                    placeholder="https://example.com/authorized-reels-manifest.json"
+                    value={manifestUrl}
+                    onChange={(e) => setManifestUrl(e.target.value)}
+                    className="w-full bg-black/60 border border-gray-700 rounded-lg px-3 py-2 text-xs text-white placeholder-gray-500 focus:outline-none focus:ring-1 focus:ring-purple-500"
+                  />
+                </div>
+
+                <div>
+                  <label className="block text-[11px] font-semibold text-gray-400 uppercase tracking-wider mb-1">
+                    Manifest JSON (Optional)
+                  </label>
+                  <textarea
+                    rows={4}
+                    placeholder={`[
+  { "shortcode": "C3b4XyzABC1", "caption": "My Video Title", "mediaUrl": "https://..." }
+]`}
+                    value={manifestJson}
+                    onChange={(e) => setManifestJson(e.target.value)}
+                    className="w-full bg-black/60 border border-gray-700 rounded-lg p-3 font-mono text-xs text-white placeholder-gray-500 focus:outline-none focus:ring-1 focus:ring-purple-500"
+                  />
+                </div>
+              </div>
+            )}
+          </div>
         </form>
       </div>
+
+      {/* Login Gated Alert Banner with Action */}
+      {p && p.discovery_status === 'LOGIN_GATED' && (
+        <div className="bg-amber-950/40 border border-amber-800/80 rounded-xl p-5 space-y-4">
+          <div className="flex items-start gap-3">
+            <AlertTriangle className="w-5 h-5 text-amber-400 shrink-0 mt-0.5" />
+            <div>
+              <h3 className="text-sm font-semibold text-amber-200">
+                Instagram Discovery Login-Gated: Anonymous Web Access Blocked
+              </h3>
+              <p className="text-xs text-amber-300/90 mt-1 leading-relaxed">
+                Instagram served an unauthenticated React shell without server-rendered clip data for <strong>@{p.username}</strong>. AutoShorts complies strictly with platform access controls and does not use CAPTCHA solvers, session hijacking, or scraping proxies.
+              </p>
+              <p className="text-xs text-amber-200 font-medium mt-2">
+                As the owner of @{p.username}, you can attach an authorized Reel manifest or direct media URLs to establish the backfill queue:
+              </p>
+            </div>
+          </div>
+
+          <div className="grid grid-cols-1 md:grid-cols-2 gap-3 pt-2">
+            <input
+              type="text"
+              placeholder="Manifest URL (https://...)"
+              value={manifestUrl}
+              onChange={(e) => setManifestUrl(e.target.value)}
+              className="bg-black/60 border border-amber-800/60 rounded-lg px-3 py-2 text-xs text-white placeholder-gray-500 focus:outline-none focus:ring-1 focus:ring-amber-500"
+            />
+            <button
+              type="button"
+              onClick={() => handleAttachManifest(p.id)}
+              disabled={attachingManifest || (!manifestJson.trim() && !manifestUrl.trim())}
+              className="px-4 py-2 bg-amber-600 hover:bg-amber-500 disabled:opacity-50 text-white text-xs font-semibold rounded-lg transition flex items-center justify-center gap-2 shadow"
+            >
+              {attachingManifest ? (
+                <>
+                  <RefreshCw className="w-3.5 h-3.5 animate-spin" />
+                  Attaching Manifest...
+                </>
+              ) : (
+                <>
+                  <FileCode className="w-3.5 h-3.5" />
+                  Attach Authorized Manifest
+                </>
+              )}
+            </button>
+          </div>
+          <textarea
+            rows={2}
+            placeholder='Or paste raw JSON manifest: [{"shortcode":"C3b4XyzABC1", "caption":"Title", "mediaUrl":"https://..."}]'
+            value={manifestJson}
+            onChange={(e) => setManifestJson(e.target.value)}
+            className="w-full bg-black/60 border border-amber-800/60 rounded-lg p-2.5 font-mono text-xs text-white placeholder-gray-500 focus:outline-none focus:ring-1 focus:ring-amber-500"
+          />
+        </div>
+      )}
 
       {/* Progress & Metrics Dashboard */}
       {p && (
         <div className="space-y-6">
-          {/* Status Metrics Grid */}
+          {/* Status Metrics Grid Row 1 */}
           <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
             {/* 1. Historical Backfill Snapshot */}
             <div className="bg-gray-900/60 border border-gray-800 rounded-xl p-5">
@@ -439,6 +625,46 @@ export default function BackfillDashboardPage() {
             </div>
           </div>
 
+          {/* Diagnostic Counts Grid Row 2 */}
+          <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-3">
+            <div className="bg-black/40 border border-gray-800 rounded-lg p-3 text-center">
+              <div className="text-[11px] text-gray-400 uppercase tracking-wider">Profiles</div>
+              <div className="text-lg font-bold text-white mt-1">
+                {summary.profilesSubmittedCount ?? (p ? 1 : 0)}
+              </div>
+            </div>
+            <div className="bg-black/40 border border-gray-800 rounded-lg p-3 text-center">
+              <div className="text-[11px] text-gray-400 uppercase tracking-wider">Discovered</div>
+              <div className="text-lg font-bold text-purple-400 mt-1">
+                {summary.reelsDiscoveredCount ?? summary.totalDiscovered}
+              </div>
+            </div>
+            <div className="bg-black/40 border border-gray-800 rounded-lg p-3 text-center">
+              <div className="text-[11px] text-gray-400 uppercase tracking-wider">With Metadata</div>
+              <div className="text-lg font-bold text-blue-400 mt-1">
+                {summary.reelsWithMetadataCount ?? 0}
+              </div>
+            </div>
+            <div className="bg-black/40 border border-gray-800 rounded-lg p-3 text-center">
+              <div className="text-[11px] text-gray-400 uppercase tracking-wider">Auth Media</div>
+              <div className="text-lg font-bold text-emerald-400 mt-1">
+                {summary.authorizedMediaCount ?? 0}
+              </div>
+            </div>
+            <div className="bg-black/40 border border-gray-800 rounded-lg p-3 text-center">
+              <div className="text-[11px] text-gray-400 uppercase tracking-wider">Drive Archived</div>
+              <div className="text-lg font-bold text-amber-400 mt-1">
+                {summary.mediaArchivedCount ?? 0}
+              </div>
+            </div>
+            <div className="bg-black/40 border border-gray-800 rounded-lg p-3 text-center">
+              <div className="text-[11px] text-gray-400 uppercase tracking-wider">New Arrivals</div>
+              <div className="text-lg font-bold text-cyan-400 mt-1">
+                {summary.newArrivalsCount ?? 0}
+              </div>
+            </div>
+          </div>
+
           {/* Action Bar */}
           <div className="bg-gray-900/40 border border-gray-800 rounded-xl p-4 flex flex-wrap items-center justify-between gap-4">
             <div className="flex items-center gap-3">
@@ -454,6 +680,17 @@ export default function BackfillDashboardPage() {
                 }`}
               >
                 {p.is_paused ? 'PAUSED' : 'ACTIVE'}
+              </span>
+              <span
+                className={`text-xs px-2 py-0.5 rounded-full font-mono ${
+                  p.discovery_status === 'DISCOVERED'
+                    ? 'bg-emerald-950 text-emerald-400 border border-emerald-800'
+                    : p.discovery_status === 'LOGIN_GATED'
+                    ? 'bg-amber-950 text-amber-400 border border-amber-800'
+                    : 'bg-gray-800 text-gray-400 border border-gray-700'
+                }`}
+              >
+                {p.discovery_status}
               </span>
             </div>
 
@@ -549,7 +786,7 @@ export default function BackfillDashboardPage() {
                 Historical Reel Inventory (Newest to Oldest)
               </h3>
               <span className="text-xs text-gray-400">
-                Total Inventory: {summary.recentReels.length} Reels
+                Showing {summary.recentReels.length} / {summary.historicalInventoryCount} Reels
               </span>
             </div>
 
@@ -563,6 +800,7 @@ export default function BackfillDashboardPage() {
                     <th className="py-2.5 px-4 font-medium">Published</th>
                     <th className="py-2.5 px-4 font-medium">Status</th>
                     <th className="py-2.5 px-4 font-medium">YouTube Shorts</th>
+                    <th className="py-2.5 px-4 font-medium">Action</th>
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-gray-800/60 text-gray-300">
@@ -624,6 +862,21 @@ export default function BackfillDashboardPage() {
                           </a>
                         ) : (
                           <span className="text-gray-500">—</span>
+                        )}
+                      </td>
+                      <td className="py-3 px-4">
+                        {reel.processing_status === 'FAILED' ? (
+                          <button
+                            type="button"
+                            onClick={() => handleRetryReel(reel.id)}
+                            disabled={retryingReelId === reel.id}
+                            className="px-2.5 py-1 bg-red-950 hover:bg-red-900 border border-red-800 text-red-200 text-[10px] rounded font-medium transition flex items-center gap-1"
+                          >
+                            <RotateCcw className={`w-3 h-3 ${retryingReelId === reel.id ? 'animate-spin' : ''}`} />
+                            Retry
+                          </button>
+                        ) : (
+                          <span className="text-gray-600">—</span>
                         )}
                       </td>
                     </tr>

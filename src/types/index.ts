@@ -462,6 +462,9 @@ export type MediaResolutionStatus =
   | 'RESOLVER_UNAVAILABLE'
   | 'ACCESS_RESTRICTED'
   | 'NOT_FOUND'
+  | 'INVALID_MEDIA'
+  | 'UNSUPPORTED_FORMAT'
+  | 'PROVIDER_UNAVAILABLE'
   | 'ERROR';
 
 // Persistent Instagram Profile Backfill Engine Types

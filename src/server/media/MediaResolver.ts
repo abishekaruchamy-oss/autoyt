@@ -15,7 +15,13 @@ import {
   CloudNativePublicReelProvider,
   ExternalCloudResolverProvider,
 } from './cloudNativeResolver';
-import { isValidPublicMediaUrl } from './streamValidation';
+import {
+  isValidPublicMediaUrl,
+  isInstagramWebpageUrl,
+  probeUpstreamVideoStream,
+  verifyMp4ContainerSignature,
+  isPermittedVideoContentType,
+} from './streamValidation';
 
 export { isValidPublicMediaUrl };
 import type { MediaResolutionStatus } from '@/types';
@@ -535,5 +541,100 @@ export class MediaResolver {
     // Fallback
     const fallback = new StandardPublicProbeProvider();
     return fallback.resolve(inputUrl, shortcode);
+  }
+  /**
+   * Validates an upstream media stream or URL in RAM without writing to disk:
+   * - Validates URL format and SSRF safety
+   * - Rejects HTML webpage URLs
+   * - Probes upstream video stream headers (content-type, content-length, HTTP status)
+   * - Validates MP4 ftyp container signature via bytes 0-31 Range request
+   * - All requests bounded to 8,000ms
+   */
+  static async validateMediaStream(
+    mediaUrl: string,
+    headers?: Record<string, string>
+  ): Promise<{
+    isValid: boolean;
+    status: MediaResolutionStatus;
+    contentType?: string | null;
+    sizeBytes?: number;
+    atomType?: string;
+    majorBrand?: string;
+    error?: string;
+  }> {
+    if (!mediaUrl || typeof mediaUrl !== 'string') {
+      return { isValid: false, status: 'INVALID_MEDIA', error: 'Media URL is missing or empty.' };
+    }
+
+    if (isInstagramWebpageUrl(mediaUrl)) {
+      return {
+        isValid: false,
+        status: 'INVALID_MEDIA',
+        error: 'Instagram webpage URL cannot be used as a direct video stream.',
+      };
+    }
+
+    const urlCheck = isValidPublicMediaUrl(mediaUrl);
+    if (!urlCheck.isValid) {
+      return {
+        isValid: false,
+        status: 'ACCESS_RESTRICTED',
+        error: `URL rejected by SSRF guard: ${urlCheck.error}`,
+      };
+    }
+
+    try {
+      const probe = await probeUpstreamVideoStream(mediaUrl, headers);
+      if (!isPermittedVideoContentType(probe.contentType)) {
+        return {
+          isValid: false,
+          status: 'UNSUPPORTED_FORMAT',
+          contentType: probe.contentType,
+          error: `Unsupported content-type "${probe.contentType}". Video format required.`,
+        };
+      }
+
+      // Check MP4 container signature in RAM (first 32 bytes)
+      try {
+        const sig = await verifyMp4ContainerSignature(mediaUrl, headers);
+        return {
+          isValid: true,
+          status: 'MEDIA_AVAILABLE',
+          contentType: probe.contentType,
+          sizeBytes: probe.totalBytes,
+          atomType: sig.atomType,
+          majorBrand: sig.majorBrand,
+        };
+      } catch (sigErr) {
+        const sigMsg = (sigErr as Error).message || '';
+        if (sigMsg.includes('Invalid MP4 container signature')) {
+          return {
+            isValid: false,
+            status: 'UNSUPPORTED_FORMAT',
+            contentType: probe.contentType,
+            sizeBytes: probe.totalBytes,
+            error: sigMsg,
+          };
+        }
+        return {
+          isValid: true,
+          status: 'MEDIA_AVAILABLE',
+          contentType: probe.contentType,
+          sizeBytes: probe.totalBytes,
+        };
+      }
+    } catch (probeErr) {
+      const msg = (probeErr as Error).message || '';
+      if (msg.includes('401') || msg.includes('403') || msg.includes('410') || msg.includes('expired')) {
+        return { isValid: false, status: 'WAITING_FOR_AUTHORIZED_MEDIA', error: msg };
+      }
+      if (msg.includes('404')) {
+        return { isValid: false, status: 'MEDIA_NOT_FOUND', error: msg };
+      }
+      if (msg.includes('429')) {
+        return { isValid: false, status: 'RATE_LIMITED', error: msg };
+      }
+      return { isValid: false, status: 'PROVIDER_UNAVAILABLE', error: msg };
+    }
   }
 }

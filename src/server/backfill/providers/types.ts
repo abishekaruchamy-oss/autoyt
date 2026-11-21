@@ -25,6 +25,7 @@ export interface BackfillDiscoveryOptions {
   maxItems?: number;
   customHtml?: string;
   manifestJson?: string;
+  manifestUrl?: string;
   candidates?: DiscoveredReelCandidate[];
   serviceUrl?: string;
 }
