@@ -448,3 +448,7 @@ export interface BulkQueueStatusResponse {
   currentlyProcessingItem?: BulkQueueItem | null;
   error?: string;
 }
+
+// Persistent Instagram Profile Backfill Engine Types
+export * from './backfill';
+
