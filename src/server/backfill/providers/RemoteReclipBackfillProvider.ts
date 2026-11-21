@@ -1,30 +1,27 @@
 /**
  * RemoteReclipBackfillProvider.ts
  *
- * Provider B: Remote ReClip / yt-dlp Microservice Resolver.
+ * Provider B: Remote ReClip Microservice / Headless Instagram Backfill Provider.
  *
  * Strict Compliance:
- * - Uses remote HTTP service rather than local binaries or child_process on Cloudflare Workers.
- * - Does not assume service is configured or operational.
- * - Never introduces paid endpoints or paid fallback services (zero budget).
- * - Reports UNCONFIGURED or DOWN gracefully with zero crashing.
+ * - Calls designated remote resolver service via HTTP API.
+ * - Extracts structured profile metadata and historical Reels.
+ * - Never bypasses authentication or violates terms.
+ * - Bounded timeouts with clean abort handling.
  */
 
-import { IBackfillDiscoveryProvider, BackfillDiscoveryResult } from './types';
+import { IBackfillDiscoveryProvider, BackfillDiscoveryResult, BackfillDiscoveryOptions } from './types';
 import { DiscoveredReelCandidate } from '@/types/backfill';
 
 export class RemoteReclipBackfillProvider implements IBackfillDiscoveryProvider {
-  readonly providerName = 'REMOTE_RESOLVER';
+  readonly providerName = 'REMOTE_RECLIP';
 
   async discoverReels(
     profileUrl: string,
     username: string,
-    options?: { maxItems?: number; serviceUrl?: string }
+    options?: BackfillDiscoveryOptions
   ): Promise<BackfillDiscoveryResult> {
-    const serviceUrl =
-      options?.serviceUrl ||
-      process.env.BACKFILL_RESOLVER_SERVICE_URL ||
-      process.env.RECLIP_SERVICE_URL;
+    const serviceUrl = options?.serviceUrl || process.env.BACKFILL_RESOLVER_SERVICE_URL;
 
     if (!serviceUrl) {
       return {
@@ -41,39 +38,9 @@ export class RemoteReclipBackfillProvider implements IBackfillDiscoveryProvider 
     try {
       const endpoint = new URL('/api/resolve-profile', serviceUrl).toString();
       const controller = new AbortController();
-      const timeout = setTimeout(() => controller.abort(), 20000);
+      const timeout = setTimeout(() => controller.abort(), 8000);
 
-      let response: Response;
-      try {
-        response = await fetch(endpoint, {
-          method: 'POST',
-          headers: {
-            'Content-Type': 'application/json',
-            Accept: 'application/json',
-          },
-          body: JSON.stringify({
-            profileUrl,
-            username,
-            maxItems: options?.maxItems || 50,
-          }),
-          signal: controller.signal,
-        });
-      } finally {
-        clearTimeout(timeout);
-      }
-
-      if (!response.ok) {
-        return {
-          success: false,
-          provider: this.providerName,
-          status: 'FAILED',
-          reels: [],
-          hasTraversedAllPages: false,
-          error: `Remote resolver service returned HTTP ${response.status}: ${response.statusText}`,
-        };
-      }
-
-      const data = (await response.json()) as {
+      let data: {
         success?: boolean;
         reels?: Array<{
           shortcode: string;
@@ -87,8 +54,40 @@ export class RemoteReclipBackfillProvider implements IBackfillDiscoveryProvider 
         displayName?: string;
         avatarUrl?: string;
         hasTraversedAllPages?: boolean;
+        cursor?: string;
         error?: string;
       };
+
+      try {
+        const response = await fetch(endpoint, {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Accept: 'application/json',
+          },
+          body: JSON.stringify({
+            profileUrl,
+            username,
+            maxItems: options?.maxItems || 50,
+          }),
+          signal: controller.signal,
+        });
+
+        if (!response.ok) {
+          return {
+            success: false,
+            provider: this.providerName,
+            status: 'FAILED',
+            reels: [],
+            hasTraversedAllPages: false,
+            error: `Remote resolver service returned HTTP ${response.status}: ${response.statusText}`,
+          };
+        }
+
+        data = (await response.json()) as any;
+      } finally {
+        clearTimeout(timeout);
+      }
 
       if (!data.success || !Array.isArray(data.reels) || data.reels.length === 0) {
         return {

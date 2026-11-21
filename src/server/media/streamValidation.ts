@@ -77,6 +77,7 @@ export async function verifyMp4ContainerSignature(
       ...(sourceHeaders || {}),
       Range: 'bytes=0-31',
     },
+    signal: AbortSignal.timeout(8000),
   });
 
   if (!res.ok) {
@@ -181,6 +182,7 @@ export async function probeUpstreamVideoStream(
   const headRes = await fetch(sourceVideoUrl, {
     method: 'HEAD',
     headers: sourceHeaders,
+    signal: AbortSignal.timeout(8000),
   });
 
   // Handle servers that disallow HEAD (405 Method Not Allowed) via 1-byte Range probe
@@ -191,6 +193,7 @@ export async function probeUpstreamVideoStream(
         ...(sourceHeaders || {}),
         Range: 'bytes=0-0',
       },
+      signal: AbortSignal.timeout(8000),
     });
 
     if (!rangeRes.ok) {
@@ -251,6 +254,7 @@ export async function probeUpstreamVideoStream(
         ...(sourceHeaders || {}),
         Range: 'bytes=0-0',
       },
+      signal: AbortSignal.timeout(8000),
     });
     if (rangeRes.ok) {
       totalBytes =

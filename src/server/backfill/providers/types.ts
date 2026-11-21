@@ -26,6 +26,7 @@ export interface BackfillDiscoveryOptions {
   customHtml?: string;
   manifestJson?: string;
   candidates?: DiscoveredReelCandidate[];
+  serviceUrl?: string;
 }
 
 export interface IBackfillDiscoveryProvider {

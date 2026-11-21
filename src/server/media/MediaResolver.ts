@@ -356,13 +356,14 @@ export class StandardPublicProbeProvider implements IMediaProvider {
     const canonicalUrl = `https://www.instagram.com/reel/${shortcode}/`;
 
     try {
-      // 1. Check basic public URL reachability
+      // 1. Check basic public URL reachability (with bounded 6s timeout)
       const probeRes = await fetch(canonicalUrl, {
         method: 'HEAD',
         headers: {
           'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36',
           'Accept': 'text/html,application/xhtml+xml',
         },
+        signal: AbortSignal.timeout(6000),
       });
 
       if (probeRes.status === 404) {
@@ -377,13 +378,15 @@ export class StandardPublicProbeProvider implements IMediaProvider {
         };
       }
 
-      // 2. Fetch oEmbed metadata if permitted
+      // 2. Fetch oEmbed metadata if permitted (with bounded 5s timeout)
       let authorName = 'Instagram Creator';
       let title = `Reel #${shortcode}`;
 
       try {
         const oembedUrl = `https://api.instagram.com/oembed/?url=${encodeURIComponent(canonicalUrl)}`;
-        const oembedRes = await fetch(oembedUrl);
+        const oembedRes = await fetch(oembedUrl, {
+          signal: AbortSignal.timeout(5000),
+        });
         if (oembedRes.ok) {
           const oembedData = (await oembedRes.json()) as { author_name?: string; title?: string };
           authorName = oembedData.author_name || authorName;

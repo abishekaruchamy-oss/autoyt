@@ -52,14 +52,13 @@ export class PublicWebBackfillProvider implements IBackfillDiscoveryProvider {
       let html = options?.customHtml;
 
       if (!html) {
-        // Perform real HTTPS request
+        // Perform real HTTPS request with bounded timeout covering both fetch and body reading
         const target = `${cleanUrl}/reels/`;
         const controller = new AbortController();
-        const timeout = setTimeout(() => controller.abort(), 12000);
+        const timeout = setTimeout(() => controller.abort(), 8000);
 
-        let response: Response;
         try {
-          response = await fetch(target, {
+          const response = await fetch(target, {
             method: 'GET',
             headers: {
               'User-Agent': PublicWebBackfillProvider.USER_AGENT,
@@ -70,45 +69,45 @@ export class PublicWebBackfillProvider implements IBackfillDiscoveryProvider {
             redirect: 'follow',
             signal: controller.signal,
           });
+
+          if (response.status === 429) {
+            return {
+              success: false,
+              provider: this.providerName,
+              status: 'RATE_LIMITED',
+              reels: [],
+              hasTraversedAllPages: false,
+              error: 'Instagram rate limit (HTTP 429) encountered. Respecting platform limits without bypass.',
+            };
+          }
+
+          if (response.status === 404) {
+            return {
+              success: false,
+              provider: this.providerName,
+              status: 'FAILED',
+              reels: [],
+              hasTraversedAllPages: false,
+              error: `Instagram profile @${cleanUsername} not found (HTTP 404).`,
+            };
+          }
+
+          const finalUrl = response.url || target;
+          if (finalUrl.includes('/accounts/login/') || finalUrl.includes('/challenge/')) {
+            return {
+              success: false,
+              provider: this.providerName,
+              status: 'LOGIN_GATED',
+              reels: [],
+              hasTraversedAllPages: false,
+              error: 'Instagram profile page redirected to login wall. Reporting LOGIN_GATED without evasion.',
+            };
+          }
+
+          html = await response.text();
         } finally {
           clearTimeout(timeout);
         }
-
-        if (response.status === 429) {
-          return {
-            success: false,
-            provider: this.providerName,
-            status: 'RATE_LIMITED',
-            reels: [],
-            hasTraversedAllPages: false,
-            error: 'Instagram rate limit (HTTP 429) encountered. Respecting platform limits without bypass.',
-          };
-        }
-
-        if (response.status === 404) {
-          return {
-            success: false,
-            provider: this.providerName,
-            status: 'FAILED',
-            reels: [],
-            hasTraversedAllPages: false,
-            error: `Instagram profile @${cleanUsername} not found (HTTP 404).`,
-          };
-        }
-
-        const finalUrl = response.url || target;
-        if (finalUrl.includes('/accounts/login/') || finalUrl.includes('/challenge/')) {
-          return {
-            success: false,
-            provider: this.providerName,
-            status: 'LOGIN_GATED',
-            reels: [],
-            hasTraversedAllPages: false,
-            error: 'Instagram profile page redirected to login wall. Reporting LOGIN_GATED without evasion.',
-          };
-        }
-
-        html = await response.text();
       }
 
       // Check for login wall in HTML
