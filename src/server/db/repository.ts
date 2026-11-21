@@ -1,3 +1,11 @@
+
+export interface SlotReservationResult {
+  success: boolean;
+  reservedSlotMs?: number;
+  waitedMs?: number;
+  error?: string;
+  source: 'D1_ATOMIC' | 'IN_MEMORY_FALLBACK';
+}
 import {
   MonitoredProfile,
   InstagramAccount,
@@ -84,6 +92,7 @@ class DataStore {
   rightsDeclaration: OperatorRightsDeclaration | null = null;
   bulkBatches: BulkBatch[] = [];
   bulkQueueItems: BulkQueueItem[] = [];
+  memoryGlobalSlotMs: number = 0;
 
   reset() {
     this.profiles = createInitialMonitoredProfiles();
@@ -99,6 +108,7 @@ class DataStore {
     this.rightsDeclaration = null;
     this.bulkBatches = [];
     this.bulkQueueItems = [];
+    this.memoryGlobalSlotMs = 0;
   }
 }
 
@@ -1690,6 +1700,80 @@ export class Repository {
   /**
    * Persists AES-256-GCM encrypted Google service credentials (drive or youtube) in D1.
    */
+
+  /**
+   * Atomically reserves the next available outbound Instagram request slot
+   * in Cloudflare D1 across all Worker isolates (Phase 10.3).
+   *
+   * Invariants:
+   * 1. Single conditional SQL write with RETURNING (zero separate SELECT-then-UPDATE).
+   * 2. Atomic calculation: MAX(now_ms, previous_next_slot) + interval_ms.
+   * 3. Preserves all unrelated config_data JSON fields via json_set().
+   * 4. Fails closed on D1 errors, quota limits, timeouts, or missing records.
+   */
+  static async reserveGlobalInstagramSlot(
+    spacingMs: number = 2500,
+    referenceNowMs?: number
+  ): Promise<SlotReservationResult> {
+    const nowMs = typeof referenceNowMs === 'number' ? referenceNowMs : Date.now();
+    const d1 = getD1Database();
+
+    if (d1) {
+      try {
+        const sql = `
+          UPDATE integrations_config
+          SET 
+            config_data = json_set(
+              config_data,
+              '$.next_available_slot_ms',
+              MAX(?1, COALESCE(CAST(json_extract(config_data, '$.next_available_slot_ms') AS INTEGER), 0)) + ?2,
+              '$.last_reserved_at_iso',
+              datetime('now')
+            ),
+            updated_at = datetime('now')
+          WHERE service_name = 'meta'
+          RETURNING 
+            (CAST(json_extract(config_data, '$.next_available_slot_ms') AS INTEGER) - ?2) AS reserved_slot_ms,
+            config_data;
+        `;
+
+        const row = await d1.prepare(sql).bind(nowMs, spacingMs).first<{
+          reserved_slot_ms: number;
+          config_data: string;
+        }>();
+
+        if (!row || typeof row.reserved_slot_ms !== 'number' || isNaN(row.reserved_slot_ms)) {
+          return {
+            success: false,
+            error: 'D1 Coordinator: Missing integrations_config record for service_name = meta, or invalid reservation response',
+            source: 'D1_ATOMIC',
+          };
+        }
+
+        return {
+          success: true,
+          reservedSlotMs: Math.round(row.reserved_slot_ms),
+          source: 'D1_ATOMIC',
+        };
+      } catch (err: any) {
+        return {
+          success: false,
+          error: `D1 Coordinator reservation error: ${err?.message || String(err)}`,
+          source: 'D1_ATOMIC',
+        };
+      }
+    }
+
+    // Fallback for non-D1 test execution
+    const allocated = Math.max(nowMs, store.memoryGlobalSlotMs || 0);
+    store.memoryGlobalSlotMs = allocated + spacingMs;
+    return {
+      success: true,
+      reservedSlotMs: allocated,
+      source: 'IN_MEMORY_FALLBACK',
+    };
+  }
+
   static async saveGoogleServiceCredentials(
     creds: StoredGoogleServiceCredentials
   ): Promise<void> {

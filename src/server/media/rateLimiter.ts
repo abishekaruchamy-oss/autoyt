@@ -1,3 +1,4 @@
+import { Repository } from '../db/repository';
 /**
  * rateLimiter.ts
  *
@@ -216,3 +217,75 @@ export const publicResolverCircuitBreaker = new ProviderCircuitBreaker(
   3,
   60000
 );
+
+
+export interface PacedSlotExecution {
+  allowed: boolean;
+  reservedSlotMs?: number;
+  waitedMs?: number;
+  error?: string;
+}
+
+/**
+ * Coordinates global Instagram outbound request pacing across all Cloudflare Worker isolates.
+ * 1. Checks circuit breaker. If OPEN, blocks execution immediately.
+ * 2. Obtains atomic slot reservation from D1 coordinator (or fails closed).
+ * 3. Enforces wait until reserved timestamp.
+ * 4. Re-checks remaining delay immediately before allowing request execution.
+ * 5. Guarantees request is never sent earlier than its reserved slot.
+ */
+export async function coordinateGlobalInstagramRequest(
+  customSpacingMs?: number
+): Promise<PacedSlotExecution> {
+  // 1. Circuit breaker guard
+  const cbCheck = publicResolverCircuitBreaker.canExecute();
+  if (!cbCheck.allowed) {
+    return {
+      allowed: false,
+      error: cbCheck.reason || 'Circuit breaker is OPEN or in trial mode.',
+    };
+  }
+
+  // 2. Atomic D1 reservation
+  const envSpacing = process.env.RESOLVER_REQUEST_SPACING_MS
+    ? parseInt(process.env.RESOLVER_REQUEST_SPACING_MS, 10)
+    : 2500;
+  const spacingMs = typeof customSpacingMs === 'number' ? customSpacingMs : envSpacing;
+
+  const reservation = await Repository.reserveGlobalInstagramSlot(spacingMs);
+  if (!reservation.success || typeof reservation.reservedSlotMs !== 'number') {
+    // FAIL CLOSED: Do not send an unreserved Instagram request
+    return {
+      allowed: false,
+      error: reservation.error || 'D1 Global Coordinator: Failed to obtain atomic slot reservation.',
+    };
+  }
+
+  const { reservedSlotMs } = reservation;
+  let now = Date.now();
+  let totalWaited = 0;
+
+  // 3. Wait until reserved timestamp
+  if (reservedSlotMs > now) {
+    const delay = reservedSlotMs - now;
+    await new Promise((resolve) => setTimeout(resolve, delay));
+    totalWaited += delay;
+  }
+
+  // 4. Recheck remaining delay immediately before returning
+  now = Date.now();
+  if (reservedSlotMs > now) {
+    const extraDelay = reservedSlotMs - now;
+    await new Promise((resolve) => setTimeout(resolve, extraDelay));
+    totalWaited += extraDelay;
+  }
+
+  // Also update local timestamp for isolate-level pacing
+  lastPublicRequestTime = Date.now();
+
+  return {
+    allowed: true,
+    reservedSlotMs,
+    waitedMs: totalWaited,
+  };
+}

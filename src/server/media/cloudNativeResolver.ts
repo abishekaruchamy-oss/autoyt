@@ -14,6 +14,7 @@ import {
   parseRetryAfterHeader,
   publicResolverCircuitBreaker,
   throttleResolverRequest,
+  coordinateGlobalInstagramRequest,
 } from './rateLimiter';
 
 interface PublicHttpResponse {
@@ -364,8 +365,19 @@ export class CloudNativePublicReelProvider implements IMediaProvider {
       };
     }
 
-    // 2. Respectful request pacing (sequential spacing)
-    await throttleResolverRequest();
+    // 2. Globally coordinated request pacing across all Cloudflare Worker isolates via D1 (Phase 10.3)
+    const coordination = await coordinateGlobalInstagramRequest();
+    if (!coordination.allowed) {
+      return {
+        success: false,
+        shortcode,
+        canonicalUrl,
+        provider: this.providerName,
+        status: coordination.error?.includes('Circuit breaker') ? 'RATE_LIMITED' : 'RESOLVER_UNAVAILABLE',
+        reason: `D1 Global Coordinator blocked outbound Instagram request (fail-closed): ${coordination.error || 'unauthorized'}`,
+        requiresManualMedia: false,
+      };
+    }
 
     try {
       // 3. Obtain anonymous public session cookies from Instagram landing page
