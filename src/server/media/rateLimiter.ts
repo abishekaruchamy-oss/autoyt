@@ -219,23 +219,31 @@ export const publicResolverCircuitBreaker = new ProviderCircuitBreaker(
 );
 
 
+export interface QueueHeartbeatContext {
+  itemId: string;
+  leaseToken: string;
+}
+
 export interface PacedSlotExecution {
   allowed: boolean;
   reservedSlotMs?: number;
+  actualDispatchMs?: number;
   waitedMs?: number;
   error?: string;
+  dispatchToken?: string;
 }
 
 /**
  * Coordinates global Instagram outbound request pacing across all Cloudflare Worker isolates.
  * 1. Checks circuit breaker. If OPEN, blocks execution immediately.
  * 2. Obtains atomic slot reservation from D1 coordinator (or fails closed).
- * 3. Enforces wait until reserved timestamp.
- * 4. Re-checks remaining delay immediately before allowing request execution.
- * 5. Guarantees request is never sent earlier than its reserved slot.
+ * 3. Enforces wait until reserved timestamp while heartbeating queue item lease.
+ * 4. Acquires exclusive D1 dispatch gate to enforce T_dispatch(N+1) - T_dispatch(N) >= spacingMs.
+ * 5. Returns active dispatchToken for cleanup via releaseGlobalInstagramSlot.
  */
 export async function coordinateGlobalInstagramRequest(
-  customSpacingMs?: number
+  customSpacingMs?: number,
+  queueContext?: QueueHeartbeatContext
 ): Promise<PacedSlotExecution> {
   // 1. Circuit breaker guard
   const cbCheck = publicResolverCircuitBreaker.canExecute();
@@ -246,7 +254,22 @@ export async function coordinateGlobalInstagramRequest(
     };
   }
 
-  // 2. Atomic D1 reservation
+  // 2. Validate active queue lease if in queue context
+  if (queueContext && queueContext.itemId && queueContext.leaseToken) {
+    const valid = await Repository.renewQueueItemLease(
+      queueContext.itemId,
+      queueContext.leaseToken,
+      180_000
+    );
+    if (!valid) {
+      return {
+        allowed: false,
+        error: 'Queue lease is invalid, revoked, or superseded before coordination.',
+      };
+    }
+  }
+
+  // 3. Atomic D1 reservation
   const envSpacing = process.env.RESOLVER_REQUEST_SPACING_MS
     ? parseInt(process.env.RESOLVER_REQUEST_SPACING_MS, 10)
     : 2500;
@@ -262,30 +285,139 @@ export async function coordinateGlobalInstagramRequest(
   }
 
   const { reservedSlotMs } = reservation;
-  let now = Date.now();
   let totalWaited = 0;
 
-  // 3. Wait until reserved timestamp
-  if (reservedSlotMs > now) {
-    const delay = reservedSlotMs - now;
-    await new Promise((resolve) => setTimeout(resolve, delay));
-    totalWaited += delay;
+  // 3. Queue lease heartbeat setup while waiting for slot
+  let leaseLost = false;
+  let heartbeatTimer: any = null;
+
+  if (queueContext && queueContext.itemId && queueContext.leaseToken) {
+    heartbeatTimer = setInterval(async () => {
+      try {
+        const renewed = await Repository.renewQueueItemLease(
+          queueContext.itemId,
+          queueContext.leaseToken,
+          180_000
+        );
+        if (!renewed) {
+          leaseLost = true;
+        }
+      } catch {
+        leaseLost = true;
+      }
+    }, 15_000);
   }
 
-  // 4. Recheck remaining delay immediately before returning
-  now = Date.now();
-  if (reservedSlotMs > now) {
-    const extraDelay = reservedSlotMs - now;
-    await new Promise((resolve) => setTimeout(resolve, extraDelay));
-    totalWaited += extraDelay;
+  try {
+    // Wait until scheduled slot timestamp
+    let now = Date.now();
+    if (reservedSlotMs > now) {
+      const initialDelay = reservedSlotMs - now;
+      await new Promise((resolve) => setTimeout(resolve, initialDelay));
+      totalWaited += initialDelay;
+    }
+
+    if (leaseLost) {
+      return {
+        allowed: false,
+        error: 'Queue lease lost or revoked while waiting for coordinator slot.',
+      };
+    }
+
+    // 4. Atomic Exclusive Dispatch Gate Acquisition
+    // Guarantees actual outbound dispatch spacing >= spacingMs regardless of predecessor latency or clock jitter
+    const dispatchToken = crypto.randomUUID();
+    let acquired = false;
+    let gateAttempts = 0;
+    const maxGateAttempts = 50;
+    let lastGateError: string | undefined;
+    let actualDispatchMs: number | undefined;
+
+    while (!acquired && gateAttempts < maxGateAttempts) {
+      if (leaseLost) {
+        return {
+          allowed: false,
+          error: 'Queue lease lost or revoked while acquiring dispatch gate.',
+        };
+      }
+
+      gateAttempts++;
+      const gateResult = await Repository.tryAcquireDispatchGate(
+        dispatchToken,
+        Date.now(),
+        spacingMs
+      );
+
+      if (gateResult.acquired) {
+        acquired = true;
+        actualDispatchMs = gateResult.actualDispatchMs;
+        break;
+      }
+
+      if (gateResult.error) {
+        lastGateError = gateResult.error;
+        if (
+          gateResult.error === 'MISSING_ROW' ||
+          gateResult.error.includes('quota') ||
+          gateResult.error.includes('timed out')
+        ) {
+          // Strict fail-closed on database errors
+          return {
+            allowed: false,
+            error: 'D1 Coordinator dispatch gate error: ' + gateResult.error,
+          };
+        }
+      }
+
+      const waitStep = Math.max(50, Math.min(gateResult.waitMs || 100, 2500));
+      await new Promise((resolve) => setTimeout(resolve, waitStep));
+      totalWaited += waitStep;
+
+      if (queueContext && queueContext.itemId && queueContext.leaseToken) {
+        const stillValid = await Repository.renewQueueItemLease(
+          queueContext.itemId,
+          queueContext.leaseToken,
+          180_000
+        );
+        if (!stillValid) {
+          leaseLost = true;
+          return {
+            allowed: false,
+            error: 'Queue lease lost or revoked during dispatch gate wait.',
+          };
+        }
+      }
+    }
+
+    if (!acquired) {
+      return {
+        allowed: false,
+        error: lastGateError || 'D1 Coordinator: Timed out waiting for exclusive dispatch gate.',
+      };
+    }
+
+    // Also update local timestamp for isolate-level pacing
+    lastPublicRequestTime = Date.now();
+
+    return {
+      allowed: true,
+      reservedSlotMs,
+      actualDispatchMs,
+      waitedMs: totalWaited,
+      dispatchToken,
+    };
+  } finally {
+    if (heartbeatTimer) {
+      clearInterval(heartbeatTimer);
+    }
   }
+}
 
-  // Also update local timestamp for isolate-level pacing
-  lastPublicRequestTime = Date.now();
-
-  return {
-    allowed: true,
-    reservedSlotMs,
-    waitedMs: totalWaited,
-  };
+/**
+ * Releases the active dispatch gate token in Cloudflare D1.
+ */
+export async function releaseGlobalInstagramSlot(dispatchToken?: string): Promise<void> {
+  if (dispatchToken) {
+    await Repository.releaseDispatchGate(dispatchToken);
+  }
 }

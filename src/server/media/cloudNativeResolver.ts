@@ -15,6 +15,7 @@ import {
   publicResolverCircuitBreaker,
   throttleResolverRequest,
   coordinateGlobalInstagramRequest,
+  releaseGlobalInstagramSlot,
 } from './rateLimiter';
 
 interface PublicHttpResponse {
@@ -344,7 +345,12 @@ export class CloudNativePublicReelProvider implements IMediaProvider {
   async resolve(
     _url: string,
     shortcode: string,
-    options?: { caption?: string; username?: string }
+    options?: {
+      caption?: string;
+      username?: string;
+      sandbox?: boolean;
+      queueContext?: { itemId: string; leaseToken: string };
+    }
   ): Promise<MediaResolutionResult> {
     const canonicalUrl = `https://www.instagram.com/reel/${shortcode}/`;
 
@@ -366,7 +372,7 @@ export class CloudNativePublicReelProvider implements IMediaProvider {
     }
 
     // 2. Globally coordinated request pacing across all Cloudflare Worker isolates via D1 (Phase 10.3)
-    const coordination = await coordinateGlobalInstagramRequest();
+    const coordination = await coordinateGlobalInstagramRequest(undefined, options?.queueContext);
     if (!coordination.allowed) {
       return {
         success: false,
@@ -539,6 +545,10 @@ export class CloudNativePublicReelProvider implements IMediaProvider {
         reason: `Cloud-native public Reel resolution failed: ${msg}`,
         requiresManualMedia: false,
       };
+    } finally {
+      if (coordination.dispatchToken) {
+        await releaseGlobalInstagramSlot(coordination.dispatchToken);
+      }
     }
   }
 }

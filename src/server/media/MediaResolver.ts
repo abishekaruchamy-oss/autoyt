@@ -482,6 +482,7 @@ export class MediaResolver {
       disablePublicNative?: boolean;
       caption?: string;
       username?: string;
+      queueContext?: { itemId: string; leaseToken: string };
     }
   ): Promise<MediaResolutionResult> {
     const extraction = extractReelShortcode(inputUrl);

@@ -1,8 +1,18 @@
 
 export interface SlotReservationResult {
   success: boolean;
+  reservationToken?: string;
   reservedSlotMs?: number;
   waitedMs?: number;
+  error?: string;
+  source: 'D1_ATOMIC' | 'IN_MEMORY_FALLBACK';
+}
+
+export interface DispatchGateResult {
+  acquired: boolean;
+  actualDispatchMs?: number;
+  nextAllowedMs?: number;
+  waitMs?: number;
   error?: string;
   source: 'D1_ATOMIC' | 'IN_MEMORY_FALLBACK';
 }
@@ -93,6 +103,12 @@ class DataStore {
   bulkBatches: BulkBatch[] = [];
   bulkQueueItems: BulkQueueItem[] = [];
   memoryGlobalSlotMs: number = 0;
+  memoryDispatchGate: {
+    activeToken: string | null;
+    expiresAt: number;
+    lastActualMs: number;
+    nextAllowedMs: number;
+  } | null = null;
 
   reset() {
     this.profiles = createInitialMonitoredProfiles();
@@ -109,6 +125,7 @@ class DataStore {
     this.bulkBatches = [];
     this.bulkQueueItems = [];
     this.memoryGlobalSlotMs = 0;
+    this.memoryDispatchGate = null;
   }
 }
 
@@ -1713,8 +1730,10 @@ export class Repository {
    */
   static async reserveGlobalInstagramSlot(
     spacingMs: number = 2500,
-    referenceNowMs?: number
+    referenceNowMs?: number,
+    customToken?: string
   ): Promise<SlotReservationResult> {
+    const token = customToken || crypto.randomUUID();
     const nowMs = typeof referenceNowMs === 'number' ? referenceNowMs : Date.now();
     const d1 = getD1Database();
 
@@ -1752,6 +1771,7 @@ export class Repository {
 
         return {
           success: true,
+          reservationToken: token,
           reservedSlotMs: Math.round(row.reserved_slot_ms),
           source: 'D1_ATOMIC',
         };
@@ -1769,9 +1789,188 @@ export class Repository {
     store.memoryGlobalSlotMs = allocated + spacingMs;
     return {
       success: true,
+      reservationToken: token,
       reservedSlotMs: allocated,
       source: 'IN_MEMORY_FALLBACK',
     };
+  }
+
+  /**
+   * Atomically acquires the exclusive dispatch gate for an outbound Instagram request.
+   *
+   * Invariants:
+   * 1. Single conditional SQL write with RETURNING.
+   * 2. Guarantees actual outbound dispatch spacing >= spacingMs (default 2500ms)
+   *    at the real mocked/live fetch() boundary, even when predecessor suffered
+   *    network latency or timer jitter.
+   * 3. Mutual exclusion: only 1 worker holds active_dispatch_token at a time.
+   * 4. Crash recovery: active_dispatch_token expires automatically after ttlMs (15s).
+   * 5. Fails closed on D1 errors or missing records.
+   */
+  static async tryAcquireDispatchGate(
+    token: string,
+    nowMs: number,
+    spacingMs: number = 2500,
+    ttlMs: number = 15000
+  ): Promise<DispatchGateResult> {
+    const d1 = getD1Database();
+
+    if (d1) {
+      try {
+        const updateSql = [
+          "UPDATE integrations_config",
+          "SET config_data = json_set(",
+          "  config_data,",
+          "  '$.active_dispatch_token', ?1,",
+          "  '$.active_dispatch_expires_at', ?2 + ?3,",
+          "  '$.last_actual_dispatch_ms', ?2,",
+          "  '$.next_allowed_dispatch_ms', ?2 + ?4,",
+          "  '$.last_dispatch_at_iso', datetime('now')",
+          "),",
+          "updated_at = datetime('now')",
+          "WHERE service_name = 'meta'",
+          "  AND (",
+          "    json_extract(config_data, '$.next_allowed_dispatch_ms') IS NULL",
+          "    OR ?2 >= CAST(json_extract(config_data, '$.next_allowed_dispatch_ms') AS INTEGER)",
+          "  )",
+          "  AND (",
+          "    json_extract(config_data, '$.active_dispatch_token') IS NULL",
+          "    OR json_extract(config_data, '$.active_dispatch_token') = ?1",
+          "    OR ?2 >= COALESCE(CAST(json_extract(config_data, '$.active_dispatch_expires_at') AS INTEGER), 0)",
+          "  )",
+          "RETURNING",
+          "  CAST(json_extract(config_data, '$.last_actual_dispatch_ms') AS INTEGER) as actual_dispatch_ms,",
+          "  CAST(json_extract(config_data, '$.next_allowed_dispatch_ms') AS INTEGER) as next_allowed_ms;"
+        ].join('\n');
+
+        const row = await d1
+          .prepare(updateSql)
+          .bind(token, nowMs, ttlMs, spacingMs)
+          .first<{ actual_dispatch_ms: number; next_allowed_ms: number }>();
+
+        if (row && typeof row.actual_dispatch_ms === 'number') {
+          return {
+            acquired: true,
+            actualDispatchMs: Math.round(row.actual_dispatch_ms),
+            nextAllowedMs: Math.round(row.next_allowed_ms),
+            source: 'D1_ATOMIC',
+          };
+        }
+
+        // If not acquired, inspect config_data to calculate precise wait time
+        const inspectSql = "SELECT config_data FROM integrations_config WHERE service_name = 'meta';";
+        const stateRow = await d1.prepare(inspectSql).first<{ config_data: string }>();
+
+        if (!stateRow) {
+          return {
+            acquired: false,
+            waitMs: spacingMs,
+            error: 'MISSING_ROW',
+            source: 'D1_ATOMIC',
+          };
+        }
+
+        let parsed: any = {};
+        try {
+          parsed = JSON.parse(stateRow.config_data);
+        } catch {
+          return {
+            acquired: false,
+            waitMs: spacingMs,
+            error: 'CORRUPT_CONFIG_JSON',
+            source: 'D1_ATOMIC',
+          };
+        }
+
+        const nextAllowed = Number(parsed.next_allowed_dispatch_ms || 0);
+        const activeToken = parsed.active_dispatch_token;
+        const activeExpires = Number(parsed.active_dispatch_expires_at || 0);
+
+        let targetTime = nextAllowed;
+        if (activeToken && activeExpires > nowMs) {
+          targetTime = Math.max(nextAllowed, activeExpires);
+        }
+
+        const waitMs = Math.max(50, targetTime - nowMs);
+        return {
+          acquired: false,
+          waitMs,
+          nextAllowedMs: nextAllowed,
+          source: 'D1_ATOMIC',
+        };
+      } catch (err: any) {
+        return {
+          acquired: false,
+          error: "D1 Coordinator dispatch gate error: " + (err?.message || String(err)),
+          source: 'D1_ATOMIC',
+        };
+      }
+    }
+
+    // Fallback for non-D1 test execution
+    const gate = store.memoryDispatchGate || {
+      activeToken: null,
+      expiresAt: 0,
+      lastActualMs: 0,
+      nextAllowedMs: 0,
+    };
+    store.memoryDispatchGate = gate;
+
+    const isTokenFree =
+      !gate.activeToken ||
+      gate.activeToken === token ||
+      nowMs >= gate.expiresAt;
+
+    const isSpacingSatisfied = !gate.nextAllowedMs || nowMs >= gate.nextAllowedMs;
+
+    if (isTokenFree && isSpacingSatisfied) {
+      gate.activeToken = token;
+      gate.expiresAt = nowMs + ttlMs;
+      gate.lastActualMs = nowMs;
+      gate.nextAllowedMs = nowMs + spacingMs;
+      return {
+        acquired: true,
+        actualDispatchMs: gate.lastActualMs,
+        nextAllowedMs: gate.nextAllowedMs,
+        source: 'IN_MEMORY_FALLBACK',
+      };
+    }
+
+    const waitMs = Math.max(50, gate.nextAllowedMs - nowMs);
+    return {
+      acquired: false,
+      waitMs,
+      nextAllowedMs: gate.nextAllowedMs,
+      source: 'IN_MEMORY_FALLBACK',
+    };
+  }
+
+  /**
+   * Releases the active dispatch token in Cloudflare D1 while preserving
+   * next_allowed_dispatch_ms so subsequent dispatches respect the interval.
+   */
+  static async releaseDispatchGate(token: string): Promise<void> {
+    const d1 = getD1Database();
+
+    if (d1) {
+      try {
+        const sql = [
+          "UPDATE integrations_config",
+          "SET config_data = json_set(config_data, '$.active_dispatch_token', null),",
+          "    updated_at = datetime('now')",
+          "WHERE service_name = 'meta'",
+          "  AND json_extract(config_data, '$.active_dispatch_token') = ?1;"
+        ].join('\n');
+        await d1.prepare(sql).bind(token).run();
+      } catch {
+        // Ignored; TTL provides guaranteed crash recovery
+      }
+      return;
+    }
+
+    if (store.memoryDispatchGate && store.memoryDispatchGate.activeToken === token) {
+      store.memoryDispatchGate.activeToken = null;
+    }
   }
 
   static async saveGoogleServiceCredentials(
@@ -2824,10 +3023,16 @@ export class Repository {
 
   static async updateBulkQueueItem(
     itemId: string,
-    updates: Partial<BulkQueueItem>
+    updates: Partial<BulkQueueItem>,
+    expectedLeaseToken?: string
   ): Promise<BulkQueueItem | null> {
     const existing = await this.getBulkQueueItemById(itemId);
     if (!existing) return null;
+
+    if (expectedLeaseToken && existing.lease_token !== expectedLeaseToken) {
+      // Lease token mismatch or superseded by another claim - fail-closed fencing
+      return null;
+    }
 
     const now = new Date().toISOString();
     const updated: BulkQueueItem = {
@@ -2838,36 +3043,101 @@ export class Repository {
 
     const d1 = getD1Database();
     if (d1) {
-      await d1
-        .prepare(`
+      const sql = expectedLeaseToken
+        ? `
+          UPDATE bulk_queue_items
+          SET job_id = ?, status = ?, lease_token = ?, lease_expires_at = ?,
+              attempts = ?, error_details = ?, result_summary = ?,
+              started_at = ?, completed_at = ?, updated_at = ?
+          WHERE id = ? AND lease_token = ?
+        `
+        : `
           UPDATE bulk_queue_items
           SET job_id = ?, status = ?, lease_token = ?, lease_expires_at = ?,
               attempts = ?, error_details = ?, result_summary = ?,
               started_at = ?, completed_at = ?, updated_at = ?
           WHERE id = ?
-        `)
-        .bind(
-          updated.job_id,
-          updated.status,
-          updated.lease_token,
-          updated.lease_expires_at,
-          updated.attempts,
-          updated.error_details,
-          updated.result_summary,
-          updated.started_at,
-          updated.completed_at,
-          now,
-          itemId
-        )
-        .run();
+        `;
+
+      const bindings: any[] = [
+        updated.job_id,
+        updated.status,
+        updated.lease_token,
+        updated.lease_expires_at,
+        updated.attempts,
+        updated.error_details,
+        updated.result_summary,
+        updated.started_at,
+        updated.completed_at,
+        now,
+        itemId,
+      ];
+      if (expectedLeaseToken) {
+        bindings.push(expectedLeaseToken);
+      }
+
+      const res = await d1.prepare(sql).bind(...bindings).run();
+      const changes = (res as any)?.meta?.changes ?? (res as any)?.changes ?? 0;
+      if (expectedLeaseToken && changes === 0) {
+        return null;
+      }
     } else {
       const idx = store.bulkQueueItems.findIndex((i) => i.id === itemId);
       if (idx !== -1) {
+        if (expectedLeaseToken && store.bulkQueueItems[idx].lease_token !== expectedLeaseToken) {
+          return null;
+        }
         store.bulkQueueItems[idx] = updated;
       }
     }
 
     return updated;
+  }
+
+  /**
+   * Extends the processing lease of a claimed bulk queue item while waiting
+   * for the D1 coordinator slot or long processing phases.
+   * Fails if the lease token has been superseded or the item is no longer PROCESSING.
+   */
+  static async renewQueueItemLease(
+    itemId: string,
+    leaseToken: string,
+    extensionMs: number = 180_000,
+    referenceNowMs?: number
+  ): Promise<boolean> {
+    const d1 = getD1Database();
+    const now = typeof referenceNowMs === 'number' ? referenceNowMs : Date.now();
+    const newExpiresAt = now + extensionMs;
+    const nowIso = new Date(now).toISOString();
+
+    if (d1) {
+      try {
+        const result = await d1
+          .prepare([
+            "UPDATE bulk_queue_items",
+            "SET lease_expires_at = ?,",
+            "    updated_at = ?",
+            "WHERE id = ?",
+            "  AND lease_token = ?",
+            "  AND status = 'PROCESSING'"
+          ].join('\n'))
+          .bind(newExpiresAt, nowIso, itemId, leaseToken)
+          .run();
+
+        const changes = (result as any)?.meta?.changes ?? (result as any)?.changes ?? 0;
+        return changes > 0;
+      } catch {
+        return false;
+      }
+    }
+
+    const item = store.bulkQueueItems.find(
+      (i) => i.id === itemId && i.lease_token === leaseToken && i.status === 'PROCESSING'
+    );
+    if (!item) return false;
+    item.lease_expires_at = newExpiresAt;
+    item.updated_at = nowIso;
+    return true;
   }
 
   static async getActiveProcessingQueueItem(): Promise<BulkQueueItem | null> {

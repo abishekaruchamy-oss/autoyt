@@ -797,7 +797,11 @@ export class PipelineService {
    */
   static async processSubmission(
     payload: ReelSubmissionPayload,
-    options?: { sandbox?: boolean; mockStream?: boolean }
+    options?: {
+      sandbox?: boolean;
+      mockStream?: boolean;
+      queueContext?: { itemId: string; leaseToken: string };
+    }
   ): Promise<UploadJob> {
     // 1. Mandatory Rights Confirmation Check (standing account-level declaration OR per-request confirmation)
     const standingRightsActive = await Repository.hasActiveRightsDeclaration();
@@ -898,6 +902,7 @@ export class PipelineService {
       sandbox: options?.sandbox,
       caption: payload.captionOverride,
       username: initialUsername !== 'creator' ? initialUsername : undefined,
+      queueContext: options?.queueContext,
     });
 
     // Handle distinct resolution statuses

@@ -301,6 +301,10 @@ export class BulkQueueService {
         {
           sandbox: options?.sandbox,
           mockStream: options?.mockStream,
+          queueContext: {
+            itemId: item.id,
+            leaseToken: item.lease_token || '',
+          },
         }
       );
 
@@ -321,15 +325,19 @@ export class BulkQueueService {
         errorDetails = job.error_details || 'Processing failed.';
       }
 
-      const updatedItem = await Repository.updateBulkQueueItem(item.id, {
-        job_id: job.id,
-        status: itemStatus,
-        result_summary: resultSummary,
-        error_details: errorDetails,
-        completed_at: isCompleted || isFailed ? new Date().toISOString() : null,
-        lease_token: isCompleted || isFailed ? null : item.lease_token,
-        lease_expires_at: isCompleted || isFailed ? null : item.lease_expires_at,
-      });
+      const updatedItem = await Repository.updateBulkQueueItem(
+        item.id,
+        {
+          job_id: job.id,
+          status: itemStatus,
+          result_summary: resultSummary,
+          error_details: errorDetails,
+          completed_at: isCompleted || isFailed ? new Date().toISOString() : null,
+          lease_token: isCompleted || isFailed ? null : item.lease_token,
+          lease_expires_at: isCompleted || isFailed ? null : item.lease_expires_at,
+        },
+        item.lease_token || undefined
+      );
 
       await Repository.recalculateBatchCounts(item.batch_id);
 
@@ -355,13 +363,17 @@ export class BulkQueueService {
       };
     } catch (err: any) {
       const errMsg = err instanceof Error ? err.message : String(err);
-      const failedItem = await Repository.updateBulkQueueItem(item.id, {
-        status: 'FAILED',
-        error_details: errMsg,
-        completed_at: new Date().toISOString(),
-        lease_token: null,
-        lease_expires_at: null,
-      });
+      const failedItem = await Repository.updateBulkQueueItem(
+        item.id,
+        {
+          status: 'FAILED',
+          error_details: errMsg,
+          completed_at: new Date().toISOString(),
+          lease_token: null,
+          lease_expires_at: null,
+        },
+        item.lease_token || undefined
+      );
 
       await Repository.recalculateBatchCounts(item.batch_id);
 
