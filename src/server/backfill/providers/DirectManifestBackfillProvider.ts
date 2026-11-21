@@ -9,7 +9,7 @@
  * - Zero budget, zero scraping overhead.
  */
 
-import { IBackfillDiscoveryProvider, BackfillDiscoveryResult } from './types';
+import { IBackfillDiscoveryProvider, BackfillDiscoveryResult, BackfillDiscoveryOptions } from './types';
 import { DiscoveredReelCandidate } from '@/types/backfill';
 
 export class DirectManifestBackfillProvider implements IBackfillDiscoveryProvider {
@@ -18,7 +18,7 @@ export class DirectManifestBackfillProvider implements IBackfillDiscoveryProvide
   async discoverReels(
     profileUrl: string,
     username: string,
-    options?: { manifestJson?: string; candidates?: DiscoveredReelCandidate[] }
+    options?: BackfillDiscoveryOptions
   ): Promise<BackfillDiscoveryResult> {
     try {
       let items: DiscoveredReelCandidate[] = options?.candidates || [];

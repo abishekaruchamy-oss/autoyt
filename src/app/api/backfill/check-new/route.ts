@@ -8,7 +8,7 @@ export async function POST(request: NextRequest) {
   if (authError) return authError;
 
   try {
-    const body = await request.json();
+    const body = (await request.json().catch(() => ({}))) as any;
     const { profileId } = body;
 
     if (!profileId) {

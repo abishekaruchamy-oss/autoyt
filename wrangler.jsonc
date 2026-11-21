@@ -17,6 +17,7 @@
     ]
   },
   "vars": {
+    "ENVIRONMENT": "production",
     "STORAGE_DEFAULT_FOLDER": "Instagram Reels Backup",
     "POLLING_INTERVAL_MINUTES": "30"
   },
@@ -27,5 +28,23 @@
       "database_id": "9a677418-27cc-46dd-bb6a-e988f8170975",
       "migrations_dir": "db/migrations"
     }
-  ]
+  ],
+  "env": {
+    "staging": {
+      "name": "autoshorts-staging",
+      "vars": {
+        "ENVIRONMENT": "staging",
+        "STORAGE_DEFAULT_FOLDER": "Instagram Reels Backup Staging",
+        "POLLING_INTERVAL_MINUTES": "30"
+      },
+      "d1_databases": [
+        {
+          "binding": "DB",
+          "database_name": "autoshorts-db-staging",
+          "database_id": "PLACEHOLDER_STAGING_D1_DATABASE_ID",
+          "migrations_dir": "db/migrations"
+        }
+      ]
+    }
+  }
 }

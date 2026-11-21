@@ -50,8 +50,12 @@ function isCloudflareWorkerRuntime(): boolean {
 async function performPublicHttpsGet(
   targetUrl: string,
   extraHeaders?: Record<string, string>,
-  timeoutMs: number = 12000
+  timeoutMs: number = 12000,
+  externalSignal?: AbortSignal
 ): Promise<PublicHttpResponse> {
+  if (externalSignal?.aborted) {
+    throw new Error('[ABORT] Outbound request cancelled before dispatch: ' + (externalSignal.reason || 'aborted'));
+  }
   const headers: Record<string, string> = {
     ...PUBLIC_WEB_HEADERS,
     ...(extraHeaders || {}),
@@ -96,6 +100,12 @@ async function performPublicHttpsGet(
           });
         });
 
+        if (externalSignal) {
+          externalSignal.addEventListener('abort', () => {
+            req.destroy(new Error('[ABORT] Dispatch lock expired or cancelled in-flight'));
+          });
+        }
+
         req.on('timeout', () => {
           req.destroy(new Error(`HTTPS request timed out after ${timeoutMs}ms`));
         });
@@ -108,6 +118,12 @@ async function performPublicHttpsGet(
 
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
+
+  if (externalSignal) {
+    externalSignal.addEventListener('abort', () => {
+      controller.abort(externalSignal.reason);
+    });
+  }
   try {
     const res = await fetch(targetUrl, {
       method: 'GET',
@@ -385,6 +401,11 @@ export class CloudNativePublicReelProvider implements IMediaProvider {
       };
     }
 
+    const lockController = coordination.controller;
+    if (lockController) {
+      lockController.startHeartbeat(5000);
+    }
+
     try {
       // 3. Obtain anonymous public session cookies from Instagram landing page
       const initRes = await performPublicHttpsGet('https://www.instagram.com/', undefined, 10000);
@@ -546,7 +567,9 @@ export class CloudNativePublicReelProvider implements IMediaProvider {
         requiresManualMedia: false,
       };
     } finally {
-      if (coordination.dispatchToken) {
+      if (lockController) {
+        await lockController.release();
+      } else if (coordination.dispatchToken) {
         await releaseGlobalInstagramSlot(coordination.dispatchToken);
       }
     }

@@ -224,6 +224,81 @@ export interface QueueHeartbeatContext {
   leaseToken: string;
 }
 
+/**
+ * Active Dispatch Lock Controller & Heartbeat Manager.
+ * Heartbeats active_dispatch_expires_at every 5s while outbound network requests
+ * are in flight, and provides an AbortSignal to cancel requests if the lock is lost.
+ */
+export class DispatchLockController {
+  private renewTimer: any = null;
+  private abortController = new AbortController();
+  private isLost = false;
+
+  constructor(
+    public readonly token: string,
+    public readonly spacingMs: number = 2500,
+    public readonly ttlMs: number = 15000
+  ) {}
+
+  get signal(): AbortSignal {
+    return this.abortController.signal;
+  }
+
+  get aborted(): boolean {
+    return this.abortController.signal.aborted;
+  }
+
+  startHeartbeat(intervalMs: number = 5000): void {
+    if (this.renewTimer) return;
+    this.renewTimer = setInterval(async () => {
+      try {
+        const ok = await Repository.renewDispatchGateLock(
+          this.token,
+          Date.now(),
+          this.ttlMs,
+          this.spacingMs
+        );
+        if (!ok) {
+          this.isLost = true;
+          this.abortController.abort(
+            new Error('[FENCING_ERROR] Dispatch lock expired or superseded in D1. Aborting in-flight request.')
+          );
+        }
+      } catch (err: any) {
+        this.isLost = true;
+        this.abortController.abort(
+          new Error(`[FENCING_ERROR] Failed to renew dispatch lock: ${err?.message || err}`)
+        );
+      }
+    }, intervalMs);
+  }
+
+  stopHeartbeat(): void {
+    if (this.renewTimer) {
+      clearInterval(this.renewTimer);
+      this.renewTimer = null;
+    }
+  }
+
+  async checkFencing(): Promise<boolean> {
+    if (this.isLost || this.abortController.signal.aborted) return false;
+    const held = await Repository.isDispatchGateHeld(this.token, Date.now());
+    if (!held) {
+      this.isLost = true;
+      this.abortController.abort(
+        new Error('[FENCING_ERROR] Dispatch lock is no longer held according to D1 fencing verification.')
+      );
+      return false;
+    }
+    return true;
+  }
+
+  async release(): Promise<void> {
+    this.stopHeartbeat();
+    await Repository.releaseDispatchGate(this.token);
+  }
+}
+
 export interface PacedSlotExecution {
   allowed: boolean;
   reservedSlotMs?: number;
@@ -231,6 +306,7 @@ export interface PacedSlotExecution {
   waitedMs?: number;
   error?: string;
   dispatchToken?: string;
+  controller?: DispatchLockController;
 }
 
 /**
@@ -399,12 +475,14 @@ export async function coordinateGlobalInstagramRequest(
     // Also update local timestamp for isolate-level pacing
     lastPublicRequestTime = Date.now();
 
+    const controller = new DispatchLockController(dispatchToken, spacingMs, 15000);
     return {
       allowed: true,
       reservedSlotMs,
       actualDispatchMs,
       waitedMs: totalWaited,
       dispatchToken,
+      controller,
     };
   } finally {
     if (heartbeatTimer) {

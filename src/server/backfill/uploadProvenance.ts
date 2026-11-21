@@ -52,6 +52,63 @@ export interface VerificationContext {
 
 const RECEIPT_SALT = 'autoshorts-provenance-v2';
 
+export const MAX_RECEIPT_VALIDITY_MS = 60 * 60 * 1000; // 1 hour max receipt validity
+
+/**
+ * Resolves the HMAC signing secret with strict production isolation.
+ * In production mode, default or missing dev keys are strictly prohibited.
+ */
+export function resolveProvenanceSigningKey(explicitSecret?: string): string {
+  if (explicitSecret && typeof explicitSecret === 'string' && explicitSecret.trim()) {
+    return explicitSecret.trim();
+  }
+
+  const envSecret =
+    typeof process !== 'undefined' && process.env
+      ? process.env.PROVENANCE_HMAC_SECRET || process.env.TOKEN_ENCRYPTION_KEY
+      : undefined;
+
+  if (envSecret && envSecret.trim()) {
+    return envSecret.trim();
+  }
+
+  const isProduction =
+    typeof process !== 'undefined' &&
+    process.env &&
+    (process.env.NODE_ENV === 'production' || process.env.AUTOSHORTS_PRODUCTION_MODE === 'true');
+
+  if (isProduction) {
+    throw new Error(
+      '[SECURITY_VIOLATION] Checkpoint advancement blocked: Production HMAC provenance secret (PROVENANCE_HMAC_SECRET or TOKEN_ENCRYPTION_KEY) is not provisioned in Worker environment. Dev signing keys are strictly forbidden in production mode.'
+    );
+  }
+
+  return 'autoshorts-default-dev-signing-key-32bytes-hex';
+}
+
+/**
+ * Checks whether an upload receipt has expired or has an invalid timestamp.
+ */
+export function isReceiptExpired(
+  receipt: VerifiedUploadReceipt,
+  maxAgeMs: number = MAX_RECEIPT_VALIDITY_MS
+): { valid: boolean; error?: string } {
+  const now = Date.now();
+  if (typeof receipt.verifiedAt !== 'number' || isNaN(receipt.verifiedAt)) {
+    return { valid: false, error: 'Invalid or missing receipt verification timestamp.' };
+  }
+  if (receipt.verifiedAt > now + 60_000) {
+    return { valid: false, error: 'Receipt verification timestamp is in the future.' };
+  }
+  if (now - receipt.verifiedAt > maxAgeMs) {
+    return {
+      valid: false,
+      error: `Receipt has expired (${Math.round((now - receipt.verifiedAt) / 1000)}s > ${maxAgeMs / 1000}s).`,
+    };
+  }
+  return { valid: true };
+}
+
 /**
  * Computes an HMAC-SHA256 signature across all canonical receipt properties.
  */
@@ -59,10 +116,7 @@ export function signUploadReceipt(
   payload: Omit<VerifiedUploadReceipt, 'signature'>,
   secret?: string
 ): string {
-  const key =
-    secret ||
-    process.env.TOKEN_ENCRYPTION_KEY ||
-    'autoshorts-default-dev-signing-key-32bytes-hex';
+  const key = resolveProvenanceSigningKey(secret);
 
   const canonical = [
     RECEIPT_SALT,
@@ -93,7 +147,12 @@ export function verifyReceiptSignature(
     return false;
   }
   const { signature, ...rest } = receipt;
-  const expected = signUploadReceipt(rest, secret);
+  let expected: string;
+  try {
+    expected = signUploadReceipt(rest, secret);
+  } catch {
+    return false;
+  }
   try {
     return crypto.timingSafeEqual(
       Buffer.from(signature, 'hex'),

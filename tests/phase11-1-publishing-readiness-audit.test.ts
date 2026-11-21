@@ -89,6 +89,7 @@ async function runPhase11ReadinessAudit() {
 
     // In production mode, mock adapter MUST fail-closed with SecurityViolationError
     process.env.AUTOSHORTS_PRODUCTION_MODE = 'true';
+    process.env.PROVENANCE_HMAC_SECRET = 'audit-test-provenance-secret-32-chars-long';
     await assert.rejects(
       async () => {
         await InstagramBackfillService.defaultSafeUploadAdapter(fakeReel);
@@ -206,6 +207,7 @@ async function runPhase11ReadinessAudit() {
 
     // Case 4a: Attempt to confirm upload with a simulated ID and missing receipt in production mode
     process.env.AUTOSHORTS_PRODUCTION_MODE = 'true';
+    process.env.PROVENANCE_HMAC_SECRET = 'audit-test-provenance-secret-32-chars-long';
     await assert.rejects(
       async () => {
         await BackfillRepository.confirmReelUploadSuccess({

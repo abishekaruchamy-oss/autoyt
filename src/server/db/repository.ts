@@ -1973,6 +1973,83 @@ export class Repository {
     }
   }
 
+  /**
+   * Heartbeats/renews the active dispatch lock while a long-running outbound request
+   * is in flight. Extends expires_at by ttlMs and pushes next_allowed forward.
+   * Strictly fails if the token was lost, expired, or superseded.
+   */
+  static async renewDispatchGateLock(
+    token: string,
+    nowMs: number,
+    ttlMs: number = 15000,
+    spacingMs: number = 2500
+  ): Promise<boolean> {
+    const d1 = getD1Database();
+
+    if (d1) {
+      try {
+        const sql = [
+          "UPDATE integrations_config",
+          "SET config_data = json_set(",
+          "  config_data,",
+          "  '$.active_dispatch_expires_at', ?2 + ?3,",
+          "  '$.next_allowed_dispatch_ms', ?2 + ?4,",
+          "  '$.last_heartbeat_at_iso', datetime('now')",
+          "),",
+          "updated_at = datetime('now')",
+          "WHERE service_name = 'meta'",
+          "  AND json_extract(config_data, '$.active_dispatch_token') = ?1",
+          "  AND ?2 < COALESCE(CAST(json_extract(config_data, '$.active_dispatch_expires_at') AS INTEGER), 0);"
+        ].join('\n');
+
+        const result = await d1.prepare(sql).bind(token, nowMs, ttlMs, spacingMs).run();
+        const changes = (result as any)?.meta?.changes ?? (result as any)?.changes ?? 0;
+        return changes > 0;
+      } catch {
+        return false;
+      }
+    }
+
+    if (store.memoryDispatchGate && store.memoryDispatchGate.activeToken === token) {
+      if (nowMs < store.memoryDispatchGate.expiresAt) {
+        store.memoryDispatchGate.expiresAt = nowMs + ttlMs;
+        store.memoryDispatchGate.nextAllowedMs = nowMs + spacingMs;
+        return true;
+      }
+    }
+    return false;
+  }
+
+  /**
+   * Fencing check: verifies whether token is currently the valid, unexpired holder
+   * of the exclusive dispatch lock.
+   */
+  static async isDispatchGateHeld(token: string, nowMs: number): Promise<boolean> {
+    const d1 = getD1Database();
+
+    if (d1) {
+      try {
+        const row = await d1
+          .prepare("SELECT config_data FROM integrations_config WHERE service_name = 'meta';")
+          .first<{ config_data: string }>();
+
+        if (!row || !row.config_data) return false;
+        const config = JSON.parse(row.config_data);
+        const activeToken = config.active_dispatch_token;
+        const expiresAt = Number(config.active_dispatch_expires_at || 0);
+
+        return activeToken === token && nowMs < expiresAt;
+      } catch {
+        return false;
+      }
+    }
+
+    if (store.memoryDispatchGate && store.memoryDispatchGate.activeToken === token) {
+      return nowMs < store.memoryDispatchGate.expiresAt;
+    }
+    return false;
+  }
+
   static async saveGoogleServiceCredentials(
     creds: StoredGoogleServiceCredentials
   ): Promise<void> {

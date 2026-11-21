@@ -8,7 +8,7 @@ export async function POST(request: NextRequest) {
   if (authError) return authError;
 
   try {
-    const body = await request.json().catch(() => ({}));
+    const body = (await request.json().catch(() => ({}))) as any;
     const { profileId, maxItems, allowRetryFailed } = body;
 
     if (!profileId || typeof profileId !== 'string') {
@@ -24,7 +24,7 @@ export async function POST(request: NextRequest) {
     });
 
     return NextResponse.json(
-      { success: true, ...result },
+      { ...result },
       { status: 200, headers: NO_STORE_HEADERS }
     );
   } catch (error) {

@@ -15,7 +15,7 @@
 
 import { getD1Database } from '../db/d1Client';
 import { isGenuineYouTubeVideoId } from './InstagramBackfillService';
-import { VerifiedUploadReceipt, verifyReceiptSignature } from './uploadProvenance';
+import { VerifiedUploadReceipt, verifyReceiptSignature, isReceiptExpired } from './uploadProvenance';
 import {
   BackfillProfile,
   BackfillReel,
@@ -34,6 +34,8 @@ function getIsoDate(date: Date = new Date()): string {
 }
 
 export class BackfillRepository {
+  public static consumedReceiptIds: Set<string> = new Set();
+
   /**
    * Helper to ensure D1 database is available
    */
@@ -741,6 +743,7 @@ export class BackfillRepository {
     driveFileId?: string;
     driveFileUrl?: string;
     dateStr?: string;
+    receipt?: VerifiedUploadReceipt;
   }): Promise<void> {
     const d1 = this.getDb();
     const nowIso = new Date().toISOString();
@@ -779,6 +782,19 @@ export class BackfillRepository {
         );
       }
 
+      const expiry = isReceiptExpired(payload.receipt);
+      if (!expiry.valid) {
+        throw new Error(
+          `[SECURITY_VIOLATION] Checkpoint advancement blocked: ${expiry.error || 'Receipt has expired.'}`
+        );
+      }
+
+      if (this.consumedReceiptIds.has(payload.receipt.receiptId)) {
+        throw new Error(
+          `[SECURITY_VIOLATION] Checkpoint advancement blocked: Upload receipt ${payload.receipt.receiptId} has already been consumed (replay attack detected).`
+        );
+      }
+
       if (
         payload.receipt.reelId !== payload.reelId ||
         payload.receipt.profileId !== payload.profileId ||
@@ -802,6 +818,10 @@ export class BackfillRepository {
           );
         }
       }
+    }
+
+    if (payload.receipt) {
+      this.consumedReceiptIds.add(payload.receipt.receiptId);
     }
 
     // Update Reel status
@@ -921,20 +941,31 @@ export class BackfillRepository {
   static async reconcileUncertainUpload(
     reelId: string,
     profileId: string,
-    confirmedVideoId?: string
+    confirmedVideoId?: string,
+    receipt?: VerifiedUploadReceipt
   ): Promise<{ reconciled: boolean; status: string }> {
     const reel = await this.getReelById(reelId);
     if (!reel) return { reconciled: false, status: 'NOT_FOUND' };
 
     const nowIso = new Date().toISOString();
+    const isProduction =
+      process.env.NODE_ENV === 'production' ||
+      process.env.AUTOSHORTS_PRODUCTION_MODE === 'true';
 
     if (confirmedVideoId) {
+      if (isProduction && !receipt) {
+        throw new Error(
+          `[SECURITY_VIOLATION] Checkpoint advancement blocked: Ambiguous upload reconciliation in production requires a cryptographically verified provenance receipt. Plain video IDs are strictly rejected.`
+        );
+      }
+
       // Reconciled as successful upload
       await this.confirmReelUploadSuccess({
         reelId,
         profileId,
         youtubeVideoId: confirmedVideoId,
         youtubeVideoUrl: `https://youtube.com/shorts/${confirmedVideoId}`,
+        receipt,
       });
 
       await this.recordUploadAttempt({

@@ -21,11 +21,18 @@ export interface BackfillDiscoveryResult {
   error?: string;
 }
 
+export interface BackfillDiscoveryOptions {
+  maxItems?: number;
+  customHtml?: string;
+  manifestJson?: string;
+  candidates?: DiscoveredReelCandidate[];
+}
+
 export interface IBackfillDiscoveryProvider {
   readonly providerName: string;
   discoverReels(
     profileUrl: string,
     username: string,
-    options?: { maxItems?: number; customHtml?: string }
+    options?: BackfillDiscoveryOptions
   ): Promise<BackfillDiscoveryResult>;
 }
