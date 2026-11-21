@@ -1,0 +1,639 @@
+'use client';
+
+import React, { useState, useEffect, useCallback, useMemo } from 'react';
+import Link from 'next/link';
+import {
+  Compass,
+  Film,
+  Calendar,
+  CheckCircle2,
+  AlertCircle,
+  Clock,
+  Play,
+  Pause,
+  RefreshCw,
+  ExternalLink,
+  ShieldCheck,
+  Radio,
+  ArrowRight,
+  TrendingUp,
+  AlertTriangle,
+} from 'lucide-react';
+import { fetchJsonWithTimeout } from '@/lib/apiClient';
+import {
+  BackfillProfile,
+  BackfillReel,
+  BackfillCheckpoint,
+  BackfillProviderHealth,
+  BackfillDashboardSummary,
+} from '@/types/backfill';
+
+export default function BackfillDashboardPage() {
+  const [profileUrl, setProfileUrl] = useState('');
+  const [confirmedRights, setConfirmedRights] = useState(false);
+  const [submitting, setSubmitting] = useState(false);
+  const [processingBatch, setProcessingBatch] = useState(false);
+  const [checkingNew, setCheckingNew] = useState(false);
+  const [loadingSummary, setLoadingSummary] = useState(true);
+
+  const [summary, setSummary] = useState<BackfillDashboardSummary | null>(null);
+  const [feedback, setFeedback] = useState<{
+    type: 'success' | 'error' | 'info';
+    message: string;
+  } | null>(null);
+
+  // Client-side validation preview
+  const validatedUsername = useMemo(() => {
+    if (!profileUrl.trim()) return null;
+    const match = profileUrl.match(/(?:https?:\/\/)?(?:www\.)?instagram\.com\/([A-Za-z0-9._]{1,30})/i);
+    return match && match[1] ? match[1].toLowerCase() : null;
+  }, [profileUrl]);
+
+  const loadSummary = useCallback(async () => {
+    try {
+      setLoadingSummary(true);
+      const res = await fetchJsonWithTimeout<{ success: boolean } & BackfillDashboardSummary>(
+        '/api/backfill/status'
+      );
+      if (res.ok && res.data?.success) {
+        setSummary(res.data);
+      }
+    } catch (err) {
+      console.error('Failed to load backfill summary:', err);
+    } finally {
+      setLoadingSummary(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    loadSummary();
+    const timer = setInterval(loadSummary, 30000);
+    return () => clearInterval(timer);
+  }, [loadSummary]);
+
+  const handleSubmitProfile = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!validatedUsername) {
+      setFeedback({ type: 'error', message: 'Please enter a valid Instagram profile URL.' });
+      return;
+    }
+    if (!confirmedRights) {
+      setFeedback({
+        type: 'error',
+        message: 'Compliance requirement: You must confirm distribution rights before submitting.',
+      });
+      return;
+    }
+
+    try {
+      setSubmitting(true);
+      setFeedback({ type: 'info', message: `Discovering public Reels for @${validatedUsername}...` });
+
+      const res = await fetchJsonWithTimeout<{
+        success: boolean;
+        profile?: BackfillProfile;
+        inventoryCount?: number;
+        error?: string;
+      }>('/api/backfill/submit', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          profileUrl,
+          confirmedRights: true,
+        }),
+      });
+
+      if (res.ok && res.data?.success) {
+        setFeedback({
+          type: 'success',
+          message: `Successfully indexed ${res.data.inventoryCount || 0} Reels from @${validatedUsername}! Historical backfill queue established.`,
+        });
+        setProfileUrl('');
+        loadSummary();
+      } else {
+        setFeedback({
+          type: 'error',
+          message: res.data?.error || 'Failed to submit profile for backfill.',
+        });
+      }
+    } catch (err) {
+      setFeedback({ type: 'error', message: `Submission error: ${(err as Error).message}` });
+    } finally {
+      setSubmitting(false);
+    }
+  };
+
+  const handleProcessNext = async () => {
+    if (!summary?.profile) return;
+    try {
+      setProcessingBatch(true);
+      setFeedback({ type: 'info', message: 'Processing next eligible Reels in daily batch...' });
+
+      const res = await fetchJsonWithTimeout<{
+        success: boolean;
+        processedCount: number;
+        failedCount: number;
+        pausedQuota: boolean;
+        reason?: string;
+      }>('/api/backfill/process-next', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          profileId: summary.profile.id,
+          maxItems: 5,
+        }),
+      });
+
+      if (res.ok && res.data?.success) {
+        setFeedback({
+          type: 'success',
+          message: `Daily batch complete: ${res.data.processedCount} uploaded, ${res.data.failedCount} failed. ${res.data.reason || ''}`,
+        });
+        loadSummary();
+      } else {
+        setFeedback({
+          type: 'error',
+          message: res.data?.reason || 'Batch processing encountered an issue.',
+        });
+      }
+    } catch (err) {
+      setFeedback({ type: 'error', message: `Batch execution error: ${(err as Error).message}` });
+    } finally {
+      setProcessingBatch(false);
+    }
+  };
+
+  const handlePauseToggle = async () => {
+    if (!summary?.profile) return;
+    const isPaused = summary.profile.is_paused;
+    const endpoint = isPaused ? '/api/backfill/resume' : '/api/backfill/pause';
+
+    try {
+      const res = await fetchJsonWithTimeout<{ success: boolean }>(endpoint, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ profileId: summary.profile.id }),
+      });
+
+      if (res.ok && res.data?.success) {
+        loadSummary();
+      }
+    } catch (err) {
+      console.error('Failed to toggle pause:', err);
+    }
+  };
+
+  const handleCheckNewArrivals = async () => {
+    if (!summary?.profile) return;
+    try {
+      setCheckingNew(true);
+      const res = await fetchJsonWithTimeout<{
+        success: boolean;
+        newArrivalsCount: number;
+        duplicatesSkipped: number;
+      }>('/api/backfill/check-new', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ profileId: summary.profile.id }),
+      });
+
+      if (res.ok && res.data?.success) {
+        setFeedback({
+          type: 'success',
+          message: `Checked profile: ${res.data.newArrivalsCount} new arrivals queued, ${res.data.duplicatesSkipped} duplicates skipped.`,
+        });
+        loadSummary();
+      }
+    } catch (err) {
+      setFeedback({ type: 'error', message: `Check failed: ${(err as Error).message}` });
+    } finally {
+      setCheckingNew(false);
+    }
+  };
+
+  const p = summary?.profile;
+  const cp = summary?.checkpoint;
+  const usage = summary?.todayUsage;
+
+  return (
+    <div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 py-8 space-y-8">
+      {/* Top Header */}
+      <div className="flex flex-col md:flex-row md:items-center md:justify-between gap-4 border-b border-gray-800 pb-6">
+        <div>
+          <div className="flex items-center gap-3">
+            <div className="p-2 bg-gradient-to-tr from-pink-500 to-amber-500 rounded-lg text-white">
+              <Compass className="w-6 h-6" />
+            </div>
+            <div>
+              <h1 className="text-2xl font-bold text-white tracking-tight">
+                Instagram Profile Backfill Engine
+              </h1>
+              <p className="text-sm text-gray-400">
+                Persistent Profile-to-YouTube Shorts Migration with Zero Meta API Dependencies
+              </p>
+            </div>
+          </div>
+        </div>
+
+        <div className="flex items-center gap-3">
+          <button
+            onClick={loadSummary}
+            disabled={loadingSummary}
+            className="flex items-center gap-2 px-3 py-1.5 text-xs font-medium text-gray-300 bg-gray-900 border border-gray-700 rounded hover:bg-gray-800 transition"
+          >
+            <RefreshCw className={`w-3.5 h-3.5 ${loadingSummary ? 'animate-spin' : ''}`} />
+            Refresh
+          </button>
+          <Link
+            href="/"
+            className="text-xs text-gray-400 hover:text-gray-200 transition underline underline-offset-4"
+          >
+            Back to Dashboard
+          </Link>
+        </div>
+      </div>
+
+      {/* Feedback Banner */}
+      {feedback && (
+        <div
+          className={`p-4 rounded-lg flex items-start gap-3 border ${
+            feedback.type === 'success'
+              ? 'bg-emerald-950/40 border-emerald-800/60 text-emerald-300'
+              : feedback.type === 'error'
+              ? 'bg-red-950/40 border-red-800/60 text-red-300'
+              : 'bg-blue-950/40 border-blue-800/60 text-blue-300'
+          }`}
+        >
+          {feedback.type === 'success' ? (
+            <CheckCircle2 className="w-5 h-5 shrink-0 mt-0.5" />
+          ) : feedback.type === 'error' ? (
+            <AlertCircle className="w-5 h-5 shrink-0 mt-0.5" />
+          ) : (
+            <RefreshCw className="w-5 h-5 shrink-0 mt-0.5 animate-spin" />
+          )}
+          <span className="text-sm">{feedback.message}</span>
+        </div>
+      )}
+
+      {/* Profile Submission Form */}
+      <div className="bg-gray-900/60 border border-gray-800 rounded-xl p-6 shadow-sm">
+        <h2 className="text-lg font-semibold text-white mb-2 flex items-center gap-2">
+          <Film className="w-5 h-5 text-pink-400" />
+          Submit Instagram Profile for Backfill
+        </h2>
+        <p className="text-sm text-gray-400 mb-6">
+          Enter an Instagram profile URL. AutoShorts will discover available public Reels, construct a historical inventory sorted newest to oldest, and upload five Reels per day to YouTube Shorts.
+        </p>
+
+        <form onSubmit={handleSubmitProfile} className="space-y-4">
+          <div>
+            <label className="block text-xs font-semibold text-gray-300 uppercase tracking-wider mb-1">
+              Profile URL
+            </label>
+            <div className="flex flex-col sm:flex-row gap-3">
+              <input
+                type="text"
+                placeholder="https://www.instagram.com/creator_handle/"
+                value={profileUrl}
+                onChange={(e) => setProfileUrl(e.target.value)}
+                className="flex-1 bg-black/50 border border-gray-700 rounded-lg px-4 py-2.5 text-sm text-white placeholder-gray-500 focus:outline-none focus:ring-2 focus:ring-pink-500/50"
+              />
+              <button
+                type="submit"
+                disabled={submitting || !validatedUsername || !confirmedRights}
+                className="px-6 py-2.5 bg-gradient-to-r from-pink-600 to-amber-600 hover:from-pink-500 hover:to-amber-500 disabled:opacity-50 text-white font-medium text-sm rounded-lg transition shadow flex items-center justify-center gap-2"
+              >
+                {submitting ? (
+                  <>
+                    <RefreshCw className="w-4 h-4 animate-spin" />
+                    Discovering...
+                  </>
+                ) : (
+                  <>
+                    <Radio className="w-4 h-4" />
+                    Ingest & Backfill
+                  </>
+                )}
+              </button>
+            </div>
+            {validatedUsername && (
+              <p className="text-xs text-emerald-400 mt-1.5 flex items-center gap-1">
+                <CheckCircle2 className="w-3.5 h-3.5" />
+                Valid Instagram handle: <strong>@{validatedUsername}</strong>
+              </p>
+            )}
+          </div>
+
+          <div className="p-3.5 bg-black/40 border border-gray-800 rounded-lg flex items-start gap-3">
+            <input
+              type="checkbox"
+              id="confirmRights"
+              checked={confirmedRights}
+              onChange={(e) => setConfirmedRights(e.target.checked)}
+              className="mt-1 h-4 w-4 rounded border-gray-700 text-pink-600 focus:ring-pink-500"
+            />
+            <label htmlFor="confirmRights" className="text-xs text-gray-300 leading-relaxed cursor-pointer">
+              <strong className="text-white">Content Rights Confirmation:</strong> I hereby certify that I own, or hold express written licensing/reuse authorization for, all Reels published on this profile. I understand that AutoShorts operates strictly with authorized content and enforces zero-evasion compliance.
+            </label>
+          </div>
+        </form>
+      </div>
+
+      {/* Progress & Metrics Dashboard */}
+      {p && (
+        <div className="space-y-6">
+          {/* Status Metrics Grid */}
+          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
+            {/* 1. Historical Backfill Snapshot */}
+            <div className="bg-gray-900/60 border border-gray-800 rounded-xl p-5">
+              <div className="flex items-center justify-between text-gray-400 text-xs mb-2">
+                <span>HISTORICAL BACKFILL</span>
+                <Film className="w-4 h-4 text-pink-400" />
+              </div>
+              <div className="text-2xl font-bold text-white">
+                {cp?.last_completed_position || 0} / {summary.historicalInventoryCount || 0}
+              </div>
+              <div className="w-full bg-gray-800 h-2 rounded-full mt-3 overflow-hidden">
+                <div
+                  className="bg-gradient-to-r from-pink-500 to-amber-500 h-full rounded-full transition-all duration-500"
+                  style={{
+                    width: `${
+                      summary.historicalInventoryCount > 0
+                        ? Math.min(
+                            100,
+                            Math.round(
+                              ((cp?.last_completed_position || 0) / summary.historicalInventoryCount) *
+                                100
+                            )
+                          )
+                        : 0
+                    }%`,
+                  }}
+                />
+              </div>
+              <p className="text-xs text-gray-400 mt-2">
+                Order: Newest to oldest historical snapshot
+              </p>
+            </div>
+
+            {/* 2. Today's Uploads (Limit: 5) */}
+            <div className="bg-gray-900/60 border border-gray-800 rounded-xl p-5">
+              <div className="flex items-center justify-between text-gray-400 text-xs mb-2">
+                <span>TODAY&apos;S UPLOADS</span>
+                <Calendar className="w-4 h-4 text-emerald-400" />
+              </div>
+              <div className="text-2xl font-bold text-white">
+                {usage?.upload_count || 0} / {usage?.max_daily_limit || 5}
+              </div>
+              <div className="text-xs text-gray-400 mt-3 flex items-center justify-between">
+                <span>Daily Limit: 5/day</span>
+                <span
+                  className={
+                    (usage?.upload_count || 0) >= (usage?.max_daily_limit || 5)
+                      ? 'text-amber-400 font-semibold'
+                      : 'text-emerald-400 font-semibold'
+                  }
+                >
+                  {(usage?.upload_count || 0) >= (usage?.max_daily_limit || 5)
+                    ? 'Limit Reached'
+                    : 'Slots Open'}
+                </span>
+              </div>
+              <p className="text-xs text-gray-500 mt-1">Quota resets daily at 00:00 UTC</p>
+            </div>
+
+            {/* 3. Next Reel in Queue */}
+            <div className="bg-gray-900/60 border border-gray-800 rounded-xl p-5">
+              <div className="flex items-center justify-between text-gray-400 text-xs mb-2">
+                <span>NEXT QUEUE POSITION</span>
+                <ArrowRight className="w-4 h-4 text-blue-400" />
+              </div>
+              <div className="text-lg font-bold text-white truncate">
+                {summary.nextReel ? (
+                  `Pos ${summary.nextReel.historical_position}: #${summary.nextReel.shortcode}`
+                ) : (
+                  <span className="text-gray-500">None Pending</span>
+                )}
+              </div>
+              <p className="text-xs text-gray-400 mt-3">
+                {summary.currentReel ? (
+                  <span className="text-amber-400 font-medium">Currently in-flight...</span>
+                ) : (
+                  'Ready for scheduled run'
+                )}
+              </p>
+            </div>
+
+            {/* 4. Failure & Checkpoint Health */}
+            <div className="bg-gray-900/60 border border-gray-800 rounded-xl p-5">
+              <div className="flex items-center justify-between text-gray-400 text-xs mb-2">
+                <span>FAILED REELS</span>
+                <AlertTriangle className="w-4 h-4 text-amber-400" />
+              </div>
+              <div className="text-2xl font-bold text-white">{summary.failedCount}</div>
+              <p className="text-xs text-gray-400 mt-3">
+                {summary.failedCount === 0
+                  ? 'Zero failed items'
+                  : 'Preserved at position; never skipped'}
+              </p>
+            </div>
+          </div>
+
+          {/* Action Bar */}
+          <div className="bg-gray-900/40 border border-gray-800 rounded-xl p-4 flex flex-wrap items-center justify-between gap-4">
+            <div className="flex items-center gap-3">
+              <div className="text-sm text-gray-300">
+                Active Profile: <strong className="text-white">@{p.username}</strong>
+                {p.display_name && ` (${p.display_name})`}
+              </div>
+              <span
+                className={`text-xs px-2 py-0.5 rounded-full font-medium ${
+                  p.is_paused
+                    ? 'bg-amber-950 text-amber-300 border border-amber-800'
+                    : 'bg-emerald-950 text-emerald-300 border border-emerald-800'
+                }`}
+              >
+                {p.is_paused ? 'PAUSED' : 'ACTIVE'}
+              </span>
+            </div>
+
+            <div className="flex items-center gap-2">
+              <button
+                onClick={handlePauseToggle}
+                className="px-3 py-1.5 bg-gray-800 hover:bg-gray-700 text-gray-200 text-xs font-medium rounded-lg transition flex items-center gap-1.5"
+              >
+                {p.is_paused ? <Play className="w-3.5 h-3.5 text-emerald-400" /> : <Pause className="w-3.5 h-3.5 text-amber-400" />}
+                {p.is_paused ? 'Resume' : 'Pause'}
+              </button>
+
+              <button
+                onClick={handleCheckNewArrivals}
+                disabled={checkingNew}
+                className="px-3 py-1.5 bg-gray-800 hover:bg-gray-700 text-gray-200 text-xs font-medium rounded-lg transition flex items-center gap-1.5"
+              >
+                <RefreshCw className={`w-3.5 h-3.5 ${checkingNew ? 'animate-spin' : ''}`} />
+                Check New Reels
+              </button>
+
+              <button
+                onClick={handleProcessNext}
+                disabled={
+                  processingBatch ||
+                  p.is_paused ||
+                  (usage?.upload_count || 0) >= (usage?.max_daily_limit || 5)
+                }
+                className="px-4 py-1.5 bg-gradient-to-r from-pink-600 to-amber-600 hover:from-pink-500 hover:to-amber-500 disabled:opacity-50 text-white text-xs font-medium rounded-lg transition flex items-center gap-1.5 shadow"
+              >
+                {processingBatch ? (
+                  <>
+                    <RefreshCw className="w-3.5 h-3.5 animate-spin" />
+                    Uploading...
+                  </>
+                ) : (
+                  <>
+                    <Play className="w-3.5 h-3.5" />
+                    Process Daily Batch (Max 5)
+                  </>
+                )}
+              </button>
+            </div>
+          </div>
+
+          {/* Provider Health Cards */}
+          <div className="bg-gray-900/60 border border-gray-800 rounded-xl p-5">
+            <h3 className="text-sm font-semibold text-white mb-3 flex items-center gap-2">
+              <ShieldCheck className="w-4 h-4 text-emerald-400" />
+              Non-Meta Discovery Provider Health Status
+            </h3>
+            <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
+              {summary.providerHealth.map((prov) => (
+                <div
+                  key={prov.provider_name}
+                  className="bg-black/40 border border-gray-800 rounded-lg p-3.5 space-y-2"
+                >
+                  <div className="flex items-center justify-between">
+                    <span className="text-xs font-semibold text-gray-200">{prov.provider_name}</span>
+                    <span
+                      className={`text-[10px] px-2 py-0.5 rounded font-medium ${
+                        prov.status === 'HEALTHY'
+                          ? 'bg-emerald-950 text-emerald-400 border border-emerald-800'
+                          : prov.status === 'DEGRADED'
+                          ? 'bg-amber-950 text-amber-400 border border-amber-800'
+                          : 'bg-gray-800 text-gray-400 border border-gray-700'
+                      }`}
+                    >
+                      {prov.status}
+                    </span>
+                  </div>
+                  <div className="text-xs text-gray-400 flex items-center justify-between">
+                    <span>Success Rate:</span>
+                    <span className="text-gray-200 font-medium">{prov.success_rate_percent}%</span>
+                  </div>
+                  <div className="text-[11px] text-gray-500 truncate">
+                    Calls: {prov.total_calls} | Failed: {prov.failed_calls}
+                  </div>
+                  {prov.last_error && (
+                    <div className="text-[10px] text-red-400/90 truncate" title={prov.last_error}>
+                      Error: {prov.last_error}
+                    </div>
+                  )}
+                </div>
+              ))}
+            </div>
+          </div>
+
+          {/* Reel Inventory Snapshot Table */}
+          <div className="bg-gray-900/60 border border-gray-800 rounded-xl overflow-hidden shadow-sm">
+            <div className="p-4 border-b border-gray-800 flex items-center justify-between">
+              <h3 className="text-sm font-semibold text-white">
+                Historical Reel Inventory (Newest to Oldest)
+              </h3>
+              <span className="text-xs text-gray-400">
+                Total Inventory: {summary.recentReels.length} Reels
+              </span>
+            </div>
+
+            <div className="overflow-x-auto">
+              <table className="w-full text-left border-collapse text-xs">
+                <thead>
+                  <tr className="border-b border-gray-800 bg-black/40 text-gray-400">
+                    <th className="py-2.5 px-4 font-medium">Position</th>
+                    <th className="py-2.5 px-4 font-medium">Queue</th>
+                    <th className="py-2.5 px-4 font-medium">Shortcode</th>
+                    <th className="py-2.5 px-4 font-medium">Published</th>
+                    <th className="py-2.5 px-4 font-medium">Status</th>
+                    <th className="py-2.5 px-4 font-medium">YouTube Shorts</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-gray-800/60 text-gray-300">
+                  {summary.recentReels.map((reel) => (
+                    <tr key={reel.id} className="hover:bg-gray-800/30 transition">
+                      <td className="py-3 px-4 font-medium text-white">
+                        {reel.historical_position !== null ? `#${reel.historical_position}` : '—'}
+                      </td>
+                      <td className="py-3 px-4">
+                        <span
+                          className={`text-[10px] px-1.5 py-0.5 rounded font-mono ${
+                            reel.queue_type === 'HISTORICAL'
+                              ? 'bg-purple-950 text-purple-300 border border-purple-800'
+                              : 'bg-blue-950 text-blue-300 border border-blue-800'
+                          }`}
+                        >
+                          {reel.queue_type}
+                        </span>
+                      </td>
+                      <td className="py-3 px-4">
+                        <a
+                          href={reel.canonical_url}
+                          target="_blank"
+                          rel="noreferrer"
+                          className="text-pink-400 hover:text-pink-300 underline underline-offset-2 flex items-center gap-1 font-mono"
+                        >
+                          {reel.shortcode}
+                          <ExternalLink className="w-3 h-3" />
+                        </a>
+                      </td>
+                      <td className="py-3 px-4 text-gray-400">
+                        {new Date(reel.published_at).toLocaleDateString()}
+                      </td>
+                      <td className="py-3 px-4">
+                        <span
+                          className={`text-[10px] px-2 py-0.5 rounded font-medium ${
+                            reel.processing_status === 'COMPLETED'
+                              ? 'bg-emerald-950 text-emerald-400 border border-emerald-800'
+                              : reel.processing_status === 'PROCESSING'
+                              ? 'bg-amber-950 text-amber-400 border border-amber-800 animate-pulse'
+                              : reel.processing_status === 'FAILED'
+                              ? 'bg-red-950 text-red-400 border border-red-800'
+                              : 'bg-gray-800 text-gray-300 border border-gray-700'
+                          }`}
+                        >
+                          {reel.processing_status}
+                        </span>
+                      </td>
+                      <td className="py-3 px-4">
+                        {reel.youtube_video_id ? (
+                          <a
+                            href={reel.youtube_video_url || `https://youtube.com/shorts/${reel.youtube_video_id}`}
+                            target="_blank"
+                            rel="noreferrer"
+                            className="text-emerald-400 hover:text-emerald-300 underline underline-offset-2 flex items-center gap-1"
+                          >
+                            Watch Short ({reel.youtube_video_id})
+                            <ExternalLink className="w-3 h-3" />
+                          </a>
+                        ) : (
+                          <span className="text-gray-500">—</span>
+                        )}
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}

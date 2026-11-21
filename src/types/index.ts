@@ -463,3 +463,6 @@ export type MediaResolutionStatus =
   | 'ACCESS_RESTRICTED'
   | 'NOT_FOUND'
   | 'ERROR';
+
+// Persistent Instagram Profile Backfill Engine Types
+export * from './backfill';
