@@ -31,6 +31,7 @@ import {
   validateReconciliationMatch,
 } from '../src/server/backfill/InstagramBackfillService';
 import { GoogleDriveService } from '../src/server/services/googleDriveService';
+import { verifyYouTubeUploadProvenance } from '../src/server/backfill/uploadProvenance';
 
 console.log('================================================================');
 console.log('AUTOSHORTS PHASE 11.1 — PRE-LIVE PUBLISHING READINESS AUDIT');
@@ -203,32 +204,57 @@ async function runPhase11ReadinessAudit() {
     assert.strictEqual(claim.claimed, true);
     const reelToTest = claim.reel!;
 
-    // Case 4a: Attempt to confirm upload with a simulated ID in production mode
+    // Case 4a: Attempt to confirm upload with a simulated ID and missing receipt in production mode
     process.env.AUTOSHORTS_PRODUCTION_MODE = 'true';
     await assert.rejects(
       async () => {
         await BackfillRepository.confirmReelUploadSuccess({
           reelId: reelToTest.id,
           profileId,
-          youtubeVideoId: 'yt_p11_priv_flower_01', // Synthetic ID
+          youtubeVideoId: 'yt_p11_priv_flower_01', // Synthetic ID without receipt
           youtubeVideoUrl: 'https://youtube.com/shorts/yt_p11_priv_flower_01',
         });
       },
-      (err: any) => err.message.includes('[SECURITY_VIOLATION] Checkpoint advancement blocked: Simulated or invalid YouTube video ID'),
-      'Simulated video ID must be rejected in production mode'
+      (err: any) => err.message.includes('[SECURITY_VIOLATION] Checkpoint advancement blocked'),
+      'Simulated video ID without receipt must be rejected in production mode'
     );
 
     // Verify checkpoint did NOT advance
     const chkAfterSimulated = await BackfillRepository.getCheckpoint(profileId);
     assert.strictEqual(chkAfterSimulated?.last_completed_position, 0, 'Checkpoint position MUST remain at 0');
 
-    // Case 4b: Confirm with a genuine YouTube video ID
+    // Case 4b: Confirm with a genuine YouTube video ID and cryptographically verified receipt
     const genuineId = 'dQw4w9WgXcQ';
+    const auditAttemptId = 'att_audit_01';
+    const auditTag = `[IG:${reelToTest.shortcode}:${auditAttemptId}]`;
+    const provenanceResult = verifyYouTubeUploadProvenance(
+      {
+        id: genuineId,
+        channelId: 'UC_AUDIT_CHANNEL',
+        title: `Nature Timelapse ${auditTag} #Shorts`,
+        description: `Clean timelapse ${auditTag} #Shorts`,
+        privacyStatus: 'private',
+        uploadStatus: 'uploaded',
+        publishedAt: Date.now(),
+      },
+      {
+        profileId,
+        reelId: reelToTest.id,
+        shortcode: reelToTest.shortcode,
+        attemptId: auditAttemptId,
+        attemptTag: auditTag,
+        targetChannelId: 'UC_AUDIT_CHANNEL',
+        attemptTimestamp: Date.now(),
+      }
+    );
+    assert.strictEqual(provenanceResult.success, true);
+
     await BackfillRepository.confirmReelUploadSuccess({
       reelId: reelToTest.id,
       profileId,
       youtubeVideoId: genuineId,
       youtubeVideoUrl: `https://youtube.com/shorts/${genuineId}`,
+      receipt: provenanceResult.receipt,
       driveFileId: 'drive_archived_file_01',
     });
 

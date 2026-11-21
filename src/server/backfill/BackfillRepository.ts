@@ -15,6 +15,7 @@
 
 import { getD1Database } from '../db/d1Client';
 import { isGenuineYouTubeVideoId } from './InstagramBackfillService';
+import { VerifiedUploadReceipt, verifyReceiptSignature } from './uploadProvenance';
 import {
   BackfillProfile,
   BackfillReel,
@@ -745,17 +746,62 @@ export class BackfillRepository {
     const nowIso = new Date().toISOString();
     const dateStr = payload.dateStr || getIsoDate();
 
-    if (process.env.NODE_ENV === 'production' || process.env.AUTOSHORTS_PRODUCTION_MODE === 'true') {
-      if (!isGenuineYouTubeVideoId(payload.youtubeVideoId)) {
-        throw new Error(
-          `[SECURITY_VIOLATION] Checkpoint advancement blocked: Simulated or invalid YouTube video ID '${payload.youtubeVideoId}' in production mode.`
-        );
-      }
-    }
-
-    const reel = await this.getReelById(payload.reelId);
+        const reel = await this.getReelById(payload.reelId);
     if (!reel) {
       throw new Error(`Reel ${payload.reelId} not found.`);
+    }
+
+    // Idempotency: If already completed, do not duplicate records or re-increment usage
+    if (reel.processing_status === 'COMPLETED') {
+      return;
+    }
+
+    const isProduction =
+      process.env.NODE_ENV === 'production' ||
+      process.env.AUTOSHORTS_PRODUCTION_MODE === 'true';
+
+    if (isProduction) {
+      if (!payload.receipt) {
+        throw new Error(
+          `[SECURITY_VIOLATION] Checkpoint advancement blocked: A cryptographically verified production upload receipt is strictly required in production mode.`
+        );
+      }
+
+      if (payload.receipt.receiptType !== 'PRODUCTION_VERIFIED') {
+        throw new Error(
+          `[SECURITY_VIOLATION] Checkpoint advancement blocked: Simulated or test receipt type '${payload.receipt.receiptType}' cannot advance a production checkpoint.`
+        );
+      }
+
+      if (!verifyReceiptSignature(payload.receipt)) {
+        throw new Error(
+          `[SECURITY_VIOLATION] Checkpoint advancement blocked: Invalid or tampered upload receipt signature.`
+        );
+      }
+
+      if (
+        payload.receipt.reelId !== payload.reelId ||
+        payload.receipt.profileId !== payload.profileId ||
+        payload.receipt.youtubeVideoId !== payload.youtubeVideoId
+      ) {
+        throw new Error(
+          `[SECURITY_VIOLATION] Checkpoint advancement blocked: Receipt metadata does not match reel (${payload.reelId}) or video ID (${payload.youtubeVideoId}).`
+        );
+      }
+
+      if (payload.receipt.privacyStatus !== 'private') {
+        throw new Error(
+          `[SECURITY_VIOLATION] Checkpoint advancement blocked: Receipt privacyStatus is '${payload.receipt.privacyStatus}', strictly expected 'private'.`
+        );
+      }
+    } else {
+      if (payload.receipt && payload.receipt.receiptType === 'PRODUCTION_VERIFIED') {
+        if (!verifyReceiptSignature(payload.receipt)) {
+          throw new Error(
+            `[SECURITY_VIOLATION] Checkpoint advancement blocked: Invalid upload receipt signature.`
+          );
+        }
+      }
     }
 
     // Update Reel status

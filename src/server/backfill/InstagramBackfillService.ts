@@ -16,6 +16,7 @@
  */
 
 import { BackfillRepository } from './BackfillRepository';
+import { VerifiedUploadReceipt } from './uploadProvenance';
 import { PublicWebBackfillProvider } from './providers/PublicWebBackfillProvider';
 import { RemoteReclipBackfillProvider } from './providers/RemoteReclipBackfillProvider';
 import { DirectManifestBackfillProvider } from './providers/DirectManifestBackfillProvider';
