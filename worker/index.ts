@@ -10,6 +10,11 @@ import { Repository } from '../src/server/db/repository';
 
 export interface CloudflareEnv {
   DB?: any; // Cloudflare D1 Database binding
+  ENVIRONMENT?: string;
+  PASSIVE_STAGING_MODE?: string;
+  DISABLE_SCHEDULED_POLLING?: string;
+  DISABLE_AUTOMATIC_BACKFILL?: string;
+  DISABLE_AUTOMATIC_UPLOADS?: string;
   GOOGLE_CLIENT_ID?: string;
   GOOGLE_CLIENT_SECRET?: string;
   GOOGLE_REDIRECT_URI?: string;
@@ -24,6 +29,11 @@ export interface CloudflareEnv {
 }
 
 const FORWARDED_ENV_KEYS = [
+  'ENVIRONMENT',
+  'PASSIVE_STAGING_MODE',
+  'DISABLE_SCHEDULED_POLLING',
+  'DISABLE_AUTOMATIC_BACKFILL',
+  'DISABLE_AUTOMATIC_UPLOADS',
   'GOOGLE_CLIENT_ID',
   'GOOGLE_CLIENT_SECRET',
   'GOOGLE_REDIRECT_URI',
@@ -71,6 +81,20 @@ export default {
 
     // Acceptance Test Execution Endpoint (Cloudflare Worker Native)
     if (url.pathname === '/api/acceptance/execute-phase11' && request.method === 'POST') {
+      if (
+        env.ENVIRONMENT === 'staging' ||
+        process.env.ENVIRONMENT === 'staging' ||
+        env.PASSIVE_STAGING_MODE === 'true' ||
+        process.env.PASSIVE_STAGING_MODE === 'true'
+      ) {
+        return new Response(
+          JSON.stringify({
+            success: false,
+            message: 'Passive staging mode: automated live job execution is disabled in staging.',
+          }),
+          { status: 403, headers: { 'Content-Type': 'application/json' } }
+        );
+      }
       const jobId = '6db7e23e-17aa-45db-b41f-3e1354565f34';
       console.log(`[Phase 11 Acceptance] Starting real execution for job ${jobId}...`);
 
@@ -133,6 +157,19 @@ export default {
    */
   async scheduled(event: ScheduledEvent, env: CloudflareEnv, ctx: ExecutionContext): Promise<void> {
     applyWorkerEnv(env);
+
+    // Staging and Passive Guard: Do not execute any background polling or publishing in staging
+    if (
+      env.ENVIRONMENT === 'staging' ||
+      process.env.ENVIRONMENT === 'staging' ||
+      env.PASSIVE_STAGING_MODE === 'true' ||
+      process.env.PASSIVE_STAGING_MODE === 'true' ||
+      env.DISABLE_SCHEDULED_POLLING === 'true' ||
+      process.env.DISABLE_SCHEDULED_POLLING === 'true'
+    ) {
+      console.log(`[Cloudflare Cron] Scheduled polling is DISABLED in staging/passive mode. No action taken.`);
+      return;
+    }
 
     ctx.waitUntil(
       (async () => {

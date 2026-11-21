@@ -38,6 +38,9 @@ import {
 
 export interface CloudflareEnv {
   DB?: any; // Cloudflare D1 Database binding
+  ENVIRONMENT?: string;
+  PASSIVE_STAGING_MODE?: string;
+  DISABLE_SCHEDULED_POLLING?: string;
   GOOGLE_CLIENT_ID?: string;
   GOOGLE_CLIENT_SECRET?: string;
   GOOGLE_REDIRECT_URI?: string;
@@ -520,6 +523,18 @@ export default {
     if (env.GOOGLE_CLIENT_ID) process.env.GOOGLE_CLIENT_ID = env.GOOGLE_CLIENT_ID;
     if (env.GOOGLE_CLIENT_SECRET) process.env.GOOGLE_CLIENT_SECRET = env.GOOGLE_CLIENT_SECRET;
     if (env.TOKEN_ENCRYPTION_KEY) process.env.TOKEN_ENCRYPTION_KEY = env.TOKEN_ENCRYPTION_KEY;
+
+    if (
+      env.ENVIRONMENT === 'staging' ||
+      process.env.ENVIRONMENT === 'staging' ||
+      (env as any).PASSIVE_STAGING_MODE === 'true' ||
+      process.env.PASSIVE_STAGING_MODE === 'true' ||
+      (env as any).DISABLE_SCHEDULED_POLLING === 'true' ||
+      process.env.DISABLE_SCHEDULED_POLLING === 'true'
+    ) {
+      console.log(`[Cloudflare Cron] Scheduled polling is DISABLED in staging/passive mode. No action taken.`);
+      return;
+    }
 
     ctx.waitUntil(
       (async () => {

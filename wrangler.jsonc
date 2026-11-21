@@ -32,10 +32,17 @@
   "env": {
     "staging": {
       "name": "autoshorts-staging",
+      "triggers": {
+        "crons": []
+      },
       "vars": {
         "ENVIRONMENT": "staging",
         "STORAGE_DEFAULT_FOLDER": "Instagram Reels Backup Staging",
-        "POLLING_INTERVAL_MINUTES": "30"
+        "POLLING_INTERVAL_MINUTES": "0",
+        "PASSIVE_STAGING_MODE": "true",
+        "DISABLE_SCHEDULED_POLLING": "true",
+        "DISABLE_AUTOMATIC_BACKFILL": "true",
+        "DISABLE_AUTOMATIC_UPLOADS": "true"
       },
       "d1_databases": [
         {
