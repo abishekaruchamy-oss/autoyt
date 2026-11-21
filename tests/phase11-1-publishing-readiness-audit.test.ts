@@ -83,6 +83,7 @@ async function runPhase11ReadinessAudit() {
     // In dev mode (non-production), defaultSafeUploadAdapter produces mock payload
     delete process.env.NODE_ENV;
     delete process.env.AUTOSHORTS_PRODUCTION_MODE;
+    delete process.env.RECEIPT_SIGNING_SECRET;
     const devMock = await InstagramBackfillService.defaultSafeUploadAdapter(fakeReel);
     assert.strictEqual(devMock.success, true);
     assert.strictEqual(devMock.videoId, 'yt_backfill_Flower01');
@@ -144,6 +145,7 @@ async function runPhase11ReadinessAudit() {
 
     // Reset production flag for controlled tests
     delete process.env.AUTOSHORTS_PRODUCTION_MODE;
+    delete process.env.RECEIPT_SIGNING_SECRET;
 
     // ========================================================================
     // Test 3: Real vs. Simulated Video ID Validation
@@ -206,6 +208,7 @@ async function runPhase11ReadinessAudit() {
 
     // Case 4a: Attempt to confirm upload with a simulated ID and missing receipt in production mode
     process.env.AUTOSHORTS_PRODUCTION_MODE = 'true';
+    process.env.RECEIPT_SIGNING_SECRET = 'audit-production-signing-secret-32bytes-hex-val';
     await assert.rejects(
       async () => {
         await BackfillRepository.confirmReelUploadSuccess({
@@ -264,6 +267,7 @@ async function runPhase11ReadinessAudit() {
     console.log('✓ Checkpoint guard verified: Simulated IDs blocked; genuine YouTube video ID advanced checkpoint to 1.');
 
     delete process.env.AUTOSHORTS_PRODUCTION_MODE;
+    delete process.env.RECEIPT_SIGNING_SECRET;
 
     // ========================================================================
     // Test 5: Atomic Duplicate Prevention

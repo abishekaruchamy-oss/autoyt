@@ -8,11 +8,17 @@
  * Checkpoint advancement requires an authentic, cryptographically signed
  * VerifiedUploadReceipt tied to the exact profile, Reel, channel, attempt ID,
  * and verified private visibility.
+ *
+ * Web Crypto API compliant for Cloudflare Workers runtime with Node.js fallback.
  */
 
 import crypto from 'node:crypto';
 
+export const RECEIPT_VERSION = '2.0';
+export const MAX_RECEIPT_LIFETIME_MS = 24 * 60 * 60 * 1000; // 24 hours
+
 export interface VerifiedUploadReceipt {
+  version: string;
   receiptId: string;
   receiptType: 'PRODUCTION_VERIFIED' | 'SIMULATION_TEST';
   profileId: string;
@@ -25,6 +31,7 @@ export interface VerifiedUploadReceipt {
   privacyStatus: 'private';
   attemptTag: string;
   verifiedAt: number;
+  expiresAt: number;
   signature: string;
 }
 
@@ -48,57 +55,234 @@ export interface VerificationContext {
   attemptTimestamp: number;
   maxWindowMs?: number;
   signingSecret?: string;
+  expectedTitleSnippet?: string;
 }
 
 const RECEIPT_SALT = 'autoshorts-provenance-v2';
 
 /**
- * Computes an HMAC-SHA256 signature across all canonical receipt properties.
+ * Builds a deterministic canonical serialized representation of an upload receipt.
+ * Every security-sensitive field is explicitly bound.
+ */
+export function buildCanonicalReceiptString(
+  payload: Omit<VerifiedUploadReceipt, 'signature'> | Partial<VerifiedUploadReceipt>
+): string {
+  const version = payload.version || RECEIPT_VERSION;
+  const receiptId = payload.receiptId || '';
+  const receiptType = payload.receiptType || 'SIMULATION_TEST';
+  const profileId = payload.profileId || '';
+  const reelId = payload.reelId || '';
+  const shortcode = payload.shortcode || '';
+  const attemptId = payload.attemptId || '';
+  const channelId = payload.channelId || '';
+  const youtubeVideoId = payload.youtubeVideoId || '';
+  const youtubeVideoUrl =
+    payload.youtubeVideoUrl || `https://youtube.com/shorts/${youtubeVideoId}`;
+  const privacyStatus = payload.privacyStatus || 'private';
+  const attemptTag = payload.attemptTag || '';
+  const verifiedAt = payload.verifiedAt ?? 0;
+  const expiresAt =
+    payload.expiresAt ?? (verifiedAt ? verifiedAt + MAX_RECEIPT_LIFETIME_MS : 0);
+
+  return [
+    `salt=${RECEIPT_SALT}`,
+    `v=${version}`,
+    `rid=${receiptId}`,
+    `rtype=${receiptType}`,
+    `pid=${profileId}`,
+    `reel=${reelId}`,
+    `sc=${shortcode}`,
+    `att=${attemptId}`,
+    `chan=${channelId}`,
+    `ytid=${youtubeVideoId}`,
+    `yturl=${youtubeVideoUrl}`,
+    `priv=${privacyStatus}`,
+    `tag=${attemptTag}`,
+    `vat=${verifiedAt}`,
+    `exp=${expiresAt}`,
+  ].join('|');
+}
+
+/**
+ * Resolves the signing secret according to strict production isolation rules.
+ * In production mode:
+ * - Must be provisioned via environment binding (RECEIPT_SIGNING_SECRET or TOKEN_ENCRYPTION_KEY).
+ * - Predictable fallback keys or test keys throw immediately (fail-closed).
+ * - Minimum entropy requirement (>= 32 characters).
+ */
+export function getReceiptSigningSecret(explicitSecret?: string): string {
+  const isProduction =
+    process.env.NODE_ENV === 'production' ||
+    process.env.AUTOSHORTS_PRODUCTION_MODE === 'true';
+
+  if (isProduction) {
+    const prodSecret =
+      process.env.RECEIPT_SIGNING_SECRET ||
+      process.env.TOKEN_ENCRYPTION_KEY;
+
+    if (!prodSecret) {
+      throw new Error(
+        `[SECURITY_VIOLATION] Production receipt signing secret is missing. Set RECEIPT_SIGNING_SECRET in environment bindings. Fail-closed.`
+      );
+    }
+
+    if (
+      prodSecret.includes('test') ||
+      prodSecret.includes('dev') ||
+      prodSecret.includes('default') ||
+      prodSecret.includes('mock') ||
+      prodSecret.length < 32
+    ) {
+      throw new Error(
+        `[SECURITY_VIOLATION] Insecure or test signing key cannot be used in production mode. Key must be high-entropy and isolated.`
+      );
+    }
+
+    if (explicitSecret && explicitSecret !== prodSecret) {
+      if (
+        explicitSecret.includes('test') ||
+        explicitSecret.includes('dev') ||
+        explicitSecret.includes('default') ||
+        explicitSecret.includes('mock')
+      ) {
+        throw new Error(
+          `[SECURITY_VIOLATION] Test signing secret rejected in production mode.`
+        );
+      }
+    }
+
+    return explicitSecret || prodSecret;
+  }
+
+  // Non-production / test mode
+  if (explicitSecret) {
+    return explicitSecret;
+  }
+  if (process.env.RECEIPT_SIGNING_SECRET) {
+    return process.env.RECEIPT_SIGNING_SECRET;
+  }
+  if (process.env.TOKEN_ENCRYPTION_KEY) {
+    return process.env.TOKEN_ENCRYPTION_KEY;
+  }
+  return 'autoshorts-dev-test-signing-key-32bytes-hex-only';
+}
+
+/**
+ * Asynchronous HMAC-SHA256 signature using the standard Web Crypto API.
+ * Cloudflare Workers native runtime compatible.
+ */
+export async function signUploadReceiptWebCrypto(
+  canonicalPayload: string,
+  secretKey: string
+): Promise<string> {
+  const subtle =
+    globalThis.crypto?.subtle ||
+    (crypto as any).webcrypto?.subtle;
+
+  if (!subtle) {
+    throw new Error('[CRYPTO_ERROR] Web Crypto subtle API unavailable.');
+  }
+
+  const enc = new TextEncoder();
+  const keyData = enc.encode(secretKey);
+  const cryptoKey = await subtle.importKey(
+    'raw',
+    keyData,
+    { name: 'HMAC', hash: 'SHA-256' },
+    false,
+    ['sign']
+  );
+
+  const sigBuffer = await subtle.sign(
+    'HMAC',
+    cryptoKey,
+    enc.encode(canonicalPayload)
+  );
+  return Buffer.from(sigBuffer).toString('hex');
+}
+
+/**
+ * Asynchronous HMAC-SHA256 verification using the standard Web Crypto API.
+ * Provides timing-safe constant-time comparison natively in Cloudflare Workers.
+ */
+export async function verifyReceiptSignatureWebCrypto(
+  canonicalPayload: string,
+  signatureHex: string,
+  secretKey: string
+): Promise<boolean> {
+  try {
+    const subtle =
+      globalThis.crypto?.subtle ||
+      (crypto as any).webcrypto?.subtle;
+
+    if (!subtle) {
+      return false;
+    }
+
+    const enc = new TextEncoder();
+    const keyData = enc.encode(secretKey);
+    const cryptoKey = await subtle.importKey(
+      'raw',
+      keyData,
+      { name: 'HMAC', hash: 'SHA-256' },
+      false,
+      ['verify']
+    );
+
+    const sigBytes = Buffer.from(signatureHex, 'hex');
+    return await subtle.verify(
+      'HMAC',
+      cryptoKey,
+      sigBytes,
+      enc.encode(canonicalPayload)
+    );
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Synchronous HMAC-SHA256 signing for Node.js / worker synchronous execution paths.
+ * Generates identical bit-for-bit RFC 2104 signatures as signUploadReceiptWebCrypto.
  */
 export function signUploadReceipt(
-  payload: Omit<VerifiedUploadReceipt, 'signature'>,
+  payload: Omit<VerifiedUploadReceipt, 'signature'> | any,
   secret?: string
 ): string {
-  const key =
-    secret ||
-    process.env.TOKEN_ENCRYPTION_KEY ||
-    'autoshorts-default-dev-signing-key-32bytes-hex';
-
-  const canonical = [
-    RECEIPT_SALT,
-    payload.receiptId,
-    payload.receiptType,
-    payload.profileId,
-    payload.reelId,
-    payload.shortcode,
-    payload.attemptId,
-    payload.channelId,
-    payload.youtubeVideoId,
-    payload.privacyStatus,
-    payload.attemptTag,
-    payload.verifiedAt,
-  ].join('::');
-
+  const key = getReceiptSigningSecret(secret);
+  const canonical = buildCanonicalReceiptString(payload);
   return crypto.createHmac('sha256', key).update(canonical).digest('hex');
 }
 
 /**
- * Cryptographically verifies an upload receipt signature.
+ * Synchronous timing-safe verification of an upload receipt signature.
  */
 export function verifyReceiptSignature(
-  receipt: VerifiedUploadReceipt,
+  receipt: VerifiedUploadReceipt | any,
   secret?: string
 ): boolean {
   if (!receipt || !receipt.signature || typeof receipt.signature !== 'string') {
     return false;
   }
-  const { signature, ...rest } = receipt;
-  const expected = signUploadReceipt(rest, secret);
+
+  let key: string;
   try {
-    return crypto.timingSafeEqual(
-      Buffer.from(signature, 'hex'),
-      Buffer.from(expected, 'hex')
-    );
+    key = getReceiptSigningSecret(secret);
+  } catch {
+    return false; // Fail closed on missing/invalid key
+  }
+
+  const { signature, ...rest } = receipt;
+  const canonical = buildCanonicalReceiptString(rest);
+  const expected = crypto.createHmac('sha256', key).update(canonical).digest('hex');
+
+  try {
+    const sigBuf = Buffer.from(signature, 'hex');
+    const expBuf = Buffer.from(expected, 'hex');
+    if (sigBuf.length !== expBuf.length) {
+      return false;
+    }
+    return crypto.timingSafeEqual(sigBuf, expBuf);
   } catch {
     return false;
   }
@@ -112,8 +296,9 @@ export function verifyReceiptSignature(
  * 3. Authorized channel matching.
  * 4. Strict private visibility check.
  * 5. Attempt correlation tag check in description or title.
- * 6. Attempt window timestamp check.
- * 7. Upload status check.
+ * 6. Attempt window timestamp check (freshness).
+ * 7. Upload and processing status check.
+ * 8. Title and metadata integrity check.
  *
  * If and only if all checks pass, issues a cryptographically signed VerifiedUploadReceipt.
  */
@@ -165,6 +350,13 @@ export function verifyYouTubeUploadProvenance(
   }
 
   // Check 5: Unique Attempt Correlation Tag
+  if (!ctx.attemptTag || typeof ctx.attemptTag !== 'string' || ctx.attemptTag.trim() === '') {
+    return {
+      success: false,
+      error: `[PROVENANCE_ERROR] Invalid verification context: Unique attempt correlation tag is missing or empty.`,
+    };
+  }
+
   const hasTag =
     Boolean(video.description && video.description.includes(ctx.attemptTag)) ||
     Boolean(video.title && video.title.includes(ctx.attemptTag));
@@ -176,7 +368,7 @@ export function verifyYouTubeUploadProvenance(
     };
   }
 
-  // Check 6: Attempt Window Check
+  // Check 6: Attempt Window Check (freshness)
   const windowMs = ctx.maxWindowMs ?? 15 * 60 * 1000;
   const timeDiff = Math.abs(video.publishedAt - ctx.attemptTimestamp);
   if (timeDiff > windowMs) {
@@ -198,8 +390,20 @@ export function verifyYouTubeUploadProvenance(
     };
   }
 
+  // Check 8: Metadata integrity (if expected snippet provided)
+  if (ctx.expectedTitleSnippet && !video.title.includes(ctx.expectedTitleSnippet)) {
+    return {
+      success: false,
+      error: `[PROVENANCE_ERROR] Metadata mismatch: Video title '${video.title}' does not contain expected snippet '${ctx.expectedTitleSnippet}'.`,
+    };
+  }
+
+  const now = Date.now();
+  const expiresAt = now + MAX_RECEIPT_LIFETIME_MS;
+
   // Provenance verified: Issue signed production receipt
   const receiptBase: Omit<VerifiedUploadReceipt, 'signature'> = {
+    version: RECEIPT_VERSION,
     receiptId: crypto.randomUUID(),
     receiptType: 'PRODUCTION_VERIFIED',
     profileId: ctx.profileId,
@@ -211,7 +415,8 @@ export function verifyYouTubeUploadProvenance(
     youtubeVideoUrl: `https://youtube.com/shorts/${video.id}`,
     privacyStatus: 'private',
     attemptTag: ctx.attemptTag,
-    verifiedAt: Date.now(),
+    verifiedAt: now,
+    expiresAt,
   };
 
   const signature = signUploadReceipt(receiptBase, ctx.signingSecret);
@@ -238,8 +443,13 @@ export function createSimulationReceipt(params: {
   youtubeVideoId: string;
   attemptTag: string;
   signingSecret?: string;
+  expiresAt?: number;
 }): VerifiedUploadReceipt {
+  const now = Date.now();
+  const expiresAt = params.expiresAt ?? (now + MAX_RECEIPT_LIFETIME_MS);
+
   const receiptBase: Omit<VerifiedUploadReceipt, 'signature'> = {
+    version: RECEIPT_VERSION,
     receiptId: crypto.randomUUID(),
     receiptType: 'SIMULATION_TEST',
     profileId: params.profileId,
@@ -251,7 +461,8 @@ export function createSimulationReceipt(params: {
     youtubeVideoUrl: `https://youtube.com/shorts/${params.youtubeVideoId}`,
     privacyStatus: 'private',
     attemptTag: params.attemptTag,
-    verifiedAt: Date.now(),
+    verifiedAt: now,
+    expiresAt,
   };
 
   const signature = signUploadReceipt(receiptBase, params.signingSecret);

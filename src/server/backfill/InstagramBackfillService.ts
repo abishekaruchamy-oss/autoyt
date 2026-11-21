@@ -38,6 +38,7 @@ export interface UploadResult {
   driveFileUrl?: string;
   error?: string;
   uncertain?: boolean;
+  receipt?: VerifiedUploadReceipt;
 }
 
 export type BackfillUploadAdapter = (reel: BackfillReel) => Promise<UploadResult>;
@@ -454,7 +455,8 @@ export class InstagramBackfillService {
           const recon = await BackfillRepository.reconcileUncertainUpload(
             reel.id,
             profileId,
-            uploadOutcome.videoId
+            uploadOutcome.videoId,
+            uploadOutcome.receipt
           );
 
           results.push({
@@ -479,6 +481,7 @@ export class InstagramBackfillService {
             driveFileId: uploadOutcome.driveFileId,
             driveFileUrl: uploadOutcome.driveFileUrl,
             dateStr,
+            receipt: uploadOutcome.receipt,
           });
 
           processedCount++;

@@ -733,6 +733,24 @@ export class BackfillRepository {
    * 3. Advances checkpoint to this Reel's historical position.
    * 4. Logs successful upload attempt.
    */
+    /**
+   * Confirms YouTube upload success with comprehensive 15-step provenance authorization:
+   * 1. Validates receipt structure.
+   * 2. Verifies cryptographic signature (HMAC-SHA256).
+   * 3. Verifies receipt type is PRODUCTION_VERIFIED in production mode.
+   * 4. Verifies receipt expiry and freshness.
+   * 5. Verifies profile ID matches.
+   * 6. Verifies Reel ID matches.
+   * 7. Verifies shortcode matches.
+   * 8. Verifies upload-attempt ID matches.
+   * 9. Verifies authorized channel matches.
+   * 10. Verifies video ID matches.
+   * 11. Verifies private visibility (strictly private).
+   * 12. Verifies expected sequential queue position (prevents skipping).
+   * 13. Atomically consumes receipt to guarantee single-use and replay protection.
+   * 14. Atomically marks reel COMPLETED.
+   * 15. Advances checkpoint exactly once.
+   */
   static async confirmReelUploadSuccess(payload: {
     reelId: string;
     profileId: string;
@@ -741,12 +759,26 @@ export class BackfillRepository {
     driveFileId?: string;
     driveFileUrl?: string;
     dateStr?: string;
+    receipt?: VerifiedUploadReceipt;
   }): Promise<void> {
     const d1 = this.getDb();
     const nowIso = new Date().toISOString();
     const dateStr = payload.dateStr || getIsoDate();
 
-        const reel = await this.getReelById(payload.reelId);
+    // Ensure consumed receipts table exists for replay prevention
+    await d1
+      .prepare(`
+        CREATE TABLE IF NOT EXISTS ig_backfill_consumed_receipts (
+          receipt_id TEXT PRIMARY KEY,
+          profile_id TEXT NOT NULL,
+          reel_id TEXT NOT NULL,
+          youtube_video_id TEXT NOT NULL,
+          consumed_at TEXT NOT NULL
+        )
+      `)
+      .run();
+
+    const reel = await this.getReelById(payload.reelId);
     if (!reel) {
       throw new Error(`Reel ${payload.reelId} not found.`);
     }
@@ -761,50 +793,145 @@ export class BackfillRepository {
       process.env.AUTOSHORTS_PRODUCTION_MODE === 'true';
 
     if (isProduction) {
-      if (!payload.receipt) {
+      // Step 1: Validate receipt structure
+      if (!payload.receipt || typeof payload.receipt !== 'object') {
         throw new Error(
           `[SECURITY_VIOLATION] Checkpoint advancement blocked: A cryptographically verified production upload receipt is strictly required in production mode.`
         );
       }
 
-      if (payload.receipt.receiptType !== 'PRODUCTION_VERIFIED') {
+      const rcpt = payload.receipt;
+      if (!rcpt.receiptId || !rcpt.receiptType || !rcpt.signature || !rcpt.youtubeVideoId) {
         throw new Error(
-          `[SECURITY_VIOLATION] Checkpoint advancement blocked: Simulated or test receipt type '${payload.receipt.receiptType}' cannot advance a production checkpoint.`
+          `[SECURITY_VIOLATION] Checkpoint advancement blocked: Malformed upload receipt structure.`
         );
       }
 
-      if (!verifyReceiptSignature(payload.receipt)) {
+      // Step 2 & 3: Verify cryptographic signature & receipt type
+      if (rcpt.receiptType !== 'PRODUCTION_VERIFIED') {
+        throw new Error(
+          `[SECURITY_VIOLATION] Checkpoint advancement blocked: Simulated or test receipt type '${rcpt.receiptType}' cannot advance a production checkpoint.`
+        );
+      }
+
+      if (!verifyReceiptSignature(rcpt)) {
         throw new Error(
           `[SECURITY_VIOLATION] Checkpoint advancement blocked: Invalid or tampered upload receipt signature.`
         );
       }
 
-      if (
-        payload.receipt.reelId !== payload.reelId ||
-        payload.receipt.profileId !== payload.profileId ||
-        payload.receipt.youtubeVideoId !== payload.youtubeVideoId
-      ) {
+      // Step 4: Verify expiry and freshness
+      const nowMs = Date.now();
+      if (rcpt.expiresAt && nowMs > rcpt.expiresAt) {
+        throw new Error(
+          `[SECURITY_VIOLATION] Checkpoint advancement blocked: Upload receipt has expired at ${new Date(rcpt.expiresAt).toISOString()}.`
+        );
+      }
+      if (rcpt.verifiedAt && Math.abs(nowMs - rcpt.verifiedAt) > 24 * 60 * 60 * 1000) {
+        throw new Error(
+          `[SECURITY_VIOLATION] Checkpoint advancement blocked: Upload receipt verification timestamp is stale.`
+        );
+      }
+
+      // Step 5: Verify profile ID
+      if (rcpt.profileId !== payload.profileId) {
+        throw new Error(
+          `[SECURITY_VIOLATION] Checkpoint advancement blocked: Receipt profileId '${rcpt.profileId}' does not match expected profileId '${payload.profileId}'.`
+        );
+      }
+
+      // Step 6: Verify Reel ID
+      if (rcpt.reelId !== payload.reelId) {
         throw new Error(
           `[SECURITY_VIOLATION] Checkpoint advancement blocked: Receipt metadata does not match reel (${payload.reelId}) or video ID (${payload.youtubeVideoId}).`
         );
       }
 
-      if (payload.receipt.privacyStatus !== 'private') {
+      // Step 7: Verify shortcode
+      if (reel.shortcode && rcpt.shortcode && rcpt.shortcode !== reel.shortcode) {
         throw new Error(
-          `[SECURITY_VIOLATION] Checkpoint advancement blocked: Receipt privacyStatus is '${payload.receipt.privacyStatus}', strictly expected 'private'.`
+          `[SECURITY_VIOLATION] Checkpoint advancement blocked: Receipt shortcode '${rcpt.shortcode}' does not match reel shortcode '${reel.shortcode}'.`
         );
       }
-    } else {
-      if (payload.receipt && payload.receipt.receiptType === 'PRODUCTION_VERIFIED') {
-        if (!verifyReceiptSignature(payload.receipt)) {
+
+      // Step 8: Verify upload attempt ID
+      if (!rcpt.attemptId || typeof rcpt.attemptId !== 'string') {
+        throw new Error(
+          `[SECURITY_VIOLATION] Checkpoint advancement blocked: Missing or invalid upload attempt ID on receipt.`
+        );
+      }
+
+      // Step 9: Verify authorized channel
+      const profile = await this.getProfileById(payload.profileId);
+      if (profile && profile.youtube_channel_id && rcpt.channelId !== profile.youtube_channel_id) {
+        throw new Error(
+          `[SECURITY_VIOLATION] Checkpoint advancement blocked: Receipt channelId '${rcpt.channelId}' does not match profile authorized channel '${profile.youtube_channel_id}'.`
+        );
+      }
+
+      // Step 10: Verify video ID
+      if (rcpt.youtubeVideoId !== payload.youtubeVideoId) {
+        throw new Error(
+          `[SECURITY_VIOLATION] Checkpoint advancement blocked: Receipt metadata does not match reel (${payload.reelId}) or video ID (${payload.youtubeVideoId}).`
+        );
+      }
+
+      // Step 11: Verify private visibility
+      if (rcpt.privacyStatus !== 'private') {
+        throw new Error(
+          `[SECURITY_VIOLATION] Checkpoint advancement blocked: Receipt privacyStatus is '${rcpt.privacyStatus}', strictly expected 'private'.`
+        );
+      }
+
+      // Step 12: Verify current expected queue position (prevent out-of-order skipping)
+      if (reel.queue_type === 'HISTORICAL' && typeof reel.historical_position === 'number') {
+        const currentCheckpoint = await this.getCheckpoint(payload.profileId);
+        const expectedPos = (currentCheckpoint?.last_completed_position ?? 0) + 1;
+        if (reel.historical_position !== expectedPos) {
           throw new Error(
-            `[SECURITY_VIOLATION] Checkpoint advancement blocked: Invalid upload receipt signature.`
+            `[SECURITY_VIOLATION] Checkpoint advancement blocked: Out-of-order queue progression. Expected position ${expectedPos}, but reel position is ${reel.historical_position}.`
+          );
+        }
+      }
+
+      // Step 13: Atomically consume receipt (Replay Protection)
+      const existingReceipt = await d1
+        .prepare(`SELECT receipt_id, reel_id FROM ig_backfill_consumed_receipts WHERE receipt_id = ?`)
+        .bind(rcpt.receiptId)
+        .first<{ receipt_id: string; reel_id: string }>();
+
+      if (existingReceipt) {
+        throw new Error(
+          `[SECURITY_VIOLATION] Checkpoint advancement blocked: Receipt '${rcpt.receiptId}' has already been consumed for reel '${existingReceipt.reel_id}'. Replay rejected.`
+        );
+      }
+
+      await d1
+        .prepare(`
+          INSERT INTO ig_backfill_consumed_receipts (receipt_id, profile_id, reel_id, youtube_video_id, consumed_at)
+          VALUES (?, ?, ?, ?, ?)
+        `)
+        .bind(rcpt.receiptId, payload.profileId, payload.reelId, payload.youtubeVideoId, nowIso)
+        .run();
+    } else {
+      // Non-production mode checks
+      if (payload.receipt) {
+        if (payload.receipt.receiptType === 'PRODUCTION_VERIFIED') {
+          if (!verifyReceiptSignature(payload.receipt)) {
+            throw new Error(
+              `[SECURITY_VIOLATION] Checkpoint advancement blocked: Invalid upload receipt signature.`
+            );
+          }
+        }
+        if (payload.receipt.reelId !== payload.reelId) {
+          throw new Error(
+            `[SECURITY_VIOLATION] Checkpoint advancement blocked: Receipt metadata does not match reel (${payload.reelId}).`
           );
         }
       }
     }
 
-    // Update Reel status
+    // Step 14: Atomically update Reel status
     await d1
       .prepare(`
         UPDATE ig_backfill_reels
@@ -833,7 +960,7 @@ export class BackfillRepository {
     // Increment daily usage
     await this.incrementDailyUsage(payload.profileId, dateStr);
 
-    // If historical queue, advance checkpoint
+    // Step 15: If historical queue, advance checkpoint exactly once
     if (reel.queue_type === 'HISTORICAL' && reel.historical_position) {
       const checkpoint = await this.getCheckpoint(payload.profileId);
       const isFinished =
@@ -921,7 +1048,8 @@ export class BackfillRepository {
   static async reconcileUncertainUpload(
     reelId: string,
     profileId: string,
-    confirmedVideoId?: string
+    confirmedVideoId?: string,
+    receipt?: VerifiedUploadReceipt
   ): Promise<{ reconciled: boolean; status: string }> {
     const reel = await this.getReelById(reelId);
     if (!reel) return { reconciled: false, status: 'NOT_FOUND' };
@@ -930,11 +1058,22 @@ export class BackfillRepository {
 
     if (confirmedVideoId) {
       // Reconciled as successful upload
+      const isProduction =
+        process.env.NODE_ENV === 'production' ||
+        process.env.AUTOSHORTS_PRODUCTION_MODE === 'true';
+
+      if (isProduction && !receipt) {
+        throw new Error(
+          `[SECURITY_VIOLATION] Checkpoint advancement blocked: A cryptographically verified production upload receipt is strictly required for reconciled uploads in production mode.`
+        );
+      }
+
       await this.confirmReelUploadSuccess({
         reelId,
         profileId,
         youtubeVideoId: confirmedVideoId,
         youtubeVideoUrl: `https://youtube.com/shorts/${confirmedVideoId}`,
+        receipt,
       });
 
       await this.recordUploadAttempt({

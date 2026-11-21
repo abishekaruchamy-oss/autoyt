@@ -24,7 +24,7 @@ export async function POST(request: NextRequest) {
     });
 
     return NextResponse.json(
-      { success: true, ...result },
+      { ...result },
       { status: 200, headers: NO_STORE_HEADERS }
     );
   } catch (error) {

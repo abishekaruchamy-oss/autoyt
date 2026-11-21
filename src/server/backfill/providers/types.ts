@@ -26,6 +26,6 @@ export interface IBackfillDiscoveryProvider {
   discoverReels(
     profileUrl: string,
     username: string,
-    options?: { maxItems?: number; customHtml?: string }
+    options?: { maxItems?: number; customHtml?: string; manifestJson?: string; candidates?: DiscoveredReelCandidate[]; }
   ): Promise<BackfillDiscoveryResult>;
 }
