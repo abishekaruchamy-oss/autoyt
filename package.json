@@ -42,7 +42,8 @@
     "test:all": "tsx tests/test-suite.ts && tsx tests/production-readiness-audit.ts && tsx tests/phase3-submission-engine.ts && tsx tests/d1-repository.test.ts && tsx tests/encryption-security.test.ts && tsx tests/atomic-deduplication.test.ts && tsx tests/safe-retry-and-recovery.test.ts && tsx tests/production-build-guard.test.ts && tsx tests/phase9-1-security-hardening.test.ts && tsx tests/phase9-6-ui-and-data-integrity.test.ts && tsx tests/phase9-7-separate-oauth.test.ts && tsx tests/phase9-10-media-retrieval.test.ts && tsx tests/phase11-zero-manual-work.test.ts",
     "clean": "node scripts/clean.js",
     "test:media-safety": "tsx tests/phase10-safe-media-resolution.test.ts",
-    "test:d1-coordinator": "tsx tests/phase10-3-d1-global-coordinator.test.ts"
+    "test:d1-coordinator": "tsx tests/phase10-3-d1-global-coordinator.test.ts",
+    "test:rc5": "tsx tests/rc5-zackdfilms-and-pipeline-validation.test.ts"
   },
   "dependencies": {
     "lucide-react": "^1.70.0",
