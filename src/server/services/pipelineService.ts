@@ -78,6 +78,25 @@ export class PipelineService {
     const automation = await Repository.getAutomationSettings();
 
     // 1. Check automation enabled status
+    const isPassive =
+      process.env.PASSIVE_STAGING_MODE === 'true' ||
+      process.env.DISABLE_SCHEDULED_POLLING === 'true' ||
+      process.env.ENVIRONMENT === 'staging';
+
+    if (isPassive && !options?.sandbox) {
+      return {
+        success: false,
+        skipped: true,
+        reason: 'Passive staging mode: scheduled and automated background sync are disabled.',
+        profilesChecked: 0,
+        reelsDetected: 0,
+        jobsProcessed: 0,
+        jobsSucceeded: 0,
+        jobsFailed: 0,
+        details: ['Sync skipped: Passive staging mode active.'],
+      };
+    }
+
     if (!automation.is_enabled && !options?.force) {
       return {
         success: false,

@@ -17,6 +17,18 @@ export async function POST(request: NextRequest) {
     const mockStream = Boolean(body?.mockStream);
     const force = Boolean(body?.force);
 
+    if (
+      (process.env.DISABLE_AUTOMATIC_UPLOADS === 'true' ||
+       process.env.PASSIVE_STAGING_MODE === 'true' ||
+       process.env.ENVIRONMENT === 'staging') &&
+      !sandbox
+    ) {
+      return NextResponse.json(
+        { success: false, error: 'Passive staging mode: bulk queue live processing is disabled in staging.' },
+        { status: 403, headers: NO_STORE_HEADERS }
+      );
+    }
+
     const result = await BulkQueueService.processNext({
       sandbox,
       mockStream,

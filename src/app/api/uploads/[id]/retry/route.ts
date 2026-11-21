@@ -14,6 +14,17 @@ export async function POST(
   const authError = requireAdminApi(request);
   if (authError) return authError;
 
+  if (
+    process.env.DISABLE_AUTOMATIC_UPLOADS === 'true' ||
+    process.env.PASSIVE_STAGING_MODE === 'true' ||
+    process.env.ENVIRONMENT === 'staging'
+  ) {
+    return NextResponse.json(
+      { success: false, error: 'Passive staging mode: job retries initiating external uploads are disabled in staging.' },
+      { status: 403, headers: NO_STORE_HEADERS }
+    );
+  }
+
   try {
     const { id } = await context.params;
     const existingJob = await Repository.getUploadJobById(id);

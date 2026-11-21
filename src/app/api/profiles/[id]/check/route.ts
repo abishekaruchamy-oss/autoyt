@@ -10,6 +10,17 @@ export async function POST(
   const authError = requireAdminApi(request);
   if (authError) return authError;
 
+  if (
+    process.env.DISABLE_SCHEDULED_POLLING === 'true' ||
+    process.env.PASSIVE_STAGING_MODE === 'true' ||
+    process.env.ENVIRONMENT === 'staging'
+  ) {
+    return NextResponse.json(
+      { success: false, error: 'Passive staging mode: live profile polling is disabled in staging.' },
+      { status: 403, headers: NO_STORE_HEADERS }
+    );
+  }
+
   try {
     const { id } = await context.params;
     const profile = await Repository.checkProfileNow(id);

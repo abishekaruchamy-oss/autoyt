@@ -7,6 +7,17 @@ export async function POST(request: NextRequest) {
   const authError = requireAdminApi(request);
   if (authError) return authError;
 
+  if (
+    process.env.DISABLE_AUTOMATIC_BACKFILL === 'true' ||
+    process.env.PASSIVE_STAGING_MODE === 'true' ||
+    process.env.ENVIRONMENT === 'staging'
+  ) {
+    return NextResponse.json(
+      { success: false, error: 'Passive staging mode: monitoring new arrivals is disabled in staging.' },
+      { status: 403, headers: NO_STORE_HEADERS }
+    );
+  }
+
   try {
     const body = (await request.json().catch(() => ({}))) as any;
     const { profileId } = body;

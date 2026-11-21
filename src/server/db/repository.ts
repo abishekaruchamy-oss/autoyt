@@ -747,13 +747,24 @@ export class Repository {
           .first<any>();
       }
 
+      const isPassive =
+        process.env.PASSIVE_STAGING_MODE === 'true' ||
+        process.env.DISABLE_SCHEDULED_POLLING === 'true' ||
+        process.env.ENVIRONMENT === 'staging' ||
+        process.env.POLLING_INTERVAL_MINUTES === '0';
+
+      const rawInterval =
+        row.polling_interval_minutes !== null && row.polling_interval_minutes !== undefined
+          ? Number(row.polling_interval_minutes)
+          : 30;
+
       return {
         id: row.id,
-        is_enabled: Boolean(row.is_enabled),
+        is_enabled: isPassive ? false : Boolean(row.is_enabled),
         active_account_id: row.active_profile_id || null,
-        polling_interval_minutes: Number(row.polling_interval_minutes || 30),
+        polling_interval_minutes: isPassive ? 0 : rawInterval,
         last_successful_check: row.last_successful_check,
-        is_running: Boolean(row.is_running),
+        is_running: isPassive ? false : Boolean(row.is_running),
         lock_acquired_at: row.lock_acquired_at,
         max_uploads_per_day: Number(row.max_uploads_per_day || 5),
         default_visibility: row.default_visibility || 'public',
@@ -761,6 +772,21 @@ export class Repository {
         drive_folder_name: row.drive_folder_name || 'Instagram Reels Backup',
         created_at: row.created_at,
         updated_at: row.updated_at,
+      };
+    }
+
+    const isPassive =
+      process.env.PASSIVE_STAGING_MODE === 'true' ||
+      process.env.DISABLE_SCHEDULED_POLLING === 'true' ||
+      process.env.ENVIRONMENT === 'staging' ||
+      process.env.POLLING_INTERVAL_MINUTES === '0';
+
+    if (isPassive) {
+      return {
+        ...store.automation,
+        is_enabled: false,
+        is_running: false,
+        polling_interval_minutes: 0,
       };
     }
 

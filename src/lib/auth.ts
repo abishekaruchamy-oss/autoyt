@@ -38,7 +38,7 @@ export type AdminAuthResult =
  */
 export function isAdminAuthConfigured(): boolean {
   const accessKey = process.env.ADMIN_ACCESS_KEY?.trim();
-  const sessionSecret = process.env.ADMIN_SESSION_SECRET?.trim();
+  const sessionSecret = (process.env.ADMIN_SESSION_SECRET || process.env.SESSION_SECRET)?.trim();
   return Boolean(accessKey && sessionSecret);
 }
 
@@ -59,7 +59,7 @@ export function constantTimeEqual(a: string, b: string): boolean {
 }
 
 function getSessionSigningKey(): Buffer | null {
-  const sessionSecret = process.env.ADMIN_SESSION_SECRET?.trim();
+  const sessionSecret = (process.env.ADMIN_SESSION_SECRET || process.env.SESSION_SECRET)?.trim();
   if (!sessionSecret) {
     return null;
   }

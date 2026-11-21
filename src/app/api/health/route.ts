@@ -21,6 +21,12 @@ export async function GET() {
     const uptime = process.uptime ? Math.round(process.uptime()) : 0;
     const memory = process.memoryUsage ? process.memoryUsage() : null;
 
+    const isPassive =
+      process.env.PASSIVE_STAGING_MODE === 'true' ||
+      process.env.DISABLE_SCHEDULED_POLLING === 'true' ||
+      process.env.ENVIRONMENT === 'staging' ||
+      process.env.POLLING_INTERVAL_MINUTES === '0';
+
     return NextResponse.json(
       {
         status: 'healthy',
@@ -50,10 +56,10 @@ export async function GET() {
           googleOAuthTokensAvailable: googleConnected,
         },
         automation: {
-          enabled: automation.is_enabled,
-          isRunning: automation.is_running,
+          enabled: isPassive ? false : automation.is_enabled,
+          isRunning: isPassive ? false : automation.is_running,
           lastSuccessfulCheck: automation.last_successful_check,
-          pollingIntervalMinutes: automation.polling_interval_minutes,
+          pollingIntervalMinutes: isPassive ? 0 : automation.polling_interval_minutes,
         },
       },
       { headers: NO_STORE_HEADERS }
