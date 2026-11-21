@@ -48,7 +48,8 @@ export function formatCaptionForYouTube(caption: string, _username?: string): {
   description: string;
 } {
   const clean = stripCreatorAttribution(caption);
-  const title = cleanYouTubeTitle(clean);
+  const rawTitle = cleanYouTubeTitle(clean);
+  const title = /#shorts/i.test(rawTitle) ? rawTitle : `${rawTitle} #shorts`;
   const description = clean.trim() || 'Watch this video.';
 
   return { title, description };

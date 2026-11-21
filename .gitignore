@@ -58,6 +58,10 @@ tests/fixtures/*.mp4
 *.wav
 downloads/
 
+# worktrees & local scratch
+.backfill/
+scripts/test-dispatch-gate.js
+
 # databases, secrets & wrangler state
 *.db
 *.sqlite

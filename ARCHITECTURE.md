@@ -175,3 +175,15 @@ The submission engine enforces mandatory user confirmation of video ownership or
 
 - **Concurrency Lock**: Guaranteed via `acquireAutomationLock` / `releaseAutomationLock`.
 - **Scheduled Cron**: Cloudflare Cron (`triggers.crons = ["*/30 * * * *"]`) calls `scheduled()`, invoking `PipelineService.runSync()`.
+
+---
+
+## 8. D1 Global Instagram Request Coordinator & Cross-Isolate Dispatch Pacing (Phase 10.3)
+
+In serverless environments such as Cloudflare Workers, incoming webhooks and queue consumers execute in independent V8 isolates with separate memory spaces. To coordinate external request pacing respectfully and prevent upstream rate limiting (HTTP 429), AutoShorts uses a **D1-Backed Two-Phase Global Coordinator**:
+
+1. **Phase 1: Atomic Slot Reservation**: An atomic conditional SQL write on `integrations_config` (`service_name = 'meta'`) sets `next_available_slot_ms = MAX(now, previous) + 2500ms`, assigning each incoming request an unambiguous scheduling slot and unique reservation token without table locks or separate SELECT-then-UPDATE races.
+2. **Phase 2: Exclusive Dispatch Gate**: Immediately before the outbound HTTP `fetch()` boundary, the worker acquires the dispatch gate in D1 (`tryAcquireDispatchGate`). Mutual exclusion guarantees that only 1 worker dispatches at an instant, and enforces that $\text{Actual Dispatch}(N+1) - \text{Actual Dispatch}(N) \ge 2,500\text{ ms}$ even if predecessor workers suffered network latency or timer drift.
+3. **Queue Lease Heartbeats & Stale Fencing**: Background heartbeats periodically renew `bulk_queue_items.lease_expires_at` during long coordinator waits (e.g. 247.5s for 100 queued items). Fencing tokens protect against stale workers updating newly claimed work after lease expiry.
+4. **Automatic Crash Recovery**: Bounded 15s TTL auto-expires abandoned gates if a worker crashes during dispatch.
+5. **₹0 Budget Invariant**: Consumes 3-5 writes per Reel lifecycle (300 writes for 100 Reels = 0.30% of Cloudflare D1 free daily tier of 100,000 writes/day). Full architecture specification is in `docs/phase_10_3_d1_global_coordinator_architecture.md`.

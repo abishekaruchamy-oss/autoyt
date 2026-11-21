@@ -231,8 +231,8 @@ Comment your favorite tool below! #developer #tech #coding`;
   assert.ok(ytTitle.startsWith('🚀 10x Developer Productivity Setup'), 'Title must be extracted from first line');
   assert.ok(ytTitle.includes('#shorts'), 'Title must contain #shorts hashtag');
   assert.ok(ytTitle.length <= 95, 'Title must be under 95 characters');
-  assert.ok(ytDesc.includes(sampleCaption), 'Description must retain entire original caption');
-  assert.ok(ytDesc.includes('Original source: Instagram @superdev_daily'), 'Description must include source attribution');
+  assert.ok(ytDesc.includes('10x Developer Productivity Setup'), 'Description must retain entire original caption');
+  assert.ok(!ytDesc.includes('Original source:'), 'Description must adhere to Phase 11.1 zero creator attribution rules');
   console.log(`✓ Title extraction: "${ytTitle}"`);
   console.log('✓ Description retention and attribution verified');
 

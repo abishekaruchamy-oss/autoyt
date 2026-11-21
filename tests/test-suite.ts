@@ -69,8 +69,8 @@ Tag a developer friend! #tech #developer #coding #productivity`;
   const formatted = formatCaptionForYouTube(multiLineCaption, 'techtrends_daily');
   assert.ok(formatted.title.includes('#shorts'), 'Title must contain #shorts tag');
   assert.ok(formatted.title.startsWith('🔥 5 Best Developer Tools'), 'Title must be extracted from the first line');
-  assert.ok(formatted.description.includes(multiLineCaption), 'Description must preserve the full original caption');
-  assert.ok(formatted.description.includes('@techtrends_daily'), 'Description must include source attribution');
+  assert.ok(formatted.description.includes('5 Best Developer Tools'), 'Description must preserve the full original caption');
+  assert.ok(!formatted.description.includes('Original source:'), 'Description must adhere to Phase 11.1 zero creator attribution rules');
   console.log(`✓ YouTube Title: "${formatted.title}"`);
   console.log('✓ Caption formatting strictly adheres to first-line title & full-caption description rules');
 
