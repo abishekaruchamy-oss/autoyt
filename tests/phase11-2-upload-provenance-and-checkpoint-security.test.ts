@@ -192,15 +192,16 @@ async function runPhase11_2Validation() {
     assert.strictEqual(verifyReceiptSignature(expiredReceipt, testSecret), true, 'Signature itself is valid');
     assert.ok(Date.now() > expiredReceipt.expiresAt, 'Receipt is confirmed expired');
 
-    // Test 11: Missing signing key in production causes fail-closed
-    countTest('Missing signing key fails closed');
+    // Test 11: Sole production binding - missing RECEIPT_SIGNING_SECRET fails closed with NO fallback to TOKEN_ENCRYPTION_KEY
+    countTest('RECEIPT_SIGNING_SECRET is sole binding (no TOKEN_ENCRYPTION_KEY fallback)');
     process.env.AUTOSHORTS_PRODUCTION_MODE = 'true';
     delete process.env.RECEIPT_SIGNING_SECRET;
-    delete process.env.TOKEN_ENCRYPTION_KEY;
+    process.env.TOKEN_ENCRYPTION_KEY = 'high-entropy-database-token-encryption-key-32bytes-hex-only';
     assert.throws(
       () => getReceiptSigningSecret(),
-      /Production receipt signing secret is missing/
+      /Production receipt signing secret is missing. Set RECEIPT_SIGNING_SECRET in environment bindings. Fallback keys are strictly prohibited/
     );
+    delete process.env.TOKEN_ENCRYPTION_KEY;
     delete process.env.AUTOSHORTS_PRODUCTION_MODE;
 
     // Test 12: Wrong signing key
@@ -208,29 +209,59 @@ async function runPhase11_2Validation() {
     const wrongKey = 'different-audit-key-32bytes-hex-99999';
     assert.strictEqual(verifyReceiptSignature(validReceipt, wrongKey), false);
 
-    // Test 13: Test key rejected in production mode
-    countTest('Test key rejected in production mode');
+    // Test 13: 256-bit entropy requirement & rejection of test/dev/mock/staging keys
+    countTest('256-bit entropy enforcement & rejection of test/staging keys');
     process.env.AUTOSHORTS_PRODUCTION_MODE = 'true';
-    process.env.RECEIPT_SIGNING_SECRET = 'autoshorts-dev-test-signing-key-32bytes-hex-only';
+    
+    // 13a: Less than 256 bits (32 bytes) rejected
+    process.env.RECEIPT_SIGNING_SECRET = 'short-key-16-bytes';
     assert.throws(
       () => getReceiptSigningSecret(),
-      /Insecure or test signing key cannot be used in production mode/
+      /RECEIPT_SIGNING_SECRET must possess at least 256 bits of entropy/
     );
+
+    // 13b: Prohibited test keyword rejected
+    process.env.RECEIPT_SIGNING_SECRET = 'autoshorts-test-signing-key-32bytes-hex-random-01';
+    assert.throws(
+      () => getReceiptSigningSecret(),
+      /Test or predictable signing key cannot be accepted in production mode/
+    );
+
+    // 13c: Prohibited staging keyword rejected
+    process.env.RECEIPT_SIGNING_SECRET = 'staging-environment-signing-key-32bytes-hex-000000000';
+    assert.throws(
+      () => getReceiptSigningSecret(),
+      /Test or predictable signing key cannot be accepted in production mode/
+    );
+
+    // 13d: Explicit secret override rejected in production mode
+    process.env.RECEIPT_SIGNING_SECRET = 'production-high-entropy-signing-key-32bytes-hex-2026';
+    assert.throws(
+      () => getReceiptSigningSecret('other-untrusted-explicit-secret-32bytes-hex'),
+      /Explicit or untrusted signing secret rejected in production mode/
+    );
+
     delete process.env.RECEIPT_SIGNING_SECRET;
     delete process.env.AUTOSHORTS_PRODUCTION_MODE;
 
     // Test 14: Receipt replay protection
     countTest('Receipt replay protection');
-    // Ensure table exists
+    // Ensure parent profile and reel exist to satisfy foreign key constraints
     await d1.prepare(`
-      CREATE TABLE IF NOT EXISTS ig_backfill_consumed_receipts (
-        receipt_id TEXT PRIMARY KEY,
-        profile_id TEXT NOT NULL,
-        reel_id TEXT NOT NULL,
-        youtube_video_id TEXT NOT NULL,
-        consumed_at TEXT NOT NULL
-      )
-    `).run();
+      INSERT OR IGNORE INTO ig_backfill_profiles (id, profile_url, username)
+      VALUES (?, ?, ?)
+    `).bind(profileId, 'https://instagram.com/prof_provenance_01', 'prof_provenance_01').run();
+
+    await d1.prepare(`
+      INSERT OR IGNORE INTO ig_backfill_reels (id, profile_id, shortcode, canonical_url, published_at, discovery_provider)
+      VALUES (?, ?, ?, ?, ?, ?)
+    `).bind(reelId, profileId, 'ProvReel01', 'https://instagram.com/reel/ProvReel01/', 1700000000000, 'TEST').run();
+
+    await d1.prepare(`
+      INSERT OR IGNORE INTO ig_backfill_reels (id, profile_id, shortcode, canonical_url, published_at, discovery_provider)
+      VALUES (?, ?, ?, ?, ?, ?)
+    `).bind('reel_prov_002', profileId, 'ProvReel02', 'https://instagram.com/reel/ProvReel02/', 1700000000000, 'TEST').run();
+
     await d1.prepare(`
       INSERT INTO ig_backfill_consumed_receipts (receipt_id, profile_id, reel_id, youtube_video_id, consumed_at)
       VALUES (?, ?, ?, ?, ?)
@@ -671,6 +702,29 @@ async function runPhase11_2Validation() {
     const chkAfterDup = await BackfillRepository.getCheckpoint(testProfileId);
     assert.strictEqual(chkAfterDup?.last_completed_position, 1, 'Checkpoint position MUST stay 1 on duplicate confirmation');
 
+    // Concurrency & Atomicity Check: Concurrent confirmations with identical receipt
+    const concurrentConfirmations = await Promise.allSettled([
+      BackfillRepository.confirmReelUploadSuccess({
+        reelId: reel1.id,
+        profileId: testProfileId,
+        youtubeVideoId: 'k8F2_GEN_01',
+        youtubeVideoUrl: 'https://youtube.com/shorts/k8F2_GEN_01',
+        receipt: reel1ValidReceipt,
+        dateStr: '2026-11-21',
+      }),
+      BackfillRepository.confirmReelUploadSuccess({
+        reelId: reel1.id,
+        profileId: testProfileId,
+        youtubeVideoId: 'k8F2_GEN_01',
+        youtubeVideoUrl: 'https://youtube.com/shorts/k8F2_GEN_01',
+        receipt: reel1ValidReceipt,
+        dateStr: '2026-11-21',
+      }),
+    ]);
+    assert.strictEqual(concurrentConfirmations.every((r) => r.status === 'fulfilled'), true, 'Concurrent confirmations on same reel are idempotent');
+    const chkAfterConcurrent = await BackfillRepository.getCheckpoint(testProfileId);
+    assert.strictEqual(chkAfterConcurrent?.last_completed_position, 1, 'Checkpoint position remains 1 under concurrency');
+
     // Test 38: Out-of-order queue progression rejected
     countTest('Out-of-order queue progression rejected');
     // Claim reel 2 (historical position 2)
@@ -890,6 +944,19 @@ async function runPhase11_2Validation() {
     assert.strictEqual(Boolean(process.env.GOOGLE_CLIENT_SECRET), false, 'GOOGLE_CLIENT_SECRET must be unset');
     assert.strictEqual(Boolean(process.env.YOUTUBE_CLIENT_SECRET), false, 'YOUTUBE_CLIENT_SECRET must be unset');
     assert.strictEqual(Boolean(process.env.META_CLIENT_SECRET), false, 'META_CLIENT_SECRET must be unset');
+
+    // Migration 0008 Audit: Verify persistent schema and PRIMARY KEY constraint on receipt_id
+    countTest('D1 Migration 0008 persistent PRIMARY KEY constraint verified');
+    const migration0008Path = path.join(__dirname, '..', 'db', 'migrations', '0008_ig_backfill_consumed_receipts.sql');
+    assert.strictEqual(fs.existsSync(migration0008Path), true, 'Migration 0008 file must exist on disk');
+    const mig0008Content = fs.readFileSync(migration0008Path, 'utf8');
+    assert.ok(mig0008Content.includes('CREATE TABLE IF NOT EXISTS ig_backfill_consumed_receipts'), 'Must create ig_backfill_consumed_receipts');
+    assert.ok(mig0008Content.includes('receipt_id TEXT PRIMARY KEY'), 'Must enforce persistent PRIMARY KEY on receipt_id');
+
+    // Schema Audit: Verify d1-schema.sql includes persistent ig_backfill_consumed_receipts
+    const schemaContent = fs.readFileSync(schemaPath, 'utf8');
+    assert.ok(schemaContent.includes('CREATE TABLE IF NOT EXISTS ig_backfill_consumed_receipts'), 'd1-schema.sql must include ig_backfill_consumed_receipts');
+    assert.ok(schemaContent.includes('receipt_id TEXT PRIMARY KEY'), 'd1-schema.sql must enforce PRIMARY KEY on receipt_id');
 
     // Test 50: Production tables inaccessible (0 rows modified in production tables)
     countTest('Production tables remain at 0 rows');

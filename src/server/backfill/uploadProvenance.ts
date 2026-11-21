@@ -116,42 +116,49 @@ export function getReceiptSigningSecret(explicitSecret?: string): string {
     process.env.AUTOSHORTS_PRODUCTION_MODE === 'true';
 
   if (isProduction) {
-    const prodSecret =
-      process.env.RECEIPT_SIGNING_SECRET ||
-      process.env.TOKEN_ENCRYPTION_KEY;
+    // 1. RECEIPT_SIGNING_SECRET is the sole binding. Zero fallbacks.
+    const prodSecret = process.env.RECEIPT_SIGNING_SECRET;
 
     if (!prodSecret) {
       throw new Error(
-        `[SECURITY_VIOLATION] Production receipt signing secret is missing. Set RECEIPT_SIGNING_SECRET in environment bindings. Fail-closed.`
+        `[SECURITY_VIOLATION] Production receipt signing secret is missing. Set RECEIPT_SIGNING_SECRET in environment bindings. Fallback keys are strictly prohibited. Fail-closed.`
       );
     }
 
+    // 2. Minimum 256 bits of entropy (at least 32 UTF-8 bytes)
+    const byteLen = Buffer.byteLength(prodSecret, 'utf8');
+    if (byteLen < 32) {
+      throw new Error(
+        `[SECURITY_VIOLATION] Insecure signing key: RECEIPT_SIGNING_SECRET must possess at least 256 bits of entropy (minimum 32 bytes / 64 hex characters). Received ${byteLen} bytes.`
+      );
+    }
+
+    // 3. Reject insecure, test, or predictable keys in production
+    const lower = prodSecret.toLowerCase();
     if (
-      prodSecret.includes('test') ||
-      prodSecret.includes('dev') ||
-      prodSecret.includes('default') ||
-      prodSecret.includes('mock') ||
-      prodSecret.length < 32
+      lower.includes('test') ||
+      lower.includes('dev') ||
+      lower.includes('default') ||
+      lower.includes('mock') ||
+      lower.includes('sample') ||
+      lower.includes('demo') ||
+      lower.includes('example') ||
+      lower.includes('staging') ||
+      lower.includes('stage')
     ) {
       throw new Error(
-        `[SECURITY_VIOLATION] Insecure or test signing key cannot be used in production mode. Key must be high-entropy and isolated.`
+        `[SECURITY_VIOLATION] Test or predictable signing key cannot be accepted in production mode. Key must be isolated, cryptographically random, and high-entropy.`
       );
     }
 
+    // 4. Reject explicit secret override in production mode if it differs or is a test key
     if (explicitSecret && explicitSecret !== prodSecret) {
-      if (
-        explicitSecret.includes('test') ||
-        explicitSecret.includes('dev') ||
-        explicitSecret.includes('default') ||
-        explicitSecret.includes('mock')
-      ) {
-        throw new Error(
-          `[SECURITY_VIOLATION] Test signing secret rejected in production mode.`
-        );
-      }
+      throw new Error(
+        `[SECURITY_VIOLATION] Explicit or untrusted signing secret rejected in production mode. Only the bound RECEIPT_SIGNING_SECRET environment secret is authorized.`
+      );
     }
 
-    return explicitSecret || prodSecret;
+    return prodSecret;
   }
 
   // Non-production / test mode
@@ -160,9 +167,6 @@ export function getReceiptSigningSecret(explicitSecret?: string): string {
   }
   if (process.env.RECEIPT_SIGNING_SECRET) {
     return process.env.RECEIPT_SIGNING_SECRET;
-  }
-  if (process.env.TOKEN_ENCRYPTION_KEY) {
-    return process.env.TOKEN_ENCRYPTION_KEY;
   }
   return 'autoshorts-dev-test-signing-key-32bytes-hex-only';
 }

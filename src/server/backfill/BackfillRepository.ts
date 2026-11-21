@@ -894,7 +894,7 @@ export class BackfillRepository {
         }
       }
 
-      // Step 13: Atomically consume receipt (Replay Protection)
+      // Step 13: Atomically consume receipt (Replay Protection check)
       const existingReceipt = await d1
         .prepare(`SELECT receipt_id, reel_id FROM ig_backfill_consumed_receipts WHERE receipt_id = ?`)
         .bind(rcpt.receiptId)
@@ -905,14 +905,6 @@ export class BackfillRepository {
           `[SECURITY_VIOLATION] Checkpoint advancement blocked: Receipt '${rcpt.receiptId}' has already been consumed for reel '${existingReceipt.reel_id}'. Replay rejected.`
         );
       }
-
-      await d1
-        .prepare(`
-          INSERT INTO ig_backfill_consumed_receipts (receipt_id, profile_id, reel_id, youtube_video_id, consumed_at)
-          VALUES (?, ?, ?, ?, ?)
-        `)
-        .bind(rcpt.receiptId, payload.profileId, payload.reelId, payload.youtubeVideoId, nowIso)
-        .run();
     } else {
       // Non-production mode checks
       if (payload.receipt) {
@@ -931,9 +923,44 @@ export class BackfillRepository {
       }
     }
 
-    // Step 14: Atomically update Reel status
-    await d1
-      .prepare(`
+    // Step 13, 14, 15: Atomically execute receipt consumption, reel completion,
+    // checkpoint advancement, attempt recording, and daily usage in a single D1 transaction.
+    // Guarantees atomicity under concurrent confirmations and Worker restarts.
+    const batchStatements: any[] = [];
+
+    // Atomic Statement 1: Consume receipt (persistent primary key constraint enforces single-use)
+    if (payload.receipt) {
+      batchStatements.push(
+        d1.prepare(`
+          INSERT INTO ig_backfill_consumed_receipts (
+            receipt_id, receipt_type, profile_id, reel_id, shortcode,
+            attempt_id, channel_id, youtube_video_id, youtube_video_url,
+            privacy_status, attempt_tag, verified_at, expires_at, signature,
+            consumed_at
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        `).bind(
+          payload.receipt.receiptId,
+          payload.receipt.receiptType || 'PRODUCTION_VERIFIED',
+          payload.profileId,
+          payload.reelId,
+          payload.receipt.shortcode || reel.shortcode,
+          payload.receipt.attemptId || '',
+          payload.receipt.channelId || '',
+          payload.youtubeVideoId,
+          payload.youtubeVideoUrl,
+          payload.receipt.privacyStatus || 'private',
+          payload.receipt.attemptTag || '',
+          payload.receipt.verifiedAt || Date.now(),
+          payload.receipt.expiresAt || (Date.now() + 86400000),
+          payload.receipt.signature,
+          nowIso
+        )
+      );
+    }
+
+    // Atomic Statement 2: Update Reel status to COMPLETED
+    batchStatements.push(
+      d1.prepare(`
         UPDATE ig_backfill_reels
         SET processing_status = 'COMPLETED',
             youtube_video_id = ?,
@@ -944,9 +971,8 @@ export class BackfillRepository {
             lease_expires_at = NULL,
             processed_at = ?,
             updated_at = ?
-        WHERE id = ?
-      `)
-      .bind(
+        WHERE id = ? AND processing_status != 'COMPLETED'
+      `).bind(
         payload.youtubeVideoId,
         payload.youtubeVideoUrl,
         payload.driveFileId || null,
@@ -955,42 +981,87 @@ export class BackfillRepository {
         nowIso,
         payload.reelId
       )
-      .run();
+    );
 
-    // Increment daily usage
-    await this.incrementDailyUsage(payload.profileId, dateStr);
-
-    // Step 15: If historical queue, advance checkpoint exactly once
-    if (reel.queue_type === 'HISTORICAL' && reel.historical_position) {
+    // Atomic Statement 3: Advance Checkpoint
+    if (reel.queue_type === 'HISTORICAL' && typeof reel.historical_position === 'number') {
       const checkpoint = await this.getCheckpoint(payload.profileId);
       const isFinished =
         checkpoint && reel.historical_position >= checkpoint.total_inventory_count;
 
-      await this.updateCheckpoint(payload.profileId, {
-        last_completed_position: reel.historical_position,
-        current_processing_reel_id: null,
-        last_successful_upload_at: nowIso,
-        status: isFinished ? 'COMPLETED' : 'IDLE',
-      });
+      batchStatements.push(
+        d1.prepare(`
+          UPDATE ig_backfill_checkpoints
+          SET last_completed_position = MAX(last_completed_position, ?),
+              current_processing_reel_id = NULL,
+              last_successful_upload_at = ?,
+              status = ?,
+              updated_at = ?
+          WHERE profile_id = ?
+        `).bind(
+          reel.historical_position,
+          nowIso,
+          isFinished ? 'COMPLETED' : 'IDLE',
+          nowIso,
+          payload.profileId
+        )
+      );
     } else {
-      // Clear current processing item
-      await this.updateCheckpoint(payload.profileId, {
-        current_processing_reel_id: null,
-        last_successful_upload_at: nowIso,
-      });
+      batchStatements.push(
+        d1.prepare(`
+          UPDATE ig_backfill_checkpoints
+          SET current_processing_reel_id = NULL,
+              last_successful_upload_at = ?,
+              updated_at = ?
+          WHERE profile_id = ?
+        `).bind(
+          nowIso,
+          nowIso,
+          payload.profileId
+        )
+      );
     }
 
-    // Record attempt audit
-    await this.recordUploadAttempt({
-      reel_id: payload.reelId,
-      profile_id: payload.profileId,
-      attempt_number: reel.retry_count + 1,
-      attempted_at: nowIso,
-      outcome: 'SUCCESS',
-      youtube_video_id: payload.youtubeVideoId,
-      youtube_status_code: 200,
-      error_message: null,
-    });
+    // Atomic Statement 4: Increment daily usage
+    const usageId = `usage_${payload.profileId}_${dateStr}`;
+    batchStatements.push(
+      d1.prepare(`
+        INSERT INTO ig_backfill_daily_usage (id, profile_id, usage_date, upload_count, max_daily_limit, created_at, updated_at)
+        VALUES (?, ?, ?, 1, 5, ?, ?)
+        ON CONFLICT(profile_id, usage_date) DO UPDATE SET
+          upload_count = upload_count + 1,
+          updated_at = ?
+      `).bind(
+        usageId,
+        payload.profileId,
+        dateStr,
+        nowIso,
+        nowIso,
+        nowIso
+      )
+    );
+
+    // Atomic Statement 5: Record upload attempt audit
+    const attemptId = `att_${payload.reelId}_${Date.now()}`;
+    batchStatements.push(
+      d1.prepare(`
+        INSERT INTO ig_backfill_upload_attempts (
+          id, reel_id, profile_id, attempt_number, attempted_at,
+          outcome, youtube_video_id, youtube_status_code, error_message, created_at
+        ) VALUES (?, ?, ?, ?, ?, 'SUCCESS', ?, 200, NULL, ?)
+      `).bind(
+        attemptId,
+        payload.reelId,
+        payload.profileId,
+        reel.retry_count + 1,
+        nowIso,
+        payload.youtubeVideoId,
+        nowIso
+      )
+    );
+
+    // Atomically execute entire batch in a single D1 transaction
+    await d1.batch(batchStatements);
   }
 
   /**

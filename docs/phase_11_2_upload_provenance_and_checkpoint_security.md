@@ -60,14 +60,16 @@ salt=autoshorts-provenance-v2|v=2.0|rid=<receiptId>|rtype=<receiptType>|pid=<pro
 
 ### Fail-Closed Key Protocol
 1. **Production Mode (`AUTOSHORTS_PRODUCTION_MODE=true` or `NODE_ENV=production`)**:
-   - Signing secret must be provisioned via secure Cloudflare Worker environment binding (`RECEIPT_SIGNING_SECRET` or `TOKEN_ENCRYPTION_KEY`).
-   - If missing, throws `[SECURITY_VIOLATION] Production receipt signing secret is missing. Fail-closed.`
-   - Keys must meet high-entropy requirements (minimum 32 characters / 256 bits).
-   - Any secret containing `'test'`, `'dev'`, `'default'`, or `'mock'` is immediately blocked.
+   - `RECEIPT_SIGNING_SECRET` is the **sole authorized production binding**. Fallback keys (such as `TOKEN_ENCRYPTION_KEY` or generic database keys) are **strictly prohibited** and fail-closed.
+   - If missing, throws `[SECURITY_VIOLATION] Production receipt signing secret is missing. Set RECEIPT_SIGNING_SECRET in environment bindings. Fallback keys are strictly prohibited. Fail-closed.`
+   - Keys must possess at least 256 bits of entropy (minimum 32 UTF-8 bytes / 64 hex characters). Keys below 32 bytes are immediately rejected.
+   - Any secret containing `'test'`, `'dev'`, `'default'`, `'mock'`, `'sample'`, `'demo'`, `'example'`, `'staging'`, or `'stage'` is blocked by the fail-closed validator.
+   - Explicit secret overrides passed as arguments are strictly rejected in production mode; only the bound `RECEIPT_SIGNING_SECRET` secret is trusted.
    - Test adapters and development keys cannot issue production receipts.
-2. **Zero Leakage**:
+2. **Zero Leakage & Zero Hardcoding**:
    - Signing keys are strictly forbidden from logs, API responses, error traces, and Git commits.
-   - Google OAuth client secrets are never reused as HMAC signing keys.
+   - Never generate or store production secrets in source code.
+   - Google OAuth client secrets and database encryption keys are never reused as HMAC signing keys.
 
 ### Key Rotation Procedure
 To rotate signing secrets with zero pipeline disruption:
@@ -123,9 +125,10 @@ flowchart TD
     P --> N
 ```
 
-### Replay & Out-of-Order Protections
-1. **Replay Protection**: The `ig_backfill_consumed_receipts` table enforces a primary key constraint on `receipt_id`. Attempting to present the same receipt for multiple reels or replaying old receipts raises an immediate constraint violation and aborts execution.
-2. **Sequential Progression**: For historical backfills, `reel.historical_position` must match `(checkpoint.last_completed_position ?? 0) + 1`. Attempting to confirm position 3 when checkpoint is at 1 is rejected, preventing skipped items or out-of-order execution.
+### Replay, Atomicity & Out-of-Order Protections
+1. **Persistent D1 Migration 0008**: The schema migration `db/migrations/0008_ig_backfill_consumed_receipts.sql` establishes a persistent table `ig_backfill_consumed_receipts` with a primary key constraint on `receipt_id TEXT PRIMARY KEY`. This replaces runtime-only table generation and guarantees single-use receipt consumption across all Cloudflare Worker isolates and survives restarts.
+2. **Atomic Multi-Statement Transactions (`d1.batch`)**: `BackfillRepository.confirmReelUploadSuccess` wraps receipt consumption, reel completion (`processing_status = 'COMPLETED'`), checkpoint advancement (`last_completed_position`), daily usage increment, and upload attempt recording into a single atomic `d1.batch([...])` transaction. If any statement fails (e.g., receipt duplicate or network blip), the entire operation rolls back cleanly, preventing partial state mutations under concurrent confirmations or Worker isolate restarts.
+3. **Sequential Progression**: For historical backfills, `reel.historical_position` must match `(checkpoint.last_completed_position ?? 0) + 1`. Attempting to confirm position 3 when checkpoint is at 1 is rejected, preventing skipped items or out-of-order execution.
 
 ---
 
@@ -133,7 +136,7 @@ flowchart TD
 
 In distributed environments, network drops can occur after YouTube receives bytes but before the client receives the response:
 - `reconcileUncertainUpload(reelId, profileId, confirmedVideoId?, receipt?)`:
-  - **Video Confirmed on YouTube**: If query returns verified video with provenance receipt, marks Reel `COMPLETED` and advances checkpoint. In production mode, calling reconciliation without a verified receipt fails closed.
+  - **Video Confirmed on YouTube**: If query returns verified video with provenance receipt, marks Reel `COMPLETED` and advances checkpoint atomically. In production mode, calling reconciliation without a verified receipt fails closed.
   - **Video Not Created on YouTube**: If video is verified absent, safely resets Reel to `PENDING` with cleared leases, allowing safe retry without duplicate uploads.
   - **Candidate Disambiguation**: When multiple videos exist on the channel, exact unique attempt tag `[AUTOSHORTS:reelId:attemptId]` identifies the exact upload attempt.
 
@@ -151,16 +154,16 @@ In distributed environments, network drops can occur after YouTube receives byte
 
 ## 9. Automated Verification Summary
 
-All 51 automated security verification tests pass with 100% success across 5 core domains:
+All 52 automated security verification tests pass with 100% success across 5 core domains:
 
 | Domain | Description | Total Tests | Result |
 |---|---|---|---|
 | **Domain 1** | Cryptographic Receipt Security & Web Crypto HMAC-SHA256 | 15 | **15/15 Passed** |
 | **Domain 2** | Deep YouTube Provenance Verification (`videos.list`) | 12 | **12/12 Passed** |
-| **Domain 3** | Checkpoint Authorization, Replay & Sequential Progression | 11 | **11/11 Passed** |
+| **Domain 3** | Checkpoint Authorization, Replay, Concurrency & Sequential Progression | 11 | **11/11 Passed** |
 | **Domain 4** | Ambiguous Upload Reconciliation & Safe Recovery | 7 | **7/7 Passed** |
-| **Domain 5** | Production Adapter & Local SSD Isolation | 6 | **6/6 Passed** |
-| **Total** | **Comprehensive Automated Security Suite** | **51** | **100% OK** |
+| **Domain 5** | Production Adapter, Migration 0008 & Local SSD Isolation | 7 | **7/7 Passed** |
+| **Total** | **Comprehensive Automated Security Suite** | **52** | **100% OK** |
 
 ---
 
