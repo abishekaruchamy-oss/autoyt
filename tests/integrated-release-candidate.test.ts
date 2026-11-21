@@ -530,6 +530,84 @@ async function runIntegratedReleaseCandidateTests() {
     assert.match(unlistedProv.error || '', /Visibility violation/i);
     console.log('  ✓ 16.6 Passed: Public and unlisted uploads strictly rejected (private invariant enforced).');
 
+    // 16.7 Invalid State Transition & Out-of-Order Queue Progression
+    console.log('  -> Testing invalid state transitions & out-of-order queue progression...');
+    // Create an out-of-order Reel at position 10 (checkpoint is currently at position 2)
+    const oooReelId = 'reel_ooo_pos10';
+    const oooShortcode = 'OutOfOrder01';
+    await d1
+      .prepare(`
+        INSERT INTO ig_backfill_reels (
+          id, profile_id, shortcode, canonical_url, queue_type, historical_position,
+          processing_status, retry_count, published_at, discovery_provider, created_at, updated_at
+        ) VALUES (?, ?, ?, ?, 'HISTORICAL', ?, 'PENDING', 0, ?, 'DIRECT_MANIFEST', datetime('now'), datetime('now'))
+      `)
+      .bind(
+        oooReelId,
+        backfillProfId,
+        oooShortcode,
+        'https://instagram.com/reel/OutOfOrder01/',
+        10,
+        Date.now()
+      )
+      .run();
+
+    const oooReceipt: VerifiedUploadReceipt = {
+      receiptId: 'rcpt_ooo_001',
+      receiptType: 'PRODUCTION_VERIFIED',
+      profileId: backfillProfId,
+      reelId: oooReelId,
+      shortcode: oooShortcode,
+      attemptId: 'att_ooo_01',
+      channelId: targetChannelId,
+      youtubeVideoId: 'oOoVideo123',
+      youtubeVideoUrl: 'https://youtube.com/shorts/oOoVideo123',
+      privacyStatus: 'private',
+      attemptTag: 'autoshorts-attempt-ooo-01',
+      verifiedAt: Date.now(),
+      signature: '',
+    };
+    oooReceipt.signature = signUploadReceipt(oooReceipt, process.env.RECEIPT_SIGNING_SECRET);
+
+    await assert.rejects(
+      async () => {
+        await BackfillRepository.confirmReelUploadSuccess({
+          reelId: oooReelId,
+          profileId: backfillProfId,
+          youtubeVideoId: 'oOoVideo123',
+          youtubeVideoUrl: 'https://youtube.com/shorts/oOoVideo123',
+          receipt: oooReceipt,
+        });
+      },
+      /Out-of-order queue progression/i,
+      'Out of order queue progression must be rejected'
+    );
+    // Checkpoint must remain at 2
+    const chkAfterOoo = await BackfillRepository.getCheckpoint(backfillProfId);
+    assert.strictEqual(chkAfterOoo?.last_completed_position, 2, 'Checkpoint must remain at position 2');
+    console.log('  ✓ 16.7 Passed: Invalid state transition & out-of-order progression rejected.');
+
+    // 16.8 Zero-Row Conditional UPDATE Verification & Checkpoint Invariant
+    console.log('  -> Testing zero-row conditional UPDATE detection & transaction semantics...');
+    // Checkpoint is at 2, daily usage is currently 2
+    const usageBefore = await BackfillRepository.getDailyUsage(backfillProfId);
+    assert.strictEqual(usageBefore.upload_count, 2, 'Daily usage must be exactly 2');
+    // Attempting duplicate confirmation on reel2 (already COMPLETED)
+    await BackfillRepository.confirmReelUploadSuccess({
+      reelId: reel2.id,
+      profileId: backfillProfId,
+      youtubeVideoId: 'bC4dE5fG6h7',
+      youtubeVideoUrl: 'https://youtube.com/shorts/bC4dE5fG6h7',
+      receipt: receipt2Obj,
+    });
+    // Verify daily usage was NOT incremented again
+    const usageAfter = await BackfillRepository.getDailyUsage(backfillProfId);
+    assert.strictEqual(usageAfter.upload_count, 2, 'Daily usage must remain strictly 2 (no double-increment)');
+    // Verify checkpoint was NOT modified
+    const chkAfterDup = await BackfillRepository.getCheckpoint(backfillProfId);
+    assert.strictEqual(chkAfterDup?.last_completed_position, 2, 'Checkpoint must remain strictly 2');
+    console.log('  ✓ 16.8 Passed: Zero-row conditional updates do not double-increment usage or checkpoint.');
+
     console.log('\n================================================================');
     console.log('✓ ALL 16 RELEASE CANDIDATE STAGES PASSED (100% OK)');
     console.log('================================================================');

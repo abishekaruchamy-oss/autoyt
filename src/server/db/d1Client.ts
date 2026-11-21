@@ -147,11 +147,20 @@ export function createSqliteD1Adapter(sqliteDb: any): D1Database {
 
         async all<T = unknown>(): Promise<D1Result<T>> {
           const prepared = sqliteDb.prepare(query);
-          const rows = prepared.all(...boundValues) as any[];
+          const isMutation = /^\s*(?:INSERT|UPDATE|DELETE|REPLACE)/i.test(query);
+          const hasReturning = /\bRETURNING\b/i.test(query);
+          let changes = 0;
+          let rows: any[] = [];
+          if (isMutation && !hasReturning) {
+            const res = prepared.run(...boundValues);
+            changes = typeof res?.changes === 'number' ? res.changes : 0;
+          } else {
+            rows = prepared.all(...boundValues) as any[];
+          }
           return {
             results: rows.map((r) => ({ ...r })) as T[],
             success: true,
-            meta: { changes: 0, duration: 0 },
+            meta: { changes, duration: 0 },
           };
         },
 
