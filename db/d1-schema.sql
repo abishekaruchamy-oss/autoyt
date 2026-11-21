@@ -454,11 +454,11 @@ BEGIN
   SELECT CASE
     WHEN EXISTS (
       SELECT 1 FROM ig_backfill_reels r
-      JOIN ig_backfill_checkpoints c ON c.profile_id = r.profile_id
+      LEFT JOIN ig_backfill_checkpoints c ON c.profile_id = r.profile_id
       WHERE r.id = NEW.reel_id
         AND r.queue_type = 'HISTORICAL'
         AND r.historical_position IS NOT NULL
-        AND r.historical_position != (COALESCE(c.last_completed_position, 0) + 1)
+        AND (c.profile_id IS NULL OR r.historical_position != (COALESCE(c.last_completed_position, 0) + 1))
     )
     THEN RAISE(ABORT, '[STATE_ERROR] Out-of-order queue progression. Reel position does not match expected checkpoint position.')
   END;
@@ -515,11 +515,11 @@ BEGIN
   SELECT CASE
     WHEN EXISTS (
       SELECT 1 FROM ig_backfill_reels r
-      JOIN ig_backfill_checkpoints c ON c.profile_id = r.profile_id
+      LEFT JOIN ig_backfill_checkpoints c ON c.profile_id = r.profile_id
       WHERE r.id = NEW.reel_id
         AND r.queue_type = 'HISTORICAL'
         AND r.historical_position IS NOT NULL
-        AND COALESCE(c.last_completed_position, 0) < r.historical_position
+        AND (c.profile_id IS NULL OR COALESCE(c.last_completed_position, 0) < r.historical_position)
     )
     THEN RAISE(ABORT, '[STATE_ERROR] Cannot record successful upload attempt: Checkpoint was not advanced.')
   END;

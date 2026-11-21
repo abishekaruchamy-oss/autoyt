@@ -816,9 +816,13 @@ export class BackfillRepository {
       throw new Error(`Reel ${payload.reelId} not found.`);
     }
 
-    // Idempotency: If already completed, do not duplicate records or re-increment usage
+    // Idempotency: If already completed with the SAME receipt, return safely.
+    // If attempting to confirm an already completed Reel with a new/different receipt,
+    // let it proceed so database triggers enforce transaction rollback.
     if (reel.processing_status === 'COMPLETED') {
-      return;
+      if (payload.receipt && (await this.isReceiptConsumed(payload.receipt.receiptId))) {
+        return;
+      }
     }
 
     // Early replay defense check using persistent D1 + isolate cache
