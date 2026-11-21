@@ -423,7 +423,7 @@ async function runPhase10Tests() {
   // Test 15: Schema Reconciliation & CHECK Constraint Invariant Verification
   console.log('\n[Test 15] D1 Schema Reconciliation & Status CHECK Constraints...');
   // Verify upload_jobs CHECK constraint satisfies all 7 resolution statuses
-  const testJob = await Repository.createUploadJob({
+  const testJob = await Repository.addUploadJob({
     account_username: 'test_creator',
     original_reel_url: 'https://www.instagram.com/reel/ConstraintTest1/',
     shortcode: 'ConstraintTest1',
