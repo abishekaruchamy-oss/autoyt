@@ -41,6 +41,100 @@ export interface UploadResult {
 
 export type BackfillUploadAdapter = (reel: BackfillReel) => Promise<UploadResult>;
 
+
+/**
+ * Validates whether a video ID is a genuine YouTube Data API v3 ID.
+ * Standard YouTube video IDs are strictly 11 base64url characters (alphanumeric, -, _).
+ * Synthetic/mock IDs (e.g. yt_backfill_*, yt_p11_*, mock_*, test_*) are rejected.
+ */
+export function isGenuineYouTubeVideoId(id?: string | null): boolean {
+  if (!id || typeof id !== 'string') return false;
+  const genuineYtRegex = /^[a-zA-Z0-9_-]{11}$/;
+  if (!genuineYtRegex.test(id)) return false;
+  // Reject synthetic/mock patterns
+  if (
+    id.startsWith('yt_') ||
+    id.startsWith('mock_') ||
+    id.startsWith('test_') ||
+    id.startsWith('sim_') ||
+    id.includes('flower') ||
+    id.includes('priv')
+  ) {
+    return false;
+  }
+  return true;
+}
+
+/**
+ * Forces and verifies that all YouTube Shorts uploads via Backfill Engine
+ * strictly enforce privacyStatus: 'private'. Rejects public or unlisted input.
+ */
+export function enforceServerSidePrivateVisibility(privacyStatus?: string): 'private' {
+  if (privacyStatus && privacyStatus !== 'private') {
+    throw new Error(
+      `[SECURITY_VIOLATION] Prohibited privacyStatus '${privacyStatus}'. AutoShorts backfill engine strictly mandates privacyStatus: 'private'. Public or unlisted publishing is prohibited.`
+    );
+  }
+  return 'private';
+}
+
+export interface ReconciliationCandidateVideo {
+  channelId: string;
+  videoId: string;
+  title: string;
+  description?: string;
+  privacyStatus: string;
+  publishedAt: number;
+}
+
+/**
+ * Validates whether a video discovered on YouTube matches the exact Reel and attempt,
+ * preventing unrelated videos on the channel from being treated as successful uploads.
+ */
+export function validateReconciliationMatch(params: {
+  candidate: ReconciliationCandidateVideo;
+  targetChannelId: string;
+  expectedShortcode: string;
+  attemptTimestamp: number;
+  maxWindowMs?: number;
+}): { valid: boolean; reason?: string } {
+  if (params.candidate.channelId !== params.targetChannelId) {
+    return {
+      valid: false,
+      reason: `Channel mismatch: Video belongs to channel ${params.candidate.channelId}, expected ${params.targetChannelId}`,
+    };
+  }
+
+  if (params.candidate.privacyStatus !== 'private') {
+    return {
+      valid: false,
+      reason: `Privacy mismatch: Video has privacyStatus '${params.candidate.privacyStatus}', strictly expected 'private'`,
+    };
+  }
+
+  const matchesShortcode =
+    params.candidate.title.includes(params.expectedShortcode) ||
+    Boolean(params.candidate.description && params.candidate.description.includes(params.expectedShortcode));
+
+  if (!matchesShortcode) {
+    return {
+      valid: false,
+      reason: `Metadata mismatch: Video title and description do not contain expected reel identifier '${params.expectedShortcode}'`,
+    };
+  }
+
+  const windowMs = params.maxWindowMs ?? 15 * 60 * 1000; // 15 minute reconciliation window
+  const timeDiff = Math.abs(params.candidate.publishedAt - params.attemptTimestamp);
+  if (timeDiff > windowMs) {
+    return {
+      valid: false,
+      reason: `Timestamp mismatch: Video published at ${new Date(params.candidate.publishedAt).toISOString()}, outside attempt window (${Math.round(timeDiff / 1000)}s > ${windowMs / 1000}s)`,
+    };
+  }
+
+  return { valid: true };
+}
+
 export class InstagramBackfillService {
   public static readonly MAX_UPLOADS_PER_DAY = 5;
 
@@ -343,6 +437,9 @@ export class InstagramBackfillService {
           uploadOutcome = await options.uploadAdapter(reel);
         } else {
           // Default mock/safe adapter if not in full production context
+          if (process.env.NODE_ENV === 'production' || process.env.AUTOSHORTS_PRODUCTION_MODE === 'true') {
+            throw new Error('[PRODUCTION_GUARD] An explicit verified production upload adapter must be provided in production mode.');
+          }
           uploadOutcome = await this.defaultSafeUploadAdapter(reel);
         }
 
@@ -491,7 +588,10 @@ export class InstagramBackfillService {
   /**
    * Safe default upload adapter for non-production / simulation environments
    */
-  private static async defaultSafeUploadAdapter(reel: BackfillReel): Promise<UploadResult> {
+  public static async defaultSafeUploadAdapter(reel: BackfillReel): Promise<UploadResult> {
+    if (process.env.NODE_ENV === 'production' || process.env.AUTOSHORTS_PRODUCTION_MODE === 'true') {
+      throw new Error('[SECURITY_VIOLATION] Mock upload adapter cannot be executed in production environment.');
+    }
     const mockId = `yt_backfill_${reel.shortcode}`;
     return {
       success: true,

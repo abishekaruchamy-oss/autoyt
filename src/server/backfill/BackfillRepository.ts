@@ -744,6 +744,14 @@ export class BackfillRepository {
     const nowIso = new Date().toISOString();
     const dateStr = payload.dateStr || getIsoDate();
 
+    if (process.env.NODE_ENV === 'production' || process.env.AUTOSHORTS_PRODUCTION_MODE === 'true') {
+      if (!isGenuineYouTubeVideoId(payload.youtubeVideoId)) {
+        throw new Error(
+          `[SECURITY_VIOLATION] Checkpoint advancement blocked: Simulated or invalid YouTube video ID '${payload.youtubeVideoId}' in production mode.`
+        );
+      }
+    }
+
     const reel = await this.getReelById(payload.reelId);
     if (!reel) {
       throw new Error(`Reel ${payload.reelId} not found.`);
