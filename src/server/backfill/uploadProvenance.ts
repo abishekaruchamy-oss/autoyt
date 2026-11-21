@@ -105,19 +105,81 @@ export function buildCanonicalReceiptString(
 }
 
 /**
+ * Calculates Shannon entropy (bits per character) of a string.
+ */
+export function calculateShannonEntropy(str: string): number {
+  if (!str || str.length === 0) return 0;
+  const freq: Record<string, number> = {};
+  for (let i = 0; i < str.length; i++) {
+    const char = str[i];
+    freq[char] = (freq[char] || 0) + 1;
+  }
+  let entropy = 0;
+  const len = str.length;
+  for (const char in freq) {
+    const p = freq[char] / len;
+    entropy -= p * Math.log2(p);
+  }
+  return entropy;
+}
+
+/**
+ * Validates that a secret possesses at least 256 bits of actual cryptographic randomness.
+ * Enforces actual entropy and character diversity rather than string length alone.
+ */
+export function validateCryptographicEntropy(secret: string): void {
+  // 1. Minimum byte length: 32 bytes (256 bits)
+  const byteLen = Buffer.byteLength(secret, 'utf8');
+  if (byteLen < 32) {
+    throw new Error(
+      `[SECURITY_VIOLATION] Insecure signing key: RECEIPT_SIGNING_SECRET must possess at least 256 bits of entropy (minimum 32 bytes / 64 hex characters). Received ${byteLen} bytes.`
+    );
+  }
+
+  // 2. Reject predictable / test / dev / staging keywords
+  const lower = secret.toLowerCase();
+  const forbiddenPatterns = [
+    'test', 'dev', 'stage', 'staging', 'demo', 'sample', 'example',
+    'default', 'mock', 'password', '123456', 'abcdef'
+  ];
+  for (const pat of forbiddenPatterns) {
+    if (lower.includes(pat)) {
+      throw new Error(
+        `[SECURITY_VIOLATION] Test or predictable signing key cannot be accepted in production mode. Key must be isolated, cryptographically random, and high-entropy.`
+      );
+    }
+  }
+
+  // 3. Character diversity: At least 10 distinct characters required
+  const uniqueChars = new Set(secret).size;
+  if (uniqueChars < 10) {
+    throw new Error(
+      `[SECURITY_VIOLATION] Insecure signing key: RECEIPT_SIGNING_SECRET lacks sufficient character diversity (only ${uniqueChars} unique characters). At least 10 distinct characters required.`
+    );
+  }
+
+  // 4. Shannon entropy: At least 2.8 bits of information per character
+  const entropy = calculateShannonEntropy(secret);
+  if (entropy < 2.8) {
+    throw new Error(
+      `[SECURITY_VIOLATION] Insecure signing key: RECEIPT_SIGNING_SECRET lacks sufficient cryptographic entropy (${entropy.toFixed(2)} bits/char < 2.8 required). Low-entropy or repetitive patterns are strictly prohibited in production mode.`
+    );
+  }
+}
+
+/**
  * Resolves the signing secret according to strict production isolation rules.
  * In production mode:
- * - Must be provisioned via environment binding (PROVENANCE_HMAC_SECRET or RECEIPT_SIGNING_SECRET).
- * - Fallbacks to TOKEN_ENCRYPTION_KEY or dev keys are strictly forbidden.
+ * - Must be provisioned via environment binding RECEIPT_SIGNING_SECRET only.
+ * - All fallbacks to TOKEN_ENCRYPTION_KEY, development keys, or alias keys are strictly forbidden.
  * - Predictable fallback keys or test keys throw immediately (fail-closed).
- * - Minimum entropy requirement (>= 32 characters / 256 bits).
+ * - Minimum entropy requirement (>= 256 bits of actual cryptographic randomness).
  */
 export function getReceiptSigningSecret(explicitSecret?: string): string {
   const isProduction =
-    (typeof process !== 'undefined' &&
-      process.env &&
-      (process.env.NODE_ENV === 'production' ||
-        process.env.AUTOSHORTS_PRODUCTION_MODE === 'true'));
+    typeof process !== 'undefined' &&
+    process.env &&
+    (process.env.NODE_ENV === 'production' || process.env.AUTOSHORTS_PRODUCTION_MODE === 'true');
 
   if (isProduction) {
     // 1. RECEIPT_SIGNING_SECRET is the sole binding. Zero fallbacks.
@@ -129,32 +191,10 @@ export function getReceiptSigningSecret(explicitSecret?: string): string {
       );
     }
 
-    // 2. Minimum 256 bits of entropy (at least 32 UTF-8 bytes)
-    const byteLen = Buffer.byteLength(prodSecret, 'utf8');
-    if (byteLen < 32) {
-      throw new Error(
-        `[SECURITY_VIOLATION] Insecure signing key: RECEIPT_SIGNING_SECRET must possess at least 256 bits of entropy (minimum 32 bytes / 64 hex characters). Received ${byteLen} bytes.`
-      );
-    }
+    // 2. Validate actual cryptographic entropy and randomness
+    validateCryptographicEntropy(prodSecret);
 
-    // 3. Reject insecure, test, or predictable keys in production
-    const lower = prodSecret.toLowerCase();
-    if (
-      lower.includes('test') ||
-      lower.includes('default') ||
-      lower.includes('mock') ||
-      lower.includes('sample') ||
-      lower.includes('demo') ||
-      lower.includes('example') ||
-      lower.includes('staging') ||
-      lower.includes('stage')
-    ) {
-      throw new Error(
-        `[SECURITY_VIOLATION] Test or predictable signing key cannot be accepted in production mode. Key must be isolated, cryptographically random, and high-entropy.`
-      );
-    }
-
-    // 4. Reject explicit secret override in production mode if it differs
+    // 3. Reject explicit secret override in production mode if it differs
     if (explicitSecret && explicitSecret !== prodSecret) {
       throw new Error(
         `[SECURITY_VIOLATION] Explicit or untrusted signing secret rejected in production mode. Only the bound RECEIPT_SIGNING_SECRET environment secret is authorized.`

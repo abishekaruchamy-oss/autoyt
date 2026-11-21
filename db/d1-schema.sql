@@ -385,20 +385,20 @@ VALUES
 
 -- 8. Persistent Upload Receipt Replay Defense & Atomic Consumption
 CREATE TABLE IF NOT EXISTS ig_backfill_consumed_receipts (
-    receipt_id TEXT PRIMARY KEY,
+    receipt_id TEXT NOT NULL PRIMARY KEY,
     receipt_type TEXT NOT NULL DEFAULT 'PRODUCTION_VERIFIED' CHECK (receipt_type IN ('PRODUCTION_VERIFIED', 'SIMULATION_TEST')),
     profile_id TEXT NOT NULL REFERENCES ig_backfill_profiles(id) ON DELETE CASCADE,
     reel_id TEXT NOT NULL REFERENCES ig_backfill_reels(id) ON DELETE CASCADE,
-    shortcode TEXT,
-    attempt_id TEXT,
-    channel_id TEXT,
+    shortcode TEXT NOT NULL,
+    attempt_id TEXT NOT NULL,
+    channel_id TEXT NOT NULL,
     youtube_video_id TEXT NOT NULL,
-    youtube_video_url TEXT,
-    privacy_status TEXT DEFAULT 'private' CHECK (privacy_status = 'private'),
-    attempt_tag TEXT,
-    verified_at INTEGER,
-    expires_at INTEGER,
-    signature TEXT,
+    youtube_video_url TEXT NOT NULL,
+    privacy_status TEXT NOT NULL CHECK (privacy_status = 'private'),
+    attempt_tag TEXT NOT NULL,
+    verified_at INTEGER NOT NULL,
+    expires_at INTEGER NOT NULL,
+    signature TEXT NOT NULL,
     consumed_at TEXT NOT NULL DEFAULT (datetime('now')),
     created_at TEXT NOT NULL DEFAULT (datetime('now')),
     UNIQUE (reel_id, attempt_id)
@@ -411,20 +411,20 @@ CREATE INDEX IF NOT EXISTS idx_ig_backfill_consumed_receipts_expires_at ON ig_ba
 
 -- Compatibility schema for existing staging database
 CREATE TABLE IF NOT EXISTS ig_backfill_upload_receipts (
-    receipt_id TEXT PRIMARY KEY,
+    receipt_id TEXT NOT NULL PRIMARY KEY,
     receipt_type TEXT NOT NULL DEFAULT 'PRODUCTION_VERIFIED' CHECK (receipt_type IN ('PRODUCTION_VERIFIED', 'SIMULATION_TEST')),
     profile_id TEXT NOT NULL REFERENCES ig_backfill_profiles(id) ON DELETE CASCADE,
     reel_id TEXT NOT NULL REFERENCES ig_backfill_reels(id) ON DELETE CASCADE,
-    shortcode TEXT,
-    attempt_id TEXT,
-    channel_id TEXT,
+    shortcode TEXT NOT NULL,
+    attempt_id TEXT NOT NULL,
+    channel_id TEXT NOT NULL,
     youtube_video_id TEXT NOT NULL,
-    youtube_video_url TEXT,
-    privacy_status TEXT DEFAULT 'private' CHECK (privacy_status = 'private'),
-    attempt_tag TEXT,
-    verified_at INTEGER,
-    expires_at INTEGER,
-    signature TEXT,
+    youtube_video_url TEXT NOT NULL,
+    privacy_status TEXT NOT NULL CHECK (privacy_status = 'private'),
+    attempt_tag TEXT NOT NULL,
+    verified_at INTEGER NOT NULL,
+    expires_at INTEGER NOT NULL,
+    signature TEXT NOT NULL,
     consumed_at TEXT NOT NULL DEFAULT (datetime('now')),
     created_at TEXT NOT NULL DEFAULT (datetime('now')),
     UNIQUE (reel_id, attempt_id)
@@ -434,3 +434,94 @@ CREATE INDEX IF NOT EXISTS idx_ig_backfill_receipts_profile ON ig_backfill_uploa
 CREATE INDEX IF NOT EXISTS idx_ig_backfill_receipts_reel ON ig_backfill_upload_receipts(reel_id);
 CREATE INDEX IF NOT EXISTS idx_ig_backfill_receipts_video ON ig_backfill_upload_receipts(youtube_video_id);
 CREATE INDEX IF NOT EXISTS idx_ig_backfill_receipts_expires_at ON ig_backfill_upload_receipts(expires_at);
+
+-- 9. Transaction Rollback & State Validation Triggers
+CREATE TRIGGER IF NOT EXISTS trg_validate_receipt_consumption
+BEFORE INSERT ON ig_backfill_consumed_receipts
+FOR EACH ROW
+BEGIN
+  -- Matching reel must exist
+  SELECT CASE
+    WHEN NOT EXISTS (SELECT 1 FROM ig_backfill_reels WHERE id = NEW.reel_id)
+    THEN RAISE(ABORT, '[STATE_ERROR] Matching reel does not exist.')
+    WHEN EXISTS (SELECT 1 FROM ig_backfill_reels WHERE id = NEW.reel_id AND processing_status = 'COMPLETED')
+    THEN RAISE(ABORT, '[STATE_ERROR] Reel is already COMPLETED. Duplicate confirmation rejected.')
+    WHEN EXISTS (SELECT 1 FROM ig_backfill_reels WHERE id = NEW.reel_id AND processing_status NOT IN ('PENDING', 'PROCESSING', 'CLAIMED', 'DOWNLOADING', 'ARCHIVED', 'UPLOADING'))
+    THEN RAISE(ABORT, '[STATE_ERROR] Reel is in an invalid processing state.')
+  END;
+
+  -- Expected queue position (historical queue must advance sequentially by 1)
+  SELECT CASE
+    WHEN EXISTS (
+      SELECT 1 FROM ig_backfill_reels r
+      JOIN ig_backfill_checkpoints c ON c.profile_id = r.profile_id
+      WHERE r.id = NEW.reel_id
+        AND r.queue_type = 'HISTORICAL'
+        AND r.historical_position IS NOT NULL
+        AND r.historical_position != (COALESCE(c.last_completed_position, 0) + 1)
+    )
+    THEN RAISE(ABORT, '[STATE_ERROR] Out-of-order queue progression. Reel position does not match expected checkpoint position.')
+  END;
+END;
+
+CREATE TRIGGER IF NOT EXISTS trg_validate_reel_completion
+BEFORE UPDATE OF processing_status ON ig_backfill_reels
+FOR EACH ROW
+WHEN NEW.processing_status = 'COMPLETED' AND OLD.processing_status != 'COMPLETED'
+BEGIN
+  SELECT CASE
+    WHEN NEW.queue_type = 'HISTORICAL'
+      AND NEW.historical_position IS NOT NULL
+      AND EXISTS (
+        SELECT 1 FROM ig_backfill_checkpoints c
+        WHERE c.profile_id = NEW.profile_id
+          AND NEW.historical_position != (COALESCE(c.last_completed_position, 0) + 1)
+      )
+    THEN RAISE(ABORT, '[STATE_ERROR] Reel completion out of order: historical_position does not match expected checkpoint position.')
+  END;
+END;
+
+CREATE TRIGGER IF NOT EXISTS trg_validate_checkpoint_advancement
+BEFORE UPDATE OF last_completed_position ON ig_backfill_checkpoints
+FOR EACH ROW
+WHEN NEW.last_completed_position > OLD.last_completed_position
+BEGIN
+  SELECT CASE
+    WHEN NOT EXISTS (
+      SELECT 1 FROM ig_backfill_reels
+      WHERE profile_id = NEW.profile_id
+        AND historical_position = NEW.last_completed_position
+        AND processing_status = 'COMPLETED'
+    )
+    THEN RAISE(ABORT, '[STATE_ERROR] Checkpoint advancement blocked: Target reel is not marked COMPLETED.')
+  END;
+END;
+
+CREATE TRIGGER IF NOT EXISTS trg_validate_upload_attempt_success
+BEFORE INSERT ON ig_backfill_upload_attempts
+FOR EACH ROW
+WHEN NEW.outcome = 'SUCCESS'
+BEGIN
+  -- Reel must be COMPLETED
+  SELECT CASE
+    WHEN NOT EXISTS (
+      SELECT 1 FROM ig_backfill_reels
+      WHERE id = NEW.reel_id AND processing_status = 'COMPLETED'
+    )
+    THEN RAISE(ABORT, '[STATE_ERROR] Cannot record successful upload attempt: Reel is not COMPLETED.')
+  END;
+
+  -- Checkpoint must have advanced to match this reel's historical position
+  SELECT CASE
+    WHEN EXISTS (
+      SELECT 1 FROM ig_backfill_reels r
+      JOIN ig_backfill_checkpoints c ON c.profile_id = r.profile_id
+      WHERE r.id = NEW.reel_id
+        AND r.queue_type = 'HISTORICAL'
+        AND r.historical_position IS NOT NULL
+        AND COALESCE(c.last_completed_position, 0) < r.historical_position
+    )
+    THEN RAISE(ABORT, '[STATE_ERROR] Cannot record successful upload attempt: Checkpoint was not advanced.')
+  END;
+END;
+

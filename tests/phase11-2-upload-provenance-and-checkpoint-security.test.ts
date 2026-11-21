@@ -241,6 +241,25 @@ async function runPhase11_2Validation() {
       /Explicit or untrusted signing secret rejected in production mode/
     );
 
+    // 13e: Low character diversity / repetitive pattern rejected
+    process.env.RECEIPT_SIGNING_SECRET = '11111111111111111111111111111111';
+    assert.throws(
+      () => getReceiptSigningSecret(),
+      /character diversity/i
+    );
+
+    // 13f: Insufficient Shannon entropy rejected (< 2.8 bits/char even with 10 unique chars)
+    process.env.RECEIPT_SIGNING_SECRET = 'zzzzzzzzzzzzzzzzzzzzzzzqwrtuyiop';
+    assert.throws(
+      () => getReceiptSigningSecret(),
+      /cryptographic entropy|bits\/char/i
+    );
+
+    // 13g: Truly random 256-bit secret accepted
+    process.env.RECEIPT_SIGNING_SECRET = 'k8f9Z!mQ3#pL0$wR7^vX2*yB5(tN1)uC';
+    const validKey = getReceiptSigningSecret();
+    assert.strictEqual(validKey, 'k8f9Z!mQ3#pL0$wR7^vX2*yB5(tN1)uC');
+
     delete process.env.RECEIPT_SIGNING_SECRET;
     delete process.env.AUTOSHORTS_PRODUCTION_MODE;
 
@@ -263,9 +282,28 @@ async function runPhase11_2Validation() {
     `).bind('reel_prov_002', profileId, 'ProvReel02', 'https://instagram.com/reel/ProvReel02/', 1700000000000, 'TEST').run();
 
     await d1.prepare(`
-      INSERT INTO ig_backfill_consumed_receipts (receipt_id, profile_id, reel_id, youtube_video_id, consumed_at)
-      VALUES (?, ?, ?, ?, ?)
-    `).bind('rcpt_consumed_first_use', profileId, reelId, 'k8F2_GEN_01', new Date().toISOString()).run();
+      INSERT INTO ig_backfill_consumed_receipts (
+        receipt_id, receipt_type, profile_id, reel_id, shortcode, attempt_id, channel_id,
+        youtube_video_id, youtube_video_url, privacy_status, attempt_tag, verified_at, expires_at, signature, consumed_at
+      )
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    `).bind(
+      'rcpt_consumed_first_use',
+      'PRODUCTION_VERIFIED',
+      profileId,
+      reelId,
+      'ProvReel01',
+      'attempt_prov_01',
+      targetChannelId,
+      'k8F2_GEN_01',
+      'https://youtu.be/k8F2_GEN_01',
+      'private',
+      '#TAG_01',
+      1700000000000,
+      1700003600000,
+      'sig_mock_hash_01',
+      new Date().toISOString()
+    ).run();
 
     const checkConsumed = await d1.prepare('SELECT receipt_id FROM ig_backfill_consumed_receipts WHERE receipt_id = ?')
       .bind('rcpt_consumed_first_use').first<{ receipt_id: string }>();
@@ -276,9 +314,90 @@ async function runPhase11_2Validation() {
     await assert.rejects(
       async () => {
         await d1.prepare(`
-          INSERT INTO ig_backfill_consumed_receipts (receipt_id, profile_id, reel_id, youtube_video_id, consumed_at)
-          VALUES (?, ?, ?, ?, ?)
-        `).bind('rcpt_consumed_first_use', profileId, 'reel_prov_002', 'k8F2_GEN_02', new Date().toISOString()).run();
+          INSERT INTO ig_backfill_consumed_receipts (
+            receipt_id, receipt_type, profile_id, reel_id, shortcode, attempt_id, channel_id,
+            youtube_video_id, youtube_video_url, privacy_status, attempt_tag, verified_at, expires_at, signature, consumed_at
+          )
+          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        `).bind(
+          'rcpt_consumed_first_use',
+          'PRODUCTION_VERIFIED',
+          profileId,
+          'reel_prov_002',
+          'ProvReel02',
+          'attempt_prov_02',
+          targetChannelId,
+          'k8F2_GEN_02',
+          'https://youtu.be/k8F2_GEN_02',
+          'private',
+          '#TAG_02',
+          1700000000000,
+          1700003600000,
+          'sig_mock_hash_02',
+          new Date().toISOString()
+        ).run();
+      },
+      (err: any) => err.message.includes('UNIQUE constraint failed')
+    );
+
+    // Test 15b: Direct insertion with NULL attempt_id rejected by NOT NULL constraint
+    countTest('NULL attempt_id rejected by NOT NULL constraint');
+    await assert.rejects(
+      async () => {
+        await d1.prepare(`
+          INSERT INTO ig_backfill_consumed_receipts (
+            receipt_id, receipt_type, profile_id, reel_id, shortcode, attempt_id, channel_id,
+            youtube_video_id, youtube_video_url, privacy_status, attempt_tag, verified_at, expires_at, signature, consumed_at
+          )
+          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        `).bind(
+          'rcpt_null_attempt',
+          'PRODUCTION_VERIFIED',
+          profileId,
+          reelId,
+          'ProvReel01',
+          null,
+          targetChannelId,
+          'k8F2_GEN_03',
+          'https://youtu.be/k8F2_GEN_03',
+          'private',
+          '#TAG_03',
+          1700000000000,
+          1700003600000,
+          'sig_mock_hash_03',
+          new Date().toISOString()
+        ).run();
+      },
+      (err: any) => err.message.includes('NOT NULL constraint failed')
+    );
+
+    // Test 15c: Duplicate (reel_id, attempt_id) blocked by unique constraint
+    countTest('Duplicate (reel_id, attempt_id) blocked by unique constraint');
+    await assert.rejects(
+      async () => {
+        await d1.prepare(`
+          INSERT INTO ig_backfill_consumed_receipts (
+            receipt_id, receipt_type, profile_id, reel_id, shortcode, attempt_id, channel_id,
+            youtube_video_id, youtube_video_url, privacy_status, attempt_tag, verified_at, expires_at, signature, consumed_at
+          )
+          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        `).bind(
+          'rcpt_diff_key_same_attempt',
+          'PRODUCTION_VERIFIED',
+          profileId,
+          reelId,
+          'ProvReel01',
+          'attempt_prov_01',
+          targetChannelId,
+          'k8F2_GEN_04',
+          'https://youtu.be/k8F2_GEN_04',
+          'private',
+          '#TAG_04',
+          1700000000000,
+          1700003600000,
+          'sig_mock_hash_04',
+          new Date().toISOString()
+        ).run();
       },
       (err: any) => err.message.includes('UNIQUE constraint failed')
     );
@@ -951,12 +1070,32 @@ async function runPhase11_2Validation() {
     assert.strictEqual(fs.existsSync(migration0008Path), true, 'Migration 0008 file must exist on disk');
     const mig0008Content = fs.readFileSync(migration0008Path, 'utf8');
     assert.ok(mig0008Content.includes('CREATE TABLE IF NOT EXISTS ig_backfill_consumed_receipts'), 'Must create ig_backfill_consumed_receipts');
-    assert.ok(mig0008Content.includes('receipt_id TEXT PRIMARY KEY'), 'Must enforce persistent PRIMARY KEY on receipt_id');
+    assert.ok(
+      mig0008Content.includes('receipt_id TEXT NOT NULL PRIMARY KEY') ||
+      mig0008Content.includes('receipt_id TEXT PRIMARY KEY'),
+      'Must enforce persistent PRIMARY KEY on receipt_id'
+    );
+
+    // Migration 0009 Audit: Verify forward-only additive hardening migration
+    countTest('D1 Migration 0009 forward-only additive hardening migration verified');
+    const migration0009Path = path.join(__dirname, '..', 'db', 'migrations', '0009_harden_consumed_receipts.sql');
+    assert.strictEqual(fs.existsSync(migration0009Path), true, 'Migration 0009 file must exist on disk');
+    const mig0009Content = fs.readFileSync(migration0009Path, 'utf8');
+    assert.ok(mig0009Content.includes('ig_backfill_consumed_receipts_new'), 'Must rebuild table in 0009');
+    assert.ok(
+      mig0009Content.includes('receipt_id TEXT PRIMARY KEY NOT NULL') ||
+      mig0009Content.includes('receipt_id TEXT NOT NULL PRIMARY KEY'),
+      '0009 must enforce NOT NULL PRIMARY KEY'
+    );
 
     // Schema Audit: Verify d1-schema.sql includes persistent ig_backfill_consumed_receipts
     const schemaContent = fs.readFileSync(schemaPath, 'utf8');
     assert.ok(schemaContent.includes('CREATE TABLE IF NOT EXISTS ig_backfill_consumed_receipts'), 'd1-schema.sql must include ig_backfill_consumed_receipts');
-    assert.ok(schemaContent.includes('receipt_id TEXT PRIMARY KEY'), 'd1-schema.sql must enforce PRIMARY KEY on receipt_id');
+    assert.ok(
+      schemaContent.includes('receipt_id TEXT NOT NULL PRIMARY KEY') ||
+      schemaContent.includes('receipt_id TEXT PRIMARY KEY'),
+      'd1-schema.sql must enforce PRIMARY KEY on receipt_id'
+    );
 
     // Test 50: Production tables inaccessible (0 rows modified in production tables)
     countTest('Production tables remain at 0 rows');

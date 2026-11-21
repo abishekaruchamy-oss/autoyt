@@ -790,20 +790,20 @@ export class BackfillRepository {
     await d1
       .prepare(`
         CREATE TABLE IF NOT EXISTS ig_backfill_consumed_receipts (
-          receipt_id TEXT PRIMARY KEY,
+          receipt_id TEXT NOT NULL PRIMARY KEY,
           receipt_type TEXT NOT NULL DEFAULT 'PRODUCTION_VERIFIED' CHECK (receipt_type IN ('PRODUCTION_VERIFIED', 'SIMULATION_TEST')),
           profile_id TEXT NOT NULL,
           reel_id TEXT NOT NULL,
-          shortcode TEXT,
-          attempt_id TEXT,
-          channel_id TEXT,
+          shortcode TEXT NOT NULL,
+          attempt_id TEXT NOT NULL,
+          channel_id TEXT NOT NULL,
           youtube_video_id TEXT NOT NULL,
-          youtube_video_url TEXT,
-          privacy_status TEXT DEFAULT 'private' CHECK (privacy_status = 'private'),
-          attempt_tag TEXT,
-          verified_at INTEGER,
-          expires_at INTEGER,
-          signature TEXT,
+          youtube_video_url TEXT NOT NULL,
+          privacy_status TEXT NOT NULL CHECK (privacy_status = 'private'),
+          attempt_tag TEXT NOT NULL,
+          verified_at INTEGER NOT NULL,
+          expires_at INTEGER NOT NULL,
+          signature TEXT NOT NULL,
           consumed_at TEXT NOT NULL DEFAULT (datetime('now')),
           created_at TEXT NOT NULL DEFAULT (datetime('now')),
           UNIQUE (reel_id, attempt_id)
@@ -986,8 +986,62 @@ export class BackfillRepository {
     // the transaction rolls back, preserving the checkpoint and all state.
     const batchStatements: any[] = [];
 
-    // Atomic Statement 1: Consume receipt (persistent primary key constraint enforces single-use)
+    // Atomic Statement 1: Consume receipt (persistent primary key & unique constraint enforces single-use)
     if (payload.receipt) {
+      if (
+        !payload.receipt.attemptId ||
+        typeof payload.receipt.attemptId !== 'string' ||
+        !payload.receipt.attemptId.trim()
+      ) {
+        throw new Error(
+          `[SECURITY_VIOLATION] Checkpoint advancement blocked: Missing or invalid upload attempt ID on receipt.`
+        );
+      }
+      if (
+        !payload.receipt.shortcode ||
+        typeof payload.receipt.shortcode !== 'string' ||
+        !payload.receipt.shortcode.trim()
+      ) {
+        throw new Error(
+          `[SECURITY_VIOLATION] Checkpoint advancement blocked: Missing or invalid shortcode on receipt.`
+        );
+      }
+      if (
+        !payload.receipt.channelId ||
+        typeof payload.receipt.channelId !== 'string' ||
+        !payload.receipt.channelId.trim()
+      ) {
+        throw new Error(
+          `[SECURITY_VIOLATION] Checkpoint advancement blocked: Missing or invalid channelId on receipt.`
+        );
+      }
+      if (
+        !payload.receipt.attemptTag ||
+        typeof payload.receipt.attemptTag !== 'string' ||
+        !payload.receipt.attemptTag.trim()
+      ) {
+        throw new Error(
+          `[SECURITY_VIOLATION] Checkpoint advancement blocked: Missing or invalid attemptTag on receipt.`
+        );
+      }
+      if (
+        typeof payload.receipt.verifiedAt !== 'number' ||
+        isNaN(payload.receipt.verifiedAt)
+      ) {
+        throw new Error(
+          `[SECURITY_VIOLATION] Checkpoint advancement blocked: Missing or invalid verifiedAt timestamp on receipt.`
+        );
+      }
+      if (
+        !payload.receipt.signature ||
+        typeof payload.receipt.signature !== 'string' ||
+        !payload.receipt.signature.trim()
+      ) {
+        throw new Error(
+          `[SECURITY_VIOLATION] Checkpoint advancement blocked: Missing or invalid signature on receipt.`
+        );
+      }
+
       batchStatements.push(
         d1.prepare(`
           INSERT INTO ig_backfill_consumed_receipts (
@@ -1001,15 +1055,15 @@ export class BackfillRepository {
           payload.receipt.receiptType || 'PRODUCTION_VERIFIED',
           payload.profileId,
           payload.reelId,
-          payload.receipt.shortcode || reel.shortcode,
-          payload.receipt.attemptId || '',
-          payload.receipt.channelId || '',
+          payload.receipt.shortcode,
+          payload.receipt.attemptId,
+          payload.receipt.channelId,
           payload.youtubeVideoId,
-          payload.youtubeVideoUrl,
+          payload.youtubeVideoUrl || `https://youtube.com/shorts/${payload.youtubeVideoId}`,
           payload.receipt.privacyStatus || 'private',
-          payload.receipt.attemptTag || '',
-          payload.receipt.verifiedAt || Date.now(),
-          payload.receipt.expiresAt || (Date.now() + 86400000),
+          payload.receipt.attemptTag,
+          payload.receipt.verifiedAt,
+          payload.receipt.expiresAt || (payload.receipt.verifiedAt + 86400000),
           payload.receipt.signature,
           nowIso
         )
@@ -1029,15 +1083,15 @@ export class BackfillRepository {
           payload.receipt.receiptType || 'PRODUCTION_VERIFIED',
           payload.profileId,
           payload.reelId,
-          payload.receipt.shortcode || reel.shortcode,
-          payload.receipt.attemptId || '',
-          payload.receipt.channelId || '',
+          payload.receipt.shortcode,
+          payload.receipt.attemptId,
+          payload.receipt.channelId,
           payload.youtubeVideoId,
-          payload.youtubeVideoUrl,
+          payload.youtubeVideoUrl || `https://youtube.com/shorts/${payload.youtubeVideoId}`,
           payload.receipt.privacyStatus || 'private',
-          payload.receipt.attemptTag || '',
-          payload.receipt.verifiedAt || Date.now(),
-          payload.receipt.expiresAt || (Date.now() + 86400000),
+          payload.receipt.attemptTag,
+          payload.receipt.verifiedAt,
+          payload.receipt.expiresAt || (payload.receipt.verifiedAt + 86400000),
           payload.receipt.signature,
           nowIso
         )
