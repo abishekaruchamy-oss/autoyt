@@ -94,7 +94,7 @@ async function runIntegratedReleaseCandidateTests() {
 
   // Configure test environment variables
   process.env.AUTOSHORTS_PRODUCTION_MODE = 'true';
-  process.env.PROVENANCE_HMAC_SECRET = 'rc-audit-hmac-secret-strictly-isolated-32bytes-hex';
+  process.env.RECEIPT_SIGNING_SECRET = 'rc-audit-hmac-secret-strictly-isolated-32bytes-hex';
 
   try {
     // --------------------------------------------------------------------------
@@ -285,7 +285,7 @@ async function runIntegratedReleaseCandidateTests() {
       attemptTag,
       targetChannelId,
       attemptTimestamp: nowMs,
-      signingSecret: process.env.PROVENANCE_HMAC_SECRET,
+      signingSecret: process.env.RECEIPT_SIGNING_SECRET,
     };
 
     const provResult = verifyYouTubeUploadProvenance(videoDetails, vContext);
@@ -301,13 +301,13 @@ async function runIntegratedReleaseCandidateTests() {
     const receipt = provResult.receipt!;
 
     // Verify signature
-    const sigValid = verifyReceiptSignature(receipt, process.env.PROVENANCE_HMAC_SECRET);
+    const sigValid = verifyReceiptSignature(receipt, process.env.RECEIPT_SIGNING_SECRET);
     assert.strictEqual(sigValid, true, 'Receipt signature must be valid');
 
     // Test tamper resistance
     const tamperedReceipt = { ...receipt, youtubeVideoId: 'hAckEdId123' };
     assert.strictEqual(
-      verifyReceiptSignature(tamperedReceipt, process.env.PROVENANCE_HMAC_SECRET),
+      verifyReceiptSignature(tamperedReceipt, process.env.RECEIPT_SIGNING_SECRET),
       false,
       'Tampered receipt must be strictly rejected'
     );
@@ -318,7 +318,7 @@ async function runIntegratedReleaseCandidateTests() {
       receiptId: 'expired-receipt-001',
       verifiedAt: Date.now() - 3600 * 2 * 1000, // 2 hours ago
     };
-    expiredReceipt.signature = signUploadReceipt(expiredReceipt, process.env.PROVENANCE_HMAC_SECRET);
+    expiredReceipt.signature = signUploadReceipt(expiredReceipt, process.env.RECEIPT_SIGNING_SECRET);
     const expiry = isReceiptExpired(expiredReceipt);
     assert.strictEqual(expiry.valid, false, 'Receipt older than 1 hour must be rejected as expired');
 
@@ -429,7 +429,7 @@ async function runIntegratedReleaseCandidateTests() {
       verifiedAt: vTime,
       signature: '',
     };
-    receipt2Obj.signature = signUploadReceipt(receipt2Obj, process.env.PROVENANCE_HMAC_SECRET);
+    receipt2Obj.signature = signUploadReceipt(receipt2Obj, process.env.RECEIPT_SIGNING_SECRET);
 
     const raceResults = await Promise.allSettled([
       BackfillRepository.confirmReelUploadSuccess({
@@ -454,9 +454,10 @@ async function runIntegratedReleaseCandidateTests() {
 
     // 16.3 Missing Signing Secret in Production
     console.log('  -> Testing missing signing secret fail-closed guard in production...');
-    const savedHmac = process.env.PROVENANCE_HMAC_SECRET;
-    delete process.env.PROVENANCE_HMAC_SECRET;
+    const savedHmac = process.env.RECEIPT_SIGNING_SECRET;
+    delete process.env.RECEIPT_SIGNING_SECRET;
     delete process.env.TOKEN_ENCRYPTION_KEY;
+    delete process.env.PROVENANCE_HMAC_SECRET;
     assert.throws(
       () => {
         signUploadReceipt({
@@ -474,10 +475,10 @@ async function runIntegratedReleaseCandidateTests() {
           verifiedAt: Date.now(),
         });
       },
-      /Production HMAC provenance secret .* is not provisioned/i,
+      /Production receipt signing secret is missing/i,
       'Missing secret in production mode must fail closed'
     );
-    process.env.PROVENANCE_HMAC_SECRET = savedHmac;
+    process.env.RECEIPT_SIGNING_SECRET = savedHmac;
     console.log('  ✓ 16.3 Passed: Missing secret strictly fails closed with SecurityViolationError.');
 
     // 16.4 Staging D1 Database Unavailable / Disconnected

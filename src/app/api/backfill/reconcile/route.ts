@@ -9,7 +9,7 @@ export async function POST(request: NextRequest) {
 
   try {
     const body = (await request.json().catch(() => ({}))) as any;
-    const { reelId, profileId, confirmedVideoId } = body;
+    const { reelId, profileId, confirmedVideoId, receipt } = body || {};
 
     if (!reelId || !profileId) {
       return NextResponse.json(
@@ -21,7 +21,8 @@ export async function POST(request: NextRequest) {
     const result = await BackfillRepository.reconcileUncertainUpload(
       reelId,
       profileId,
-      confirmedVideoId
+      confirmedVideoId,
+      receipt
     );
 
     return NextResponse.json(

@@ -47,6 +47,7 @@ export interface BackfillProfile {
   total_reels_discovered: number;
   last_discovered_at: string | null;
   last_error: string | null;
+  youtube_channel_id?: string | null;
   created_at: string;
   updated_at: string;
 }
