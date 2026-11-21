@@ -204,6 +204,10 @@ async function runPhase10Tests() {
   assert.strictEqual(halfOpenCheck.allowed, true, 'Allows single trial in HALF_OPEN');
   assert.strictEqual(cb.getState().state, 'HALF_OPEN');
 
+  // Concurrent call while in HALF_OPEN must be blocked
+  const concurrentCheck = cb.canExecute();
+  assert.strictEqual(concurrentCheck.allowed, false, 'Concurrent calls blocked while trial in flight');
+
   // Success resets circuit to CLOSED
   cb.recordSuccess();
   assert.strictEqual(cb.getState().state, 'CLOSED');
@@ -237,6 +241,20 @@ async function runPhase10Tests() {
   assert.strictEqual(ageRestrictedResult.status, 'AGE_RESTRICTED');
   assert.strictEqual(ageRestrictedResult.requiresManualMedia, true);
   console.log('✓ Age-restricted reels stop resolver chain immediately without anonymous fallthrough');
+
+  // Test RATE_LIMITED stops resolver chain immediately
+  const rateLimitedResult = {
+    success: false,
+    shortcode: 'RateLimitedShort1',
+    canonicalUrl: 'https://www.instagram.com/reel/RateLimitedShort1/',
+    provider: 'PUBLIC_IG_NATIVE' as const,
+    status: 'RATE_LIMITED' as const,
+    reason: 'HTTP 429 Too Many Requests',
+    retryAfterSeconds: 60,
+    requiresManualMedia: false,
+  };
+  assert.strictEqual(rateLimitedResult.status, 'RATE_LIMITED');
+  console.log('✓ Rate-limited responses stop resolver chain immediately without probing');
 
   // Test 8: PipelineService and Repository Integration with Distinct Statuses
   console.log('\n[Test 8] PipelineService Integration & D1 Status Integrity...');

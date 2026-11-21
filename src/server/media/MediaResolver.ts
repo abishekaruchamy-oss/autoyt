@@ -515,6 +515,7 @@ export class MediaResolver {
         result.status === 'MEDIA_NOT_FOUND' ||
         result.status === 'AGE_RESTRICTED' ||
         result.status === 'LOGIN_GATED' ||
+        result.status === 'RATE_LIMITED' ||
         result.reason?.includes('SSRF Security rejection')
       ) {
         return result;

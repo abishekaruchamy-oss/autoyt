@@ -142,6 +142,14 @@ export class ProviderCircuitBreaker {
       };
     }
 
+    if (this.state === 'HALF_OPEN') {
+      return {
+        allowed: false,
+        retryAfterSeconds: 5,
+        reason: 'Circuit breaker for ' + this.providerName + ' is in HALF_OPEN trial mode. A single trial request is already in progress.',
+      };
+    }
+
     return { allowed: true };
   }
 
