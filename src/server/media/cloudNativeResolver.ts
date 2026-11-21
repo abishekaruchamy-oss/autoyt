@@ -10,12 +10,18 @@ import {
   isValidPublicMediaUrl,
   redactMediaUrl,
 } from './streamValidation';
+import {
+  parseRetryAfterHeader,
+  publicResolverCircuitBreaker,
+  throttleResolverRequest,
+} from './rateLimiter';
 
 interface PublicHttpResponse {
   status: number;
   url: string;
   setCookies: string[];
   body: string;
+  retryAfterSeconds?: number;
 }
 
 const PUBLIC_WEB_HEADERS: Record<string, string> = {
@@ -75,11 +81,15 @@ async function performPublicHttpsGet(
           });
           res.on('end', () => {
             const rawCookies = res.headers['set-cookie'];
+            const retryAfterHeader = Array.isArray(res.headers['retry-after'])
+              ? res.headers['retry-after'][0]
+              : res.headers['retry-after'];
             resolve({
               status,
               url: targetUrl,
               setCookies: Array.isArray(rawCookies) ? rawCookies : [],
               body: Buffer.concat(chunks).toString('utf8'),
+              retryAfterSeconds: parseRetryAfterHeader(retryAfterHeader),
             });
           });
         });
@@ -114,11 +124,13 @@ async function performPublicHttpsGet(
       if (single) setCookies.push(single);
     }
     const body = await res.text();
+    const retryAfterHeader = res.headers.get('retry-after');
     return {
       status: res.status,
       url: res.url || targetUrl,
       setCookies,
       body,
+      retryAfterSeconds: parseRetryAfterHeader(retryAfterHeader),
     };
   } finally {
     clearTimeout(timer);
@@ -173,24 +185,34 @@ interface PolarisVideoVersion {
   type?: number;
 }
 
-/**
- * Extracts structured Reel metadata and direct Meta CDN MP4 URL from public
- * Instagram `<script type="application/json" data-sjs>` payloads.
- */
-export function parsePublicPolarisMediaFromHtml(
-  html: string,
-  expectedShortcode: string
-): {
+export interface PolarisParsedMedia {
   shortcode: string;
   username?: string;
   caption?: string;
-  mediaUrl: string;
+  mediaUrl?: string;
   thumbnailUrl?: string;
   durationSeconds?: number;
   width?: number;
   height?: number;
   mediaExpiresAt?: string | null;
-} | null {
+  isAgeRestricted?: boolean;
+  isLoginGated?: boolean;
+  gatingRuling?: {
+    gatingType?: number;
+    title?: string;
+    description?: string;
+  };
+}
+
+/**
+ * Extracts structured Reel metadata and direct Meta CDN MP4 URL from public
+ * Instagram `<script type="application/json" data-sjs>` payloads.
+ * Inspects explicit gating rulings for age restrictions and session requirements.
+ */
+export function parsePublicPolarisMediaFromHtml(
+  html: string,
+  expectedShortcode: string
+): PolarisParsedMedia | null {
   if (!html || !html.includes('xig_polaris_media')) return null;
 
   const scriptRegex =
@@ -204,16 +226,51 @@ export function parsePublicPolarisMediaFromHtml(
     try {
       const parsed: unknown = JSON.parse(scriptBody);
       const polarisMedia = findNestedKey(parsed, 'xig_polaris_media');
-      const productInfo = polarisMedia?.if_not_gated_logged_out as
-        | Record<string, unknown>
-        | undefined;
-      if (!productInfo || typeof productInfo !== 'object') continue;
+      if (!polarisMedia) continue;
 
-      const resolvedCode =
-        typeof productInfo.code === 'string' ? productInfo.code : expectedShortcode;
+      const codeFromPolaris =
+        typeof polarisMedia.code === 'string'
+          ? polarisMedia.code
+          : typeof (polarisMedia.if_not_gated_logged_out as Record<string, unknown> | undefined)?.code === 'string'
+          ? ((polarisMedia.if_not_gated_logged_out as Record<string, unknown>).code as string)
+          : undefined;
+
+      const resolvedCode = codeFromPolaris || expectedShortcode;
       if (resolvedCode !== expectedShortcode) {
         continue;
       }
+
+      // 1. Explicit Gating Ruling Detection (e.g. gating_type: 3 for Age-Restricted Content)
+      const gatingRuling = polarisMedia.gating_ruling as {
+        gating_type?: number;
+        title?: string;
+        description?: string;
+      } | undefined;
+
+      if (gatingRuling) {
+        const isAge =
+          gatingRuling.gating_type === 3 ||
+          (typeof gatingRuling.title === 'string' && /age/i.test(gatingRuling.title)) ||
+          (typeof gatingRuling.description === 'string' && /age/i.test(gatingRuling.description));
+
+        if (isAge || polarisMedia.if_not_gated_logged_out === null) {
+          return {
+            shortcode: resolvedCode,
+            isAgeRestricted: isAge,
+            isLoginGated: !isAge,
+            gatingRuling: {
+              gatingType: gatingRuling.gating_type,
+              title: gatingRuling.title,
+              description: gatingRuling.description,
+            },
+          };
+        }
+      }
+
+      const productInfo = polarisMedia.if_not_gated_logged_out as
+        | Record<string, unknown>
+        | undefined;
+      if (!productInfo || typeof productInfo !== 'object') continue;
 
       const versions = Array.isArray(productInfo.video_versions)
         ? (productInfo.video_versions as PolarisVideoVersion[])
@@ -290,50 +347,99 @@ export class CloudNativePublicReelProvider implements IMediaProvider {
   ): Promise<MediaResolutionResult> {
     const canonicalUrl = `https://www.instagram.com/reel/${shortcode}/`;
 
+    // 1. Circuit Breaker Check to protect upstream against repeated failures
+    const cbCheck = publicResolverCircuitBreaker.canExecute();
+    if (!cbCheck.allowed) {
+      return {
+        success: false,
+        shortcode,
+        canonicalUrl,
+        provider: this.providerName,
+        status: 'RESOLVER_UNAVAILABLE',
+        reason:
+          cbCheck.reason ||
+          'Public resolver circuit breaker is active due to upstream access restrictions.',
+        retryAfterSeconds: cbCheck.retryAfterSeconds,
+        requiresManualMedia: true,
+      };
+    }
+
+    // 2. Respectful request pacing (sequential spacing)
+    await throttleResolverRequest();
+
     try {
-      // 1. Obtain anonymous public session cookies from Instagram landing page
+      // 3. Obtain anonymous public session cookies from Instagram landing page
       const initRes = await performPublicHttpsGet('https://www.instagram.com/', undefined, 10000);
       const cookieHeader = initRes.setCookies
         .map((c) => c.split(';')[0].trim())
         .filter(Boolean)
         .join('; ');
 
-      // 2. Fetch public post page /p/{shortcode}
+      // 4. Fetch public post page /p/{shortcode}
       const postRes = await performPublicHttpsGet(
         `https://www.instagram.com/p/${shortcode}`,
         cookieHeader ? { Cookie: cookieHeader } : undefined,
         12000
       );
 
+      // 5. Handle HTTP 404 (Media Not Found)
       if (postRes.status === 404) {
         return {
           success: false,
           shortcode,
           canonicalUrl,
           provider: this.providerName,
-          status: 'NOT_FOUND',
+          status: 'MEDIA_NOT_FOUND',
           reason: `Instagram Reel #${shortcode} not found (HTTP 404).`,
           requiresManualMedia: false,
         };
       }
 
-      if (
-        postRes.url.includes('/accounts/login') ||
-        postRes.status === 401 ||
-        postRes.status === 403 ||
-        postRes.status === 429
-      ) {
+      // 6. Handle HTTP 429 (Rate Limited with Retry-After)
+      if (postRes.status === 429) {
+        publicResolverCircuitBreaker.recordFailure(
+          'RATE_LIMITED',
+          postRes.retryAfterSeconds,
+          'HTTP 429 Rate Limit'
+        );
+        const retryMsg = postRes.retryAfterSeconds
+          ? ` (Retry-After: ${postRes.retryAfterSeconds}s)`
+          : '';
         return {
           success: false,
           shortcode,
           canonicalUrl,
           provider: this.providerName,
-          status: 'ACCESS_RESTRICTED',
-          reason: `Public Instagram endpoint restricted or rate-limited (HTTP ${postRes.status}).`,
+          status: 'RATE_LIMITED',
+          reason: `Public Instagram endpoint returned HTTP 429 Rate Limit${retryMsg}. Backing off to respect Instagram limits.`,
+          retryAfterSeconds: postRes.retryAfterSeconds,
           requiresManualMedia: false,
         };
       }
 
+      // 7. Handle Login Gates / Access Restrictions (401, 403, /accounts/login)
+      if (
+        postRes.url.includes('/accounts/login') ||
+        postRes.status === 401 ||
+        postRes.status === 403
+      ) {
+        publicResolverCircuitBreaker.recordFailure(
+          'LOGIN_GATED',
+          undefined,
+          `HTTP ${postRes.status} Login Gate`
+        );
+        return {
+          success: false,
+          shortcode,
+          canonicalUrl,
+          provider: this.providerName,
+          status: 'LOGIN_GATED',
+          reason: `Instagram requires session authentication to access this Reel (HTTP ${postRes.status}). Please provide a creator-authorized direct media link or original video file.`,
+          requiresManualMedia: true,
+        };
+      }
+
+      // 8. Parse public Polaris media or explicit gating rulings
       const extracted = parsePublicPolarisMediaFromHtml(postRes.body, shortcode);
       if (!extracted) {
         return {
@@ -347,6 +453,50 @@ export class CloudNativePublicReelProvider implements IMediaProvider {
           requiresManualMedia: false,
         };
       }
+
+      // 8a. Handle explicit Age-Restricted content
+      if (extracted.isAgeRestricted) {
+        return {
+          success: false,
+          shortcode: extracted.shortcode,
+          canonicalUrl,
+          provider: this.providerName,
+          status: 'AGE_RESTRICTED',
+          reason: `Instagram requires an eligible authenticated session to access this age-restricted media. Please provide a creator-authorized direct media link or original video file.`,
+          gatingRuling: extracted.gatingRuling,
+          requiresManualMedia: true,
+        };
+      }
+
+      // 8b. Handle explicit Login-Gated content
+      if (extracted.isLoginGated) {
+        return {
+          success: false,
+          shortcode: extracted.shortcode,
+          canonicalUrl,
+          provider: this.providerName,
+          status: 'LOGIN_GATED',
+          reason: `Instagram requires an eligible authenticated session to access this media. Please provide a creator-authorized direct media link or original video file.`,
+          gatingRuling: extracted.gatingRuling,
+          requiresManualMedia: true,
+        };
+      }
+
+      if (!extracted.mediaUrl) {
+        return {
+          success: false,
+          shortcode: extracted.shortcode,
+          canonicalUrl,
+          provider: this.providerName,
+          status: 'WAITING_FOR_AUTHORIZED_MEDIA',
+          reason:
+            'Public Instagram HTML did not include direct video stream URLs. Please provide creator-authorized direct media link or original video file.',
+          requiresManualMedia: true,
+        };
+      }
+
+      // 8c. Success: Video stream URL resolved
+      publicResolverCircuitBreaker.recordSuccess();
 
       return {
         success: true,
@@ -384,6 +534,15 @@ export class CloudNativePublicReelProvider implements IMediaProvider {
 /**
  * Provider: Authenticated External Cloud Resolver Service (HTTPS service-to-service).
  * Configured via MEDIA_RESOLVER_URL and optional MEDIA_RESOLVER_TOKEN secrets.
+ *
+ * Phase 10 Architecture Note:
+ * - Integration Interface: POST ${MEDIA_RESOLVER_URL}/resolve
+ *   Request Body: { "reelUrl": string, "shortcode": string }
+ *   Response JSON: { "mediaUrl": string, "durationSeconds"?: number, "caption"?: string, "username"?: string }
+ * - Configuration Requirement: Set MEDIA_RESOLVER_URL in Cloudflare Worker secrets.
+ * - Free-Tier & Policy Compliance: No remote service is deployed in this phase. Do not assume
+ *   any third-party hosting (Render, Railway, Koyeb) provides permanently free compute.
+ *   Never introduce paid services or fallbacks.
  */
 export class ExternalCloudResolverProvider implements IMediaProvider {
   readonly providerName = 'EXTERNAL_CLOUD_RESOLVER';

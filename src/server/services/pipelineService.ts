@@ -900,21 +900,40 @@ export class PipelineService {
       username: initialUsername !== 'creator' ? initialUsername : undefined,
     });
 
-    if (resolution.status === 'WAITING_FOR_AUTHORIZED_MEDIA') {
+    // Handle distinct resolution statuses
+    const isWaitingStatus =
+      resolution.status === 'WAITING_FOR_AUTHORIZED_MEDIA' ||
+      resolution.status === 'AGE_RESTRICTED' ||
+      resolution.status === 'LOGIN_GATED' ||
+      resolution.status === 'RATE_LIMITED';
+
+    if (isWaitingStatus) {
+      const formattedReason = `[${resolution.status}] ${resolution.reason}`;
       const waitingJob = await Repository.updateUploadJob(job.id, {
         status: 'WAITING_FOR_AUTHORIZED_MEDIA',
         account_username: resolution.username || job.account_username,
         caption: payload.captionOverride || resolution.caption || job.caption,
         thumbnail_url: resolution.thumbnailUrl || job.thumbnail_url,
         resolved_provider: resolution.provider,
-        error_details: resolution.reason,
+        error_details: formattedReason,
+        stage_retries_json: JSON.stringify({
+          resolution_status: resolution.status,
+          retry_after_seconds: resolution.retryAfterSeconds,
+          gating_ruling: resolution.gatingRuling,
+        }),
       });
 
       await Repository.logActivity(
         'PROFILE_CHECKED',
-        `Reel #${shortcode} queued: Waiting for authorized media stream (${resolution.provider})`,
+        `Reel #${shortcode} queued: ${resolution.status} (${resolution.provider})`,
         resolution.username || 'creator',
-        { shortcode, provider: resolution.provider, reason: resolution.reason }
+        {
+          shortcode,
+          provider: resolution.provider,
+          status: resolution.status,
+          reason: resolution.reason,
+          retryAfter: resolution.retryAfterSeconds,
+        }
       );
 
       return waitingJob!;
@@ -922,20 +941,27 @@ export class PipelineService {
 
     if (
       resolution.status === 'NOT_FOUND' ||
+      resolution.status === 'MEDIA_NOT_FOUND' ||
+      resolution.status === 'RESOLVER_UNAVAILABLE' ||
       resolution.status === 'ERROR' ||
       resolution.status === 'ACCESS_RESTRICTED' ||
       !resolution.success ||
       !resolution.mediaUrl
     ) {
+      const formattedReason = `[${resolution.status}] ${resolution.reason}`;
       const failedJob = await Repository.updateUploadJob(job.id, {
         status: 'FAILED',
         resolved_provider: resolution.provider,
-        error_details: resolution.reason,
+        error_details: formattedReason,
+        stage_retries_json: JSON.stringify({
+          resolution_status: resolution.status,
+          retry_after_seconds: resolution.retryAfterSeconds,
+        }),
       });
 
       await Repository.logActivity(
         'UPLOAD_FAILED',
-        `Reel #${shortcode} resolution failed: ${resolution.reason}`,
+        `Reel #${shortcode} resolution failed (${resolution.status}): ${resolution.reason}`,
         job.account_username
       );
 

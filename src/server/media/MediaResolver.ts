@@ -18,6 +18,8 @@ import {
 import { isValidPublicMediaUrl } from './streamValidation';
 
 export { isValidPublicMediaUrl };
+import type { MediaResolutionStatus } from '@/types';
+export type { MediaResolutionStatus };
 
 export interface MediaResolutionResult {
   success: boolean;
@@ -44,9 +46,15 @@ export interface MediaResolutionResult {
   caption?: string;
   username?: string;
   thumbnailUrl?: string;
-  status: 'MEDIA_AVAILABLE' | 'WAITING_FOR_AUTHORIZED_MEDIA' | 'ACCESS_RESTRICTED' | 'NOT_FOUND' | 'ERROR';
+  status: MediaResolutionStatus;
   reason: string;
   requiresManualMedia?: boolean;
+  retryAfterSeconds?: number;
+  gatingRuling?: {
+    gatingType?: number;
+    title?: string;
+    description?: string;
+  };
 }
 
 export interface IMediaProvider {
@@ -363,7 +371,7 @@ export class StandardPublicProbeProvider implements IMediaProvider {
           shortcode,
           canonicalUrl,
           provider: 'PUBLIC_PROBE',
-          status: 'NOT_FOUND',
+          status: 'MEDIA_NOT_FOUND',
           reason: 'Instagram returned HTTP 404: The Reel does not exist or has been removed.',
           requiresManualMedia: true,
         };
@@ -501,9 +509,12 @@ export class MediaResolver {
         return result;
       }
 
-      // Stop immediately on authoritative 404 or SSRF security rejection
+      // Stop immediately on authoritative 404, SSRF security rejection, or explicit AGE_RESTRICTED / LOGIN_GATED
       if (
         result.status === 'NOT_FOUND' ||
+        result.status === 'MEDIA_NOT_FOUND' ||
+        result.status === 'AGE_RESTRICTED' ||
+        result.status === 'LOGIN_GATED' ||
         result.reason?.includes('SSRF Security rejection')
       ) {
         return result;

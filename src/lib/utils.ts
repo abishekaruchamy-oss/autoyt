@@ -109,13 +109,92 @@ export function getAccountStatusBadge(status: string): {
 /**
  * Returns styling for job status badge
  */
-export function getJobStatusBadge(status: string): {
+export function getJobStatusBadge(status: string, errorDetails?: string | null): {
   bg: string;
   text: string;
   border: string;
   label: string;
 } {
+  // Phase 10: Inspect errorDetails for explicit status markers
+  if (errorDetails) {
+    if (errorDetails.includes('[AGE_RESTRICTED]') || /age-restricted/i.test(errorDetails)) {
+      return {
+        bg: 'bg-amber-500/10',
+        text: 'text-amber-400',
+        border: 'border-amber-500/20',
+        label: 'Age-Restricted (Meta)',
+      };
+    }
+    if (errorDetails.includes('[LOGIN_GATED]') || /login gate|session authentication/i.test(errorDetails)) {
+      return {
+        bg: 'bg-amber-500/10',
+        text: 'text-amber-300',
+        border: 'border-amber-500/20',
+        label: 'Login-Gated',
+      };
+    }
+    if (errorDetails.includes('[RATE_LIMITED]') || /rate limit|429/i.test(errorDetails)) {
+      return {
+        bg: 'bg-orange-500/10',
+        text: 'text-orange-400',
+        border: 'border-orange-500/20',
+        label: 'Rate-Limited (429)',
+      };
+    }
+    if (errorDetails.includes('[MEDIA_NOT_FOUND]') || /not found \(HTTP 404\)/i.test(errorDetails)) {
+      return {
+        bg: 'bg-zinc-500/10',
+        text: 'text-zinc-400',
+        border: 'border-zinc-500/20',
+        label: 'Media Not Found (404)',
+      };
+    }
+    if (errorDetails.includes('[RESOLVER_UNAVAILABLE]') || /circuit breaker/i.test(errorDetails)) {
+      return {
+        bg: 'bg-purple-500/10',
+        text: 'text-purple-400',
+        border: 'border-purple-500/20',
+        label: 'Resolver Unavailable',
+      };
+    }
+  }
+
   switch (status) {
+    case 'AGE_RESTRICTED':
+      return {
+        bg: 'bg-amber-500/10',
+        text: 'text-amber-400',
+        border: 'border-amber-500/20',
+        label: 'Age-Restricted (Meta)',
+      };
+    case 'LOGIN_GATED':
+      return {
+        bg: 'bg-amber-500/10',
+        text: 'text-amber-300',
+        border: 'border-amber-500/20',
+        label: 'Login-Gated',
+      };
+    case 'RATE_LIMITED':
+      return {
+        bg: 'bg-orange-500/10',
+        text: 'text-orange-400',
+        border: 'border-orange-500/20',
+        label: 'Rate-Limited (429)',
+      };
+    case 'MEDIA_NOT_FOUND':
+      return {
+        bg: 'bg-zinc-500/10',
+        text: 'text-zinc-400',
+        border: 'border-zinc-500/20',
+        label: 'Media Not Found (404)',
+      };
+    case 'RESOLVER_UNAVAILABLE':
+      return {
+        bg: 'bg-purple-500/10',
+        text: 'text-purple-400',
+        border: 'border-purple-500/20',
+        label: 'Resolver Unavailable',
+      };
     case 'COMPLETED':
       return {
         bg: 'bg-emerald-500/10',

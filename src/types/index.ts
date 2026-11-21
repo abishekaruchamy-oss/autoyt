@@ -448,3 +448,18 @@ export interface BulkQueueStatusResponse {
   currentlyProcessingItem?: BulkQueueItem | null;
   error?: string;
 }
+/**
+ * Phase 10: Provider Status Classification
+ * Distinct classification for Instagram media resolution outcomes.
+ */
+export type MediaResolutionStatus =
+  | 'MEDIA_AVAILABLE'
+  | 'WAITING_FOR_AUTHORIZED_MEDIA'
+  | 'AGE_RESTRICTED'
+  | 'LOGIN_GATED'
+  | 'RATE_LIMITED'
+  | 'MEDIA_NOT_FOUND'
+  | 'RESOLVER_UNAVAILABLE'
+  | 'ACCESS_RESTRICTED'
+  | 'NOT_FOUND'
+  | 'ERROR';

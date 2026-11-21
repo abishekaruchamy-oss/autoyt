@@ -225,7 +225,7 @@ export function UploadHistoryTable({
                 </tr>
               ) : (
                 filteredJobs.map((job) => {
-                  const badge = getJobStatusBadge(job.status);
+                  const badge = getJobStatusBadge(job.status, job.error_details);
                   const isRetrying = retryingId === job.id;
 
                   return (
@@ -377,7 +377,7 @@ export function UploadHistoryTable({
           </div>
         ) : (
           filteredJobs.map((job) => {
-            const badge = getJobStatusBadge(job.status);
+            const badge = getJobStatusBadge(job.status, job.error_details);
             const isRetrying = retryingId === job.id;
 
             return (

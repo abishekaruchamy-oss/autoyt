@@ -459,7 +459,7 @@ export default function SubmitReelPage() {
               </div>
             ) : (
               jobs.slice(0, 6).map((job) => {
-                const badge = getJobStatusBadge(job.status);
+                const badge = getJobStatusBadge(job.status, job.error_details);
                 const isRetrying = retryingJobId === job.id;
                 const canAutoRetry =
                   job.status === 'FAILED' ||

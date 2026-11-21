@@ -684,10 +684,55 @@ export function BulkQueueSection() {
                               </span>
                             )}
                             {isFailed && (
-                              <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-semibold bg-rose-500/15 text-rose-400 border border-rose-500/30">
-                                <AlertCircle className="w-3 h-3" />
-                                <span>Failed</span>
-                              </span>
+                              (() => {
+                                const err = item.error_details || '';
+                                if (err.includes('[AGE_RESTRICTED]')) {
+                                  return (
+                                    <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-semibold bg-amber-500/15 text-amber-400 border border-amber-500/30">
+                                      <AlertCircle className="w-3 h-3" />
+                                      <span>Age-Restricted</span>
+                                    </span>
+                                  );
+                                }
+                                if (err.includes('[LOGIN_GATED]')) {
+                                  return (
+                                    <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-semibold bg-amber-500/15 text-amber-300 border border-amber-500/30">
+                                      <AlertCircle className="w-3 h-3" />
+                                      <span>Login-Gated</span>
+                                    </span>
+                                  );
+                                }
+                                if (err.includes('[RATE_LIMITED]')) {
+                                  return (
+                                    <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-semibold bg-orange-500/15 text-orange-400 border border-orange-500/30">
+                                      <AlertCircle className="w-3 h-3" />
+                                      <span>Rate-Limited</span>
+                                    </span>
+                                  );
+                                }
+                                if (err.includes('[MEDIA_NOT_FOUND]')) {
+                                  return (
+                                    <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-semibold bg-zinc-800 text-zinc-400 border border-zinc-700">
+                                      <AlertCircle className="w-3 h-3" />
+                                      <span>Not Found</span>
+                                    </span>
+                                  );
+                                }
+                                if (err.includes('[RESOLVER_UNAVAILABLE]')) {
+                                  return (
+                                    <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-semibold bg-purple-500/15 text-purple-400 border border-purple-500/30">
+                                      <AlertCircle className="w-3 h-3" />
+                                      <span>Resolver Paused</span>
+                                    </span>
+                                  );
+                                }
+                                return (
+                                  <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-semibold bg-rose-500/15 text-rose-400 border border-rose-500/30">
+                                    <AlertCircle className="w-3 h-3" />
+                                    <span>Failed</span>
+                                  </span>
+                                );
+                              })()
                             )}
                             {isPending && (
                               <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-semibold bg-zinc-800 text-zinc-400 border border-zinc-700">

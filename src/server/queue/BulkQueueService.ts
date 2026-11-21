@@ -16,6 +16,7 @@
 import { Repository } from '../db/repository';
 import { PipelineService } from '../services/pipelineService';
 import { extractReelShortcode } from '../media/MediaResolver';
+import { throttleResolverRequest } from '../media/rateLimiter';
 import {
   BulkBatch,
   BulkQueueItem,
@@ -288,8 +289,10 @@ export class BulkQueueService {
       };
     }
 
-    // 2. Execute the claimed item using the existing PipelineService
+    // 2. Execute the claimed item using the existing PipelineService with sequential pacing
     try {
+      await throttleResolverRequest();
+
       const job = await PipelineService.processSubmission(
         {
           reelUrl: item.original_url,
