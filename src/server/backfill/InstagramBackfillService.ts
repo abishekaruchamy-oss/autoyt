@@ -380,6 +380,10 @@ export class InstagramBackfillService {
       };
     }
 
+    if (!options?.uploadAdapter && (process.env.NODE_ENV === 'production' || process.env.AUTOSHORTS_PRODUCTION_MODE === 'true')) {
+      throw new Error('[PRODUCTION_GUARD] An explicit verified production upload adapter must be provided in production mode.');
+    }
+
     const dateStr = options?.dateStr || new Date().toISOString().split('T')[0];
     const maxItems = options?.maxItems ?? this.MAX_UPLOADS_PER_DAY;
     const results: Array<{

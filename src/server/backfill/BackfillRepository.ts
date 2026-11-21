@@ -14,6 +14,7 @@
  */
 
 import { getD1Database } from '../db/d1Client';
+import { isGenuineYouTubeVideoId } from './InstagramBackfillService';
 import {
   BackfillProfile,
   BackfillReel,
