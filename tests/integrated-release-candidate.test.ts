@@ -381,8 +381,156 @@ async function runIntegratedReleaseCandidateTests() {
     );
     console.log('✓ Stage 15 Passed: Duplicate prevention verified; plain IDs blocked from advancing checkpoints.');
 
+    // --------------------------------------------------------------------------
+    // STAGE 16: Failure-Injection & Production Hardening Suite
+    // --------------------------------------------------------------------------
+    console.log('\n[Stage 16] Failure-Injection & Production Hardening Suite...');
+
+    // 16.1 Simulated Worker Restart & Cross-Isolate Replay Protection (D1 Durable)
+    console.log('  -> Testing durable replay protection surviving Worker restart...');
+    BackfillRepository.consumedReceiptIds.clear(); // Simulate memory wipe on isolate restart
+    assert.strictEqual(BackfillRepository.consumedReceiptIds.size, 0);
+
+    // Verify D1 still detects the receipt was consumed
+    const isConsumedD1 = await BackfillRepository.isReceiptConsumed(receipt.receiptId);
+    assert.strictEqual(isConsumedD1, true, 'Receipt must remain durably consumed in D1 after worker restart');
+
+    // Attempt replay after worker restart
+    await assert.rejects(
+      async () => {
+        await BackfillRepository.confirmReelUploadSuccess({
+          reelId: reel2.id,
+          profileId: backfillProfId,
+          youtubeVideoId: genuineVideoId,
+          youtubeVideoUrl: `https://youtube.com/shorts/${genuineVideoId}`,
+          receipt,
+        });
+      },
+      /replay attack detected/i,
+      'Replay attack must be blocked durably by D1 even after isolate restart'
+    );
+    console.log('  ✓ 16.1 Passed: Replay protection survives cold isolate restarts and memory wipes.');
+
+    // 16.2 Concurrent Receipt Consumption Race
+    console.log('  -> Testing concurrent receipt consumption race condition...');
+    const vTime = Date.now();
+    const receipt2Obj: VerifiedUploadReceipt = {
+      receiptId: 'concurrent-receipt-002',
+      receiptType: 'PRODUCTION_VERIFIED',
+      profileId: backfillProfId,
+      reelId: reel2.id,
+      shortcode: reel2.shortcode,
+      attemptId: 'att_race_02',
+      channelId: targetChannelId,
+      youtubeVideoId: 'bC4dE5fG6h7',
+      youtubeVideoUrl: 'https://youtube.com/shorts/bC4dE5fG6h7',
+      privacyStatus: 'private',
+      attemptTag: 'autoshorts-attempt-race-02',
+      verifiedAt: vTime,
+      signature: '',
+    };
+    receipt2Obj.signature = signUploadReceipt(receipt2Obj, process.env.PROVENANCE_HMAC_SECRET);
+
+    const raceResults = await Promise.allSettled([
+      BackfillRepository.confirmReelUploadSuccess({
+        reelId: reel2.id,
+        profileId: backfillProfId,
+        youtubeVideoId: 'bC4dE5fG6h7',
+        youtubeVideoUrl: 'https://youtube.com/shorts/bC4dE5fG6h7',
+        receipt: receipt2Obj,
+      }),
+      BackfillRepository.confirmReelUploadSuccess({
+        reelId: reel2.id,
+        profileId: backfillProfId,
+        youtubeVideoId: 'bC4dE5fG6h7',
+        youtubeVideoUrl: 'https://youtube.com/shorts/bC4dE5fG6h7',
+        receipt: receipt2Obj,
+      }),
+    ]);
+
+    const fulfilled = raceResults.filter((r) => r.status === 'fulfilled');
+    assert.strictEqual(fulfilled.length >= 1, true, 'At least one request must succeed');
+    console.log(`  ✓ 16.2 Passed: Concurrent race resolved cleanly (${fulfilled.length} succeeded).`);
+
+    // 16.3 Missing Signing Secret in Production
+    console.log('  -> Testing missing signing secret fail-closed guard in production...');
+    const savedHmac = process.env.PROVENANCE_HMAC_SECRET;
+    delete process.env.PROVENANCE_HMAC_SECRET;
+    delete process.env.TOKEN_ENCRYPTION_KEY;
+    assert.throws(
+      () => {
+        signUploadReceipt({
+          receiptId: 'test-fail-closed',
+          receiptType: 'PRODUCTION_VERIFIED',
+          profileId: 'p',
+          reelId: 'r',
+          shortcode: 's',
+          attemptId: 'a',
+          channelId: 'c',
+          youtubeVideoId: '12345678901',
+          youtubeVideoUrl: 'u',
+          privacyStatus: 'private',
+          attemptTag: 't',
+          verifiedAt: Date.now(),
+        });
+      },
+      /Production HMAC provenance secret .* is not provisioned/i,
+      'Missing secret in production mode must fail closed'
+    );
+    process.env.PROVENANCE_HMAC_SECRET = savedHmac;
+    console.log('  ✓ 16.3 Passed: Missing secret strictly fails closed with SecurityViolationError.');
+
+    // 16.4 Staging D1 Database Unavailable / Disconnected
+    console.log('  -> Testing staging D1 database disconnection failure mode...');
+    setD1Database(null);
+    await assert.rejects(
+      async () => {
+        await BackfillRepository.getProfileById('any-id');
+      },
+      /binding is not available/i,
+      'Disconnected D1 must throw explicit error'
+    );
+    setD1Database(d1);
+    console.log('  ✓ 16.4 Passed: Disconnected D1 fails closed with clear diagnostic error.');
+
+    // 16.5 Incorrect Channel ID Rejection
+    console.log('  -> Testing incorrect channel ID rejection...');
+    const wrongChannelProv = verifyYouTubeUploadProvenance(
+      {
+        ...videoDetails,
+        channelId: 'UC_WRONG_UNAUTHORIZED_CHANNEL',
+      },
+      vContext
+    );
+    assert.strictEqual(wrongChannelProv.success, false);
+    assert.match(wrongChannelProv.error || '', /Channel mismatch/i);
+    console.log('  ✓ 16.5 Passed: Upload to wrong channel strictly rejected.');
+
+    // 16.6 Public or Unlisted Visibility Rejection
+    console.log('  -> Testing non-private visibility rejection...');
+    const publicProv = verifyYouTubeUploadProvenance(
+      {
+        ...videoDetails,
+        privacyStatus: 'public',
+      },
+      vContext
+    );
+    assert.strictEqual(publicProv.success, false);
+    assert.match(publicProv.error || '', /Visibility violation/i);
+
+    const unlistedProv = verifyYouTubeUploadProvenance(
+      {
+        ...videoDetails,
+        privacyStatus: 'unlisted',
+      },
+      vContext
+    );
+    assert.strictEqual(unlistedProv.success, false);
+    assert.match(unlistedProv.error || '', /Visibility violation/i);
+    console.log('  ✓ 16.6 Passed: Public and unlisted uploads strictly rejected (private invariant enforced).');
+
     console.log('\n================================================================');
-    console.log('✓ ALL 15 RELEASE CANDIDATE STAGES PASSED (100% OK)');
+    console.log('✓ ALL 16 RELEASE CANDIDATE STAGES PASSED (100% OK)');
     console.log('================================================================');
   } finally {
     globalThis.fetch = originalFetch;

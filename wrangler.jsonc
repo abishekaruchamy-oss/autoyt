@@ -41,7 +41,7 @@
         {
           "binding": "DB",
           "database_name": "autoshorts-db-staging",
-          "database_id": "PLACEHOLDER_STAGING_D1_DATABASE_ID",
+          "database_id": "49940420-1ca0-4f77-a4c1-f45fbf952ec6",
           "migrations_dir": "db/migrations"
         }
       ]
