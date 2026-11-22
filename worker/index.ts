@@ -8,7 +8,7 @@ import openNextHandler from '../.open-next/worker.js';
 import { PipelineService } from '../src/server/services/pipelineService';
 import { Repository } from '../src/server/db/repository';
 import { StandardPublicWebAdapter } from '../src/server/monitoring/adapter';
-import { extractReelShortcode } from '../src/server/media/MediaResolver';
+import { extractReelShortcode, MediaResolver } from '../src/server/media/MediaResolver';
 import {
   getValidDriveAccessToken,
   getValidYouTubeAccessToken,
@@ -16,6 +16,7 @@ import {
 import { GoogleDriveService } from '../src/server/services/googleDriveService';
 import { YouTubeService } from '../src/server/services/youtubeService';
 import { signUploadReceipt } from '../src/server/backfill/uploadProvenance';
+import { validateAndSanitizeYouTubeMetadata } from '../src/server/metadata/TopicMetadataService';
 
 export interface CloudflareEnv {
   DB?: any; // Cloudflare D1 Database binding
@@ -268,6 +269,43 @@ export default {
         };
       }
 
+      // 3b. Google Drive End-to-End Live Upload Verification
+      if (requestBody.executeDriveUpload && driveToken) {
+        try {
+          const driveMediaUrl = requestBody.mediaUrl || 'https://interactive-examples.mdn.mozilla.net/media/cc0-videos/flower.mp4';
+          const folderName = env.STORAGE_DEFAULT_FOLDER || 'Instagram Reels Backup Staging';
+          const folderId = await GoogleDriveService.getOrCreateFolder(folderName, driveToken);
+          const fileName = requestBody.fileName || `staging_drive_test_${Date.now()}.mp4`;
+
+          const driveUpload = await GoogleDriveService.streamVideoToDrive(
+            driveMediaUrl,
+            fileName,
+            folderId,
+            driveToken
+          );
+
+          const fileMetadata = await GoogleDriveService.getFileMetadata(driveUpload.fileId, driveToken);
+
+          results.tests.driveUpload = {
+            success: true,
+            folderId,
+            folderName,
+            fileId: driveUpload.fileId,
+            fileName: fileMetadata.name,
+            sizeBytes: fileMetadata.sizeBytes,
+            mimeType: fileMetadata.mimeType,
+            webViewLink: fileMetadata.webViewLink,
+            md5Checksum: fileMetadata.md5Checksum,
+          };
+        } catch (driveUploadErr: any) {
+          results.tests.driveUpload = {
+            success: false,
+            error: driveUploadErr.message,
+            stack: driveUploadErr.stack,
+          };
+        }
+      }
+
       // 4. YouTube Data API v3 Live Channel Details
       let youtubeToken = '';
       try {
@@ -334,6 +372,141 @@ export default {
           results.tests.canaryUpload = {
             success: false,
             error: uploadErr.message,
+          };
+        }
+      }
+
+      // 5b. Complete End-to-End Pipeline Verification: Reel -> Extraction -> Google Drive -> AutoShorts -> YouTube Shorts (Private)
+      if (requestBody.executeFullPipeline && driveToken && youtubeToken) {
+        try {
+          const reelUrl = requestBody.reelUrl || 'https://www.instagram.com/reel/Dff42IfnIPz/';
+          const shortcode = requestBody.shortcode || 'Dff42IfnIPz';
+          const username = requestBody.username || 'zackdfilms';
+          const rawCaption = requestBody.caption || 'How This Bug Disappears In A Blink 🧐';
+          const directVideoUrl = requestBody.directVideoUrl;
+
+          // Step 1: Media stream resolution / source verification
+          let resolvedMediaUrl = directVideoUrl;
+          let extractionSource = 'OWNER_AUTHORIZED_MEDIA';
+          if (!resolvedMediaUrl) {
+            const resolution = await MediaResolver.resolveReel(reelUrl, { confirmedRights: true });
+            if (resolution.success && resolution.mediaUrl) {
+              resolvedMediaUrl = resolution.mediaUrl;
+              extractionSource = resolution.provider;
+            } else {
+              throw new Error(`Media resolution failed: ${resolution.reason}`);
+            }
+          }
+
+          // Step 2: Stream directly to Google Drive (Zero-SSD RAM streaming)
+          const folderName = env.STORAGE_DEFAULT_FOLDER || 'Instagram Reels Backup Staging';
+          const folderId = await GoogleDriveService.getOrCreateFolder(folderName, driveToken);
+          const driveFileName = `reel_${shortcode}_${username}.mp4`;
+          const driveUpload = await GoogleDriveService.streamVideoToDrive(
+            resolvedMediaUrl,
+            driveFileName,
+            folderId,
+            driveToken
+          );
+          const driveMetadata = await GoogleDriveService.getFileMetadata(driveUpload.fileId, driveToken);
+
+          // Step 3: AutoShorts Processing & YouTube Metadata Formatting
+          const sanitizedMeta = validateAndSanitizeYouTubeMetadata({
+            title: `${rawCaption} #shorts`,
+            description: `${rawCaption}\n\nArchived and published via AutoShorts.\n#shorts`,
+            tags: ['shorts', 'science', 'nature', 'discovery'],
+          });
+
+          // Step 4: Stream directly to YouTube Shorts with strictly 'private' visibility
+          const ytResult = await YouTubeService.streamVideoToYouTube(
+            resolvedMediaUrl,
+            {
+              title: sanitizedMeta.title,
+              description: sanitizedMeta.description,
+              tags: sanitizedMeta.tags,
+              privacyStatus: 'private',
+              username,
+            },
+            youtubeToken
+          );
+
+          // Step 5: Read-back verification of YouTube video privacy
+          const verifiedVideo = await YouTubeService.getVideoDetails(ytResult.videoId, youtubeToken);
+          if (verifiedVideo.privacyStatus !== 'private') {
+            throw new Error(`CRITICAL PRIVACY VIOLATION: Uploaded video ${ytResult.videoId} is "${verifiedVideo.privacyStatus}", expected "private".`);
+          }
+
+          // Step 6: Generate HMAC-signed provenance receipt
+          const receiptSignature = signUploadReceipt(
+            {
+              jobId: `e2e-${shortcode}-${Date.now()}`,
+              reelId: shortcode,
+              youtubeVideoId: ytResult.videoId,
+              channelId: verifiedVideo.channelId,
+              provenance: extractionSource as any,
+              sourceReference: resolvedMediaUrl,
+              rightsConfirmed: true,
+            },
+            process.env.RECEIPT_SIGNING_SECRET || 'staging-receipt-secret'
+          );
+
+          // Step 7: Record and persist the job in D1
+          const completedJob = await Repository.addUploadJob({
+            id: `job-e2e-${shortcode}-${Date.now()}`,
+            reel_id: shortcode,
+            instagram_account_id: 'profile-zackdfilms',
+            account_username: username,
+            caption: sanitizedMeta.title,
+            original_reel_url: reelUrl,
+            shortcode,
+            media_source_type: extractionSource as any,
+            rights_confirmed: true,
+            drive_file_id: driveUpload.fileId,
+            drive_file_url: driveMetadata.webViewLink || `https://drive.google.com/file/d/${driveUpload.fileId}/view`,
+            youtube_video_id: ytResult.videoId,
+            youtube_video_url: ytResult.videoUrl,
+            status: 'COMPLETED',
+            retry_count: 0,
+            max_retries: 3,
+            detected_at: new Date().toISOString(),
+            completed_at: new Date().toISOString(),
+            created_at: new Date().toISOString(),
+            updated_at: new Date().toISOString(),
+          });
+
+          results.tests.fullPipeline = {
+            success: true,
+            shortcode,
+            username,
+            caption: sanitizedMeta.title,
+            extractionSource,
+            drive: {
+              folderId,
+              folderName,
+              fileId: driveUpload.fileId,
+              fileName: driveMetadata.name,
+              sizeBytes: driveMetadata.sizeBytes,
+              webViewLink: driveMetadata.webViewLink,
+              md5Checksum: driveMetadata.md5Checksum,
+            },
+            youtube: {
+              videoId: ytResult.videoId,
+              videoUrl: ytResult.videoUrl,
+              channelId: verifiedVideo.channelId,
+              verifiedPrivacyStatus: verifiedVideo.privacyStatus,
+              title: sanitizedMeta.title,
+            },
+            job: {
+              id: completedJob.id,
+              status: completedJob.status,
+            },
+            receiptSignature,
+          };
+        } catch (pipelineErr: any) {
+          results.tests.fullPipeline = {
+            success: false,
+            error: pipelineErr.message,
+            stack: pipelineErr.stack,
           };
         }
       }
