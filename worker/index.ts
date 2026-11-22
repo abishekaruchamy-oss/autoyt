@@ -454,7 +454,7 @@ export default {
           const completedJob = await Repository.addUploadJob({
             id: `job-e2e-${shortcode}-${Date.now()}`,
             reel_id: shortcode,
-            instagram_account_id: 'profile-zackdfilms',
+            instagram_account_id: 'prof-zackdfilms',
             account_username: username,
             caption: sanitizedMeta.title,
             original_reel_url: reelUrl,
