@@ -92,29 +92,44 @@ export async function POST(request: NextRequest) {
     );
   }
 
+  let body: { accessKey?: unknown };
   try {
-    const body = (await request.json()) as { accessKey?: unknown };
-    const verified = verifyAdminCredentials(body?.accessKey);
-    if (!verified.ok) {
-      return NextResponse.json(
-        { success: false, error: verified.error },
-        { status: verified.status, headers: NO_STORE_HEADERS }
-      );
-    }
-
-    const { token, payload } = createSessionToken();
-    const response = NextResponse.json(
-      { success: true, authenticated: true },
-      { status: 200, headers: NO_STORE_HEADERS }
-    );
-    appendSessionCookies(response.headers, token, payload.csrf, request);
-    return response;
-  } catch (err) {
+    body = (await request.json()) as { accessKey?: unknown };
+  } catch {
     return NextResponse.json(
-      { success: false, error: sanitizeErrorMessage(err, 'Invalid sign-in payload.') },
+      { success: false, error: 'Invalid sign-in payload.' },
       { status: 400, headers: NO_STORE_HEADERS }
     );
   }
+
+  const verified = verifyAdminCredentials(body?.accessKey);
+  if (!verified.ok) {
+    return NextResponse.json(
+      { success: false, error: verified.error },
+      { status: verified.status, headers: NO_STORE_HEADERS }
+    );
+  }
+
+  let sessionResult: ReturnType<typeof createSessionToken>;
+  try {
+    sessionResult = createSessionToken();
+  } catch (err) {
+    return NextResponse.json(
+      {
+        success: false,
+        error: sanitizeErrorMessage(err, 'Session creation failed: server session secret is invalid or unavailable.'),
+      },
+      { status: 500, headers: NO_STORE_HEADERS }
+    );
+  }
+
+  const { token, payload } = sessionResult;
+  const response = NextResponse.json(
+    { success: true, authenticated: true },
+    { status: 200, headers: NO_STORE_HEADERS }
+  );
+  appendSessionCookies(response.headers, token, payload.csrf, request);
+  return response;
 }
 
 export async function DELETE(request: NextRequest) {

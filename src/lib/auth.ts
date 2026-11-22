@@ -33,13 +33,102 @@ export type AdminAuthResult =
   | AuthFailureResult;
 
 /**
+ * Strips matching outer single or double quotes from a string if present.
+ */
+export function stripOuterQuotes(val: string): string {
+  const trimmed = val.trim();
+  if (
+    (trimmed.startsWith('"') && trimmed.endsWith('"') && trimmed.length >= 2) ||
+    (trimmed.startsWith("'") && trimmed.endsWith("'") && trimmed.length >= 2)
+  ) {
+    return trimmed.slice(1, -1).trim();
+  }
+  return trimmed;
+}
+
+/**
+ * Resolves the configured ADMIN_ACCESS_KEY across process.env, OpenNext Cloudflare
+ * request context, and global worker execution environment.
+ */
+export function getAdminAccessKey(): string | null {
+  let key = process.env.ADMIN_ACCESS_KEY;
+
+  if (!key) {
+    try {
+      // eslint-disable-next-line @typescript-eslint/no-require-imports
+      const opennext = require('@opennextjs/cloudflare');
+      if (typeof opennext.getCloudflareContext === 'function') {
+        const context = opennext.getCloudflareContext();
+        if (context?.env?.ADMIN_ACCESS_KEY) {
+          key = context.env.ADMIN_ACCESS_KEY;
+        }
+      }
+    } catch {
+      // Not in OpenNext request context
+    }
+  }
+
+  if (!key) {
+    const g = globalThis as unknown as {
+      ADMIN_ACCESS_KEY?: string;
+      __env?: { ADMIN_ACCESS_KEY?: string };
+    };
+    if (g.ADMIN_ACCESS_KEY) {
+      key = g.ADMIN_ACCESS_KEY;
+    } else if (g.__env?.ADMIN_ACCESS_KEY) {
+      key = g.__env.ADMIN_ACCESS_KEY;
+    }
+  }
+
+  if (typeof key !== 'string') return null;
+  const trimmed = key.trim();
+  return trimmed.length > 0 ? trimmed : null;
+}
+
+/**
+ * Resolves the configured session signing secret across process.env, OpenNext
+ * Cloudflare request context, and global worker execution environment.
+ */
+export function getAdminSessionSecret(): string | null {
+  let secret = process.env.ADMIN_SESSION_SECRET || process.env.SESSION_SECRET;
+
+  if (!secret) {
+    try {
+      // eslint-disable-next-line @typescript-eslint/no-require-imports
+      const opennext = require('@opennextjs/cloudflare');
+      if (typeof opennext.getCloudflareContext === 'function') {
+        const context = opennext.getCloudflareContext();
+        if (context?.env?.ADMIN_SESSION_SECRET) {
+          secret = context.env.ADMIN_SESSION_SECRET;
+        } else if (context?.env?.SESSION_SECRET) {
+          secret = context.env.SESSION_SECRET;
+        }
+      }
+    } catch {
+      // Not in OpenNext request context
+    }
+  }
+
+  if (!secret) {
+    const g = globalThis as unknown as {
+      ADMIN_SESSION_SECRET?: string;
+      SESSION_SECRET?: string;
+      __env?: { ADMIN_SESSION_SECRET?: string; SESSION_SECRET?: string };
+    };
+    secret = g.ADMIN_SESSION_SECRET || g.SESSION_SECRET || g.__env?.ADMIN_SESSION_SECRET || g.__env?.SESSION_SECRET;
+  }
+
+  if (typeof secret !== 'string') return null;
+  const trimmed = secret.trim();
+  return trimmed.length > 0 ? trimmed : null;
+}
+
+/**
  * Returns true if both operator login key and session signing secret are configured.
  * Failing closed relies on explicit non-empty values for both secrets.
  */
 export function isAdminAuthConfigured(): boolean {
-  const accessKey = process.env.ADMIN_ACCESS_KEY?.trim();
-  const sessionSecret = (process.env.ADMIN_SESSION_SECRET || process.env.SESSION_SECRET)?.trim();
-  return Boolean(accessKey && sessionSecret);
+  return Boolean(getAdminAccessKey() && getAdminSessionSecret());
 }
 
 /**
@@ -59,11 +148,12 @@ export function constantTimeEqual(a: string, b: string): boolean {
 }
 
 function getSessionSigningKey(): Buffer | null {
-  const sessionSecret = (process.env.ADMIN_SESSION_SECRET || process.env.SESSION_SECRET)?.trim();
+  const sessionSecret = getAdminSessionSecret();
   if (!sessionSecret) {
     return null;
   }
-  return crypto.createHmac('sha256', sessionSecret).update('autoshorts:session:v1').digest();
+  const unquotedSecret = stripOuterQuotes(sessionSecret);
+  return crypto.createHmac('sha256', unquotedSecret).update('autoshorts:session:v1').digest();
 }
 
 function toBase64Url(input: Buffer | string): string {
@@ -86,11 +176,13 @@ function signPayload(encodedPayload: string, key: Buffer): string {
 
 /**
  * Verifies the operator access key in constant time.
+ * Supports quote-resilient matching if the secret was provisioned with outer quotes.
  */
 export function verifyAdminCredentials(
   candidateKey: unknown
 ): { ok: true } | { ok: false; status: 401 | 503; error: string } {
-  if (!isAdminAuthConfigured()) {
+  const configuredKey = getAdminAccessKey();
+  if (!configuredKey || !getAdminSessionSecret()) {
     return {
       ok: false,
       status: 503,
@@ -102,8 +194,14 @@ export function verifyAdminCredentials(
     return { ok: false, status: 401, error: 'Invalid access key.' };
   }
 
-  const configuredKey = process.env.ADMIN_ACCESS_KEY!.trim();
-  if (!constantTimeEqual(candidateKey.trim(), configuredKey)) {
+  const candidateTrimmed = candidateKey.trim();
+  const candidateUnquoted = stripOuterQuotes(candidateTrimmed);
+  const configuredUnquoted = stripOuterQuotes(configuredKey);
+
+  const directMatch = constantTimeEqual(candidateTrimmed, configuredKey);
+  const unquotedMatch = constantTimeEqual(candidateUnquoted, configuredUnquoted);
+
+  if (!directMatch && !unquotedMatch) {
     return { ok: false, status: 401, error: 'Invalid access key.' };
   }
 
