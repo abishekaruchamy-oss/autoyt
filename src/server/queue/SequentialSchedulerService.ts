@@ -93,6 +93,7 @@ export const AUTHORIZED_ZACKDFILMS_CATALOG: DiscoveredCandidate[] = [
 export interface BatchTickOptions {
   mock?: boolean;
   mockFailOnShortcode?: string;
+  mockFailStage?: 'DRIVE' | 'YOUTUBE' | 'NONE';
   nowMs?: number;
   mockVideoIdPrefix?: string;
 }
@@ -369,10 +370,23 @@ export class SequentialSchedulerService {
       if (options?.mock) {
         // Mock execution mode (strictly in-memory, zero network / zero SSD)
         if (options.mockFailOnShortcode === pendingItem.shortcode) {
-          uploadResult = {
-            success: false,
-            error: `Simulated mock pipeline failure for Reel ${pendingItem.shortcode}`,
-          };
+          if (options.mockFailStage === 'DRIVE') {
+            uploadResult = {
+              success: false,
+              error: `Google Drive upload failed for Reel ${pendingItem.shortcode}: Storage network timeout`,
+            };
+          } else if (options.mockFailStage === 'YOUTUBE') {
+            uploadResult = {
+              success: false,
+              driveFileId: `drive_file_${pendingItem.shortcode}`,
+              error: `YouTube publishing failed for Reel ${pendingItem.shortcode}: Quota exceeded or upload rejected`,
+            };
+          } else {
+            uploadResult = {
+              success: false,
+              error: `Simulated mock pipeline failure for Reel ${pendingItem.shortcode}`,
+            };
+          }
         } else {
           const prefix = options.mockVideoIdPrefix || 'yt_';
           uploadResult = {
@@ -424,6 +438,7 @@ export class SequentialSchedulerService {
         // Mark item as FAILED
         const failedItem = await Repository.updateAutomationBatchItem(pendingItem.id, {
           status: 'FAILED',
+          drive_file_id: uploadResult.driveFileId || null,
           error_details: failureReason,
           completed_at: nowIso,
           job_id: uploadResult.jobId || null,
@@ -504,8 +519,9 @@ export class SequentialSchedulerService {
         };
       }
 
-      // Pacing interval: Schedule next Reel exactly 180 seconds into the future
-      const nextExecutionMs = nowMs + this.PACING_INTERVAL_MS;
+      // Pacing interval: Schedule next Reel exactly 180 seconds after successful YouTube upload completion
+      const youtubeCompletedAtMs = options?.nowMs ?? Date.now();
+      const nextExecutionMs = youtubeCompletedAtMs + this.PACING_INTERVAL_MS;
       const nextExecutionAt = new Date(nextExecutionMs).toISOString();
 
       const pacingBatch = await Repository.updateAutomationBatch(currentBatch.batch_id, {

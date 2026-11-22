@@ -2,14 +2,29 @@
 /**
  * Production HTTP Microservice Server for AutoShorts Instagram Reel Extraction
  * Exposes POST /extract and POST /resolve with token authentication, SSRF protection,
+ * constant-time Bearer token verification, single-extraction concurrency enforcement,
  * and stream validation.
  */
 
 import http from 'node:http';
-import { extractReelMedia, findBrowserExecutable, closeBrowser } from './engine.mjs';
+import crypto from 'node:crypto';
+import { extractReelMedia, findBrowserExecutable, closeBrowser, isExtractionActive } from './engine.mjs';
 
 const PORT = parseInt(process.env.PORT || '8080', 10);
 const API_TOKEN = (process.env.MEDIA_RESOLVER_TOKEN || process.env.EXTRACTOR_API_TOKEN || '').trim();
+
+if (!API_TOKEN) {
+  console.error('[FATAL] MEDIA_RESOLVER_TOKEN (or EXTRACTOR_API_TOKEN) is missing or empty. Extractor must fail-closed.');
+  process.exit(1);
+}
+
+function timingSafeTokenMatch(inputToken, expectedToken) {
+  if (typeof inputToken !== 'string' || typeof expectedToken !== 'string') return false;
+  const a = Buffer.from(inputToken);
+  const b = Buffer.from(expectedToken);
+  if (a.length !== b.length) return false;
+  return crypto.timingSafeEqual(a, b);
+}
 
 function sendJson(res, statusCode, data) {
   res.writeHead(statusCode, {
@@ -86,30 +101,40 @@ async function probeVideoStream(mediaUrl) {
 const server = http.createServer(async (req, res) => {
   const url = new URL(req.url, `http://${req.headers.host || 'localhost'}`);
 
-  // 1. Health check
+  // 1. Health check (zero sensitive secrets exposed)
   if (req.method === 'GET' && url.pathname === '/health') {
     return sendJson(res, 200, {
       status: 'healthy',
       service: 'autoshorts-instagram-extractor',
       uptimeSeconds: Math.round(process.uptime()),
       chromiumAvailable: Boolean(await findBrowserExecutable()),
-      nodeVersion: process.version
+      nodeVersion: process.version,
+      activeExtractions: isExtractionActive() ? 1 : 0
     });
   }
 
   // 2. Extraction Endpoints (POST /extract or POST /resolve)
   if (req.method === 'POST' && (url.pathname === '/extract' || url.pathname === '/resolve')) {
-    // Auth check
-    if (API_TOKEN) {
-      const authHeader = req.headers['authorization'] || '';
-      const token = authHeader.replace(/^Bearer\s+/i, '').trim();
-      if (token !== API_TOKEN) {
-        return sendJson(res, 401, {
-          success: false,
-          status: 'UNAUTHORIZED',
-          error: 'Missing or invalid Bearer authentication token.'
-        });
-      }
+    // Concurrency guard: Render Free 512MB RAM constraint enforces max 1 active extraction
+    if (isExtractionActive()) {
+      return sendJson(res, 429, {
+        success: false,
+        status: 'BUSY',
+        error: 'Extractor container is currently processing another Reel. Concurrency limit is 1.'
+      });
+    }
+
+    // Fail-closed Bearer token verification using constant-time comparison
+    const authHeader = req.headers['authorization'] || '';
+    const match = authHeader.match(/^Bearer\s+(.+)$/i);
+    const token = match ? match[1].trim() : '';
+
+    if (!token || !timingSafeTokenMatch(token, API_TOKEN)) {
+      return sendJson(res, 401, {
+        success: false,
+        status: 'UNAUTHORIZED',
+        error: 'Missing or invalid Bearer authentication token.'
+      });
     }
 
     // Read body
@@ -176,12 +201,14 @@ const server = http.createServer(async (req, res) => {
       } catch (err) {
         const msg = err.message || '';
         const isNotFound = /PERMANENT_FAILURE|not found|removed|doesn't exist/i.test(msg);
-        const statusCode = isNotFound ? 404 : 502;
+        const isBusy = err.code === 'CONTAINER_BUSY' || /CONTAINER_BUSY/i.test(msg);
+        const isChallenge = /CHALLENGE_REQUIRED|captcha/i.test(msg);
+        const statusCode = isNotFound ? 404 : isBusy ? 429 : isChallenge ? 422 : 502;
 
         return sendJson(res, statusCode, {
           success: false,
           shortcode: body.shortcode || '',
-          status: isNotFound ? 'NOT_FOUND' : 'EXTRACTION_FAILED',
+          status: isNotFound ? 'NOT_FOUND' : isBusy ? 'BUSY' : isChallenge ? 'CHALLENGE_REQUIRED' : 'EXTRACTION_FAILED',
           error: msg,
           provider: 'HEADLESS_INTERCEPTOR_SSS'
         });
@@ -202,9 +229,18 @@ server.listen(PORT, '0.0.0.0', () => {
   console.log(`[AutoShorts Extractor] Listening on port ${PORT}...`);
 });
 
-process.on('SIGTERM', async () => {
-  console.log('[AutoShorts Extractor] Shutting down...');
-  server.close();
-  await closeBrowser();
-  process.exit(0);
-});
+let isShuttingDown = false;
+async function gracefulShutdown(signal) {
+  if (isShuttingDown) return;
+  isShuttingDown = true;
+  console.log(`[AutoShorts Extractor] Received ${signal}. Shutting down gracefully...`);
+  server.close(async () => {
+    await closeBrowser();
+    process.exit(0);
+  });
+  setTimeout(() => process.exit(0), 10000).unref();
+}
+
+process.on('SIGTERM', () => gracefulShutdown('SIGTERM'));
+process.on('SIGINT', () => gracefulShutdown('SIGINT'));
+

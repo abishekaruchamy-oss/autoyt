@@ -691,3 +691,74 @@ export function requireWebhookOrAdminApi(request: Request): NextResponse | null 
     { status: result.status, headers: NO_STORE_HEADERS }
   );
 }
+
+/**
+ * Authorizes scheduler requests from either:
+ * 1. An authenticated admin web session (dashboard user)
+ * 2. An authorized machine Bearer token matching ADMIN_ACCESS_KEY, N8N_WEBHOOK_SECRET,
+ *    STAGING_DIAGNOSTIC_KEY, or MEDIA_RESOLVER_TOKEN.
+ */
+export function authorizeSchedulerRequest(
+  request: Request,
+  options?: { requireCsrf?: boolean }
+): { ok: true; via: 'admin' | 'bearer' } | AuthFailureResult {
+  const authHeader = request.headers.get('authorization');
+  if (authHeader) {
+    const match = authHeader.match(/^Bearer\s+(.+)$/i);
+    const token = match?.[1]?.trim();
+    if (!token) {
+      return { ok: false, status: 401, error: 'Invalid Bearer token format.' };
+    }
+
+    const adminKey = getAdminAccessKey();
+    const webhookSecret = process.env.N8N_WEBHOOK_SECRET?.trim();
+    const stagingDiagKey = (process.env.STAGING_DIAGNOSTIC_KEY || '').trim();
+    const mediaToken = (process.env.MEDIA_RESOLVER_TOKEN || process.env.EXTRACTOR_API_TOKEN || '').trim();
+
+    const authorizedTokens = [adminKey, webhookSecret, stagingDiagKey, mediaToken].filter(
+      (k): k is string => Boolean(k && k.length > 0)
+    );
+
+    if (authorizedTokens.length === 0) {
+      return {
+        ok: false,
+        status: 503,
+        error: 'Authentication is not configured on the server.',
+      };
+    }
+
+    const matched = authorizedTokens.some((expected) => constantTimeEqual(token, expected));
+    if (matched) {
+      return { ok: true, via: 'bearer' };
+    }
+
+    return { ok: false, status: 401, error: 'Invalid bearer token.' };
+  }
+
+  // Fallback to admin session (e.g. from the dashboard)
+  const adminResult = authorizeAdminRequest(request, options);
+  if (adminResult.ok) {
+    return { ok: true, via: 'admin' };
+  }
+
+  return adminResult;
+}
+
+/**
+ * Route guard for `/api/scheduler/*` endpoints.
+ */
+export function requireSchedulerApi(
+  request: Request,
+  options?: { requireCsrf?: boolean }
+): NextResponse | null {
+  const result = authorizeSchedulerRequest(request, options);
+  if (result.ok) {
+    return null;
+  }
+
+  return NextResponse.json(
+    { success: false, error: result.error },
+    { status: result.status, headers: NO_STORE_HEADERS }
+  );
+}
+

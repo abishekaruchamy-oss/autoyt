@@ -1,32 +1,44 @@
 import { NextResponse } from 'next/server';
 import { SequentialSchedulerService } from '@/server/queue/SequentialSchedulerService';
+import { requireSchedulerApi } from '@/lib/auth';
+import { NO_STORE_HEADERS } from '@/lib/security';
 
 export const runtime = 'nodejs';
 export const dynamic = 'force-dynamic';
 
 export async function POST(req: Request) {
+  const authError = requireSchedulerApi(req);
+  if (authError) return authError;
+
   try {
     const body = (await req.json().catch(() => ({}))) as any;
-    const result = await SequentialSchedulerService.processBatchTick(body.batchId, body.options);
-    return NextResponse.json(result);
+    // In production/staging, never allow callers to bypass next_execution_at with custom nowMs
+    const isTest = process.env.NODE_ENV === 'test';
+    const options = isTest ? body.options : undefined;
+
+    const result = await SequentialSchedulerService.processBatchTick(body.batchId, options);
+    return NextResponse.json(result, { headers: NO_STORE_HEADERS });
   } catch (err) {
     return NextResponse.json(
       { success: false, error: err instanceof Error ? err.message : String(err) },
-      { status: 500 }
+      { status: 500, headers: NO_STORE_HEADERS }
     );
   }
 }
 
 export async function GET(req: Request) {
+  const authError = requireSchedulerApi(req);
+  if (authError) return authError;
+
   try {
     const url = new URL(req.url);
     const batchId = url.searchParams.get('batchId') || undefined;
     const result = await SequentialSchedulerService.processBatchTick(batchId);
-    return NextResponse.json(result);
+    return NextResponse.json(result, { headers: NO_STORE_HEADERS });
   } catch (err) {
     return NextResponse.json(
       { success: false, error: err instanceof Error ? err.message : String(err) },
-      { status: 500 }
+      { status: 500, headers: NO_STORE_HEADERS }
     );
   }
 }

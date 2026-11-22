@@ -39,6 +39,7 @@ export interface CloudflareEnv {
   STORAGE_DEFAULT_FOLDER?: string;
   POLLING_INTERVAL_MINUTES?: string;
   STAGING_DIAGNOSTIC_KEY?: string;
+  ENABLE_STAGING_SCHEDULER_CRON?: string;
   WORKER_SELF_REFERENCE?: any;
 }
 
@@ -48,6 +49,7 @@ const FORWARDED_ENV_KEYS = [
   'DISABLE_SCHEDULED_POLLING',
   'DISABLE_AUTOMATIC_BACKFILL',
   'DISABLE_AUTOMATIC_UPLOADS',
+  'ENABLE_STAGING_SCHEDULER_CRON',
   'GOOGLE_CLIENT_ID',
   'GOOGLE_CLIENT_SECRET',
   'GOOGLE_REDIRECT_URI',
@@ -546,15 +548,41 @@ export default {
   async scheduled(event: ScheduledEvent, env: CloudflareEnv, ctx: ExecutionContext): Promise<void> {
     applyWorkerEnv(env);
 
-    // Staging and Passive Guard: Do not execute any background polling or publishing in staging
-    if (
+    const isStagingPassive =
       env.ENVIRONMENT === 'staging' ||
       process.env.ENVIRONMENT === 'staging' ||
       env.PASSIVE_STAGING_MODE === 'true' ||
       process.env.PASSIVE_STAGING_MODE === 'true' ||
       env.DISABLE_SCHEDULED_POLLING === 'true' ||
-      process.env.DISABLE_SCHEDULED_POLLING === 'true'
-    ) {
+      process.env.DISABLE_SCHEDULED_POLLING === 'true';
+
+    const enableStagingScheduler =
+      env.ENABLE_STAGING_SCHEDULER_CRON === 'true' ||
+      process.env.ENABLE_STAGING_SCHEDULER_CRON === 'true';
+
+    // Staging and Passive Guard: Do not execute general background polling or publishing in staging
+    if (isStagingPassive) {
+      if (enableStagingScheduler) {
+        console.log(`[Cloudflare Cron] Dedicated staging sequential scheduler trigger executing at ${new Date(event.scheduledTime).toISOString()}...`);
+        ctx.waitUntil(
+          (async () => {
+            try {
+              // Strictly executes sequential scheduler for due batches; general polling and backfill remain disabled
+              const schedulerResult = await SequentialSchedulerService.processBatchTick();
+              console.log(
+                `[Cloudflare Cron] Dedicated staging scheduler tick: ${schedulerResult.status} (${schedulerResult.message})`
+              );
+            } catch (err) {
+              console.error(
+                '[Cloudflare Cron] Dedicated staging scheduler execution failed:',
+                (err as Error).message
+              );
+            }
+          })()
+        );
+        return;
+      }
+
       console.log(`[Cloudflare Cron] Scheduled polling is DISABLED in staging/passive mode. No action taken.`);
       return;
     }
