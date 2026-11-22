@@ -475,3 +475,64 @@ export type MediaResolutionStatus =
 
 // Persistent Instagram Profile Backfill Engine Types
 export * from './backfill';
+
+// ============================================================================
+// Sequential 5-Reel Automation Scheduler Types
+// ============================================================================
+export type AutomationBatchStatus =
+  | 'PENDING'
+  | 'RUNNING'
+  | 'WAITING_INTERVAL'
+  | 'COMPLETED'
+  | 'FAILED'
+  | 'PAUSED';
+
+export type AutomationBatchItemStatus =
+  | 'PENDING'
+  | 'RUNNING'
+  | 'COMPLETED'
+  | 'FAILED'
+  | 'SKIPPED';
+
+export interface AutomationBatch {
+  batch_id: string;
+  profile_id: string;
+  account_username: string;
+  target_count: number;
+  completed_count: number;
+  current_reel_shortcode: string | null;
+  batch_status: AutomationBatchStatus;
+  next_execution_at: string | null;
+  last_error: string | null;
+  execution_lock_token: string | null;
+  execution_lock_expires_at: number | null;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface AutomationBatchItem {
+  id: string;
+  batch_id: string;
+  position: number;
+  shortcode: string;
+  original_url: string;
+  caption?: string | null;
+  published_at?: string | null;
+  job_id: string | null;
+  status: AutomationBatchItemStatus;
+  youtube_video_id: string | null;
+  drive_file_id: string | null;
+  error_details: string | null;
+  started_at: string | null;
+  completed_at: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface AutomationBatchProgressResponse {
+  success: boolean;
+  batch: AutomationBatch | null;
+  items: AutomationBatchItem[];
+  remainingWaitSeconds?: number;
+  error?: string;
+}

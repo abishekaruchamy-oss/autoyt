@@ -17,6 +17,7 @@ import { GoogleDriveService } from '../src/server/services/googleDriveService';
 import { YouTubeService } from '../src/server/services/youtubeService';
 import { signUploadReceipt } from '../src/server/backfill/uploadProvenance';
 import { validateAndSanitizeYouTubeMetadata } from '../src/server/metadata/TopicMetadataService';
+import { SequentialSchedulerService } from '../src/server/queue/SequentialSchedulerService';
 
 export interface CloudflareEnv {
   DB?: any; // Cloudflare D1 Database binding
@@ -564,6 +565,9 @@ export default {
           console.log(`[Cloudflare Cron] Executing scheduled profile check at ${new Date(event.scheduledTime).toISOString()}...`);
           const result = await PipelineService.runSync({ force: false });
           console.log(`[Cloudflare Cron] Check complete. Profiles: ${result.profilesChecked}, Detected: ${result.reelsDetected}`);
+
+          const schedulerResult = await SequentialSchedulerService.processBatchTick();
+          console.log(`[Cloudflare Cron] Sequential scheduler tick: ${schedulerResult.status} (${schedulerResult.message})`);
         } catch (err) {
           console.error('[Cloudflare Cron] Execution failed:', (err as Error).message);
         }

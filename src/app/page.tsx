@@ -8,6 +8,7 @@ import { MetricsGrid } from '@/components/dashboard/MetricsGrid';
 import { ActiveSourceCard } from '@/components/dashboard/ActiveSourceCard';
 import { QuickControls } from '@/components/dashboard/QuickControls';
 import { BulkQueueSection } from '@/components/dashboard/BulkQueueSection';
+import { SequentialBatchCard } from '@/components/dashboard/SequentialBatchCard';
 import { RecentActivityFeed } from '@/components/dashboard/RecentActivityFeed';
 import { fetchJsonWithTimeout } from '@/lib/apiClient';
 import {
@@ -184,6 +185,9 @@ export default function DashboardPage() {
 
         {/* 3b. Bulk Reel Queue Section */}
         <BulkQueueSection />
+
+        {/* 3c. Sequential 5-Reel Automation Scheduler */}
+        <SequentialBatchCard />
 
         {/* 4. Recent Activity Event Feed */}
         <RecentActivityFeed activities={metrics.recent_activity} />

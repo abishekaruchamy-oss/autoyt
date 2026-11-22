@@ -34,6 +34,10 @@ import {
   BulkQueueItem,
   BulkBatchStatus,
   BulkQueueItemStatus,
+  AutomationBatch,
+  AutomationBatchItem,
+  AutomationBatchStatus,
+  AutomationBatchItemStatus,
 } from '@/types';
 import {
   createInitialMonitoredProfiles,
@@ -103,6 +107,8 @@ class DataStore {
   rightsDeclaration: OperatorRightsDeclaration | null = null;
   bulkBatches: BulkBatch[] = [];
   bulkQueueItems: BulkQueueItem[] = [];
+  automationBatches: AutomationBatch[] = [];
+  automationBatchItems: AutomationBatchItem[] = [];
   memoryGlobalSlotMs: number = 0;
   memoryDispatchGate: {
     activeToken: string | null;
@@ -125,6 +131,8 @@ class DataStore {
     this.rightsDeclaration = null;
     this.bulkBatches = [];
     this.bulkQueueItems = [];
+    this.automationBatches = [];
+    this.automationBatchItems = [];
     this.memoryGlobalSlotMs = 0;
     this.memoryDispatchGate = null;
   }
@@ -3575,6 +3583,383 @@ export class Repository {
         await this.recalculateBatchCounts(batchId);
       }
       return count;
+    }
+  }
+
+  // ============================================================================
+  // Sequential 5-Reel Automation Scheduler (Migration 0012)
+  // ============================================================================
+
+  private static mapRowToAutomationBatch(r: any): AutomationBatch {
+    return {
+      batch_id: r.batch_id,
+      profile_id: r.profile_id,
+      account_username: r.account_username,
+      target_count: Number(r.target_count),
+      completed_count: Number(r.completed_count),
+      current_reel_shortcode: r.current_reel_shortcode || null,
+      batch_status: r.batch_status as AutomationBatchStatus,
+      next_execution_at: r.next_execution_at || null,
+      last_error: r.last_error || null,
+      execution_lock_token: r.execution_lock_token || null,
+      execution_lock_expires_at: r.execution_lock_expires_at ? Number(r.execution_lock_expires_at) : null,
+      created_at: r.created_at,
+      updated_at: r.updated_at,
+    };
+  }
+
+  private static mapRowToAutomationBatchItem(r: any): AutomationBatchItem {
+    return {
+      id: r.id,
+      batch_id: r.batch_id,
+      position: Number(r.position),
+      shortcode: r.shortcode,
+      original_url: r.original_url,
+      caption: r.caption || null,
+      published_at: r.published_at || null,
+      job_id: r.job_id || null,
+      status: r.status as AutomationBatchItemStatus,
+      youtube_video_id: r.youtube_video_id || null,
+      drive_file_id: r.drive_file_id || null,
+      error_details: r.error_details || null,
+      started_at: r.started_at || null,
+      completed_at: r.completed_at || null,
+      created_at: r.created_at,
+      updated_at: r.updated_at,
+    };
+  }
+
+  static async createAutomationBatch(data: {
+    batch_id?: string;
+    profile_id: string;
+    account_username: string;
+    target_count?: number;
+    next_execution_at?: string | null;
+  }): Promise<AutomationBatch> {
+    const batchId = data.batch_id || `batch-${crypto.randomUUID()}`;
+    const now = new Date().toISOString();
+    const batch: AutomationBatch = {
+      batch_id: batchId,
+      profile_id: data.profile_id,
+      account_username: data.account_username,
+      target_count: data.target_count ?? 5,
+      completed_count: 0,
+      current_reel_shortcode: null,
+      batch_status: 'PENDING',
+      next_execution_at: data.next_execution_at !== undefined ? data.next_execution_at : now,
+      last_error: null,
+      execution_lock_token: null,
+      execution_lock_expires_at: null,
+      created_at: now,
+      updated_at: now,
+    };
+
+    const d1 = getD1Database();
+    if (d1) {
+      await d1
+        .prepare(`
+          INSERT INTO automation_batches (
+            batch_id, profile_id, account_username, target_count, completed_count,
+            current_reel_shortcode, batch_status, next_execution_at, last_error,
+            execution_lock_token, execution_lock_expires_at, created_at, updated_at
+          ) VALUES (?, ?, ?, ?, 0, NULL, 'PENDING', ?, NULL, NULL, NULL, ?, ?)
+        `)
+        .bind(
+          batch.batch_id,
+          batch.profile_id,
+          batch.account_username,
+          batch.target_count,
+          batch.next_execution_at,
+          now,
+          now
+        )
+        .run();
+    } else {
+      store.automationBatches.unshift(batch);
+    }
+
+    return batch;
+  }
+
+  static async getAutomationBatch(batchId: string): Promise<AutomationBatch | null> {
+    const d1 = getD1Database();
+    if (d1) {
+      const r = await d1
+        .prepare('SELECT * FROM automation_batches WHERE batch_id = ? LIMIT 1')
+        .bind(batchId)
+        .first<any>();
+      if (!r) return null;
+      return this.mapRowToAutomationBatch(r);
+    }
+    return store.automationBatches.find((b) => b.batch_id === batchId) || null;
+  }
+
+  static async getLatestAutomationBatch(): Promise<AutomationBatch | null> {
+    const d1 = getD1Database();
+    if (d1) {
+      const r = await d1
+        .prepare('SELECT * FROM automation_batches ORDER BY created_at DESC LIMIT 1')
+        .first<any>();
+      if (!r) return null;
+      return this.mapRowToAutomationBatch(r);
+    }
+    return store.automationBatches[0] || null;
+  }
+
+  static async updateAutomationBatch(
+    batchId: string,
+    updates: Partial<AutomationBatch>
+  ): Promise<AutomationBatch | null> {
+    const now = new Date().toISOString();
+    const d1 = getD1Database();
+    if (d1) {
+      const current = await this.getAutomationBatch(batchId);
+      if (!current) return null;
+
+      const updated = { ...current, ...updates, updated_at: now };
+      await d1
+        .prepare(`
+          UPDATE automation_batches SET
+            completed_count = ?,
+            current_reel_shortcode = ?,
+            batch_status = ?,
+            next_execution_at = ?,
+            last_error = ?,
+            execution_lock_token = ?,
+            execution_lock_expires_at = ?,
+            updated_at = ?
+          WHERE batch_id = ?
+        `)
+        .bind(
+          updated.completed_count,
+          updated.current_reel_shortcode,
+          updated.batch_status,
+          updated.next_execution_at,
+          updated.last_error,
+          updated.execution_lock_token,
+          updated.execution_lock_expires_at,
+          now,
+          batchId
+        )
+        .run();
+      return updated;
+    } else {
+      const b = store.automationBatches.find((x) => x.batch_id === batchId);
+      if (!b) return null;
+      Object.assign(b, updates, { updated_at: now });
+      return { ...b };
+    }
+  }
+
+  static async addAutomationBatchItems(
+    items: Array<{
+      id?: string;
+      batch_id: string;
+      position: number;
+      shortcode: string;
+      original_url: string;
+      caption?: string | null;
+      published_at?: string | null;
+    }>
+  ): Promise<AutomationBatchItem[]> {
+    if (items.length === 0) return [];
+    const now = new Date().toISOString();
+    const created: AutomationBatchItem[] = [];
+
+    const d1 = getD1Database();
+    for (const item of items) {
+      const batchItem: AutomationBatchItem = {
+        id: item.id || `item-${crypto.randomUUID()}`,
+        batch_id: item.batch_id,
+        position: item.position,
+        shortcode: item.shortcode,
+        original_url: item.original_url,
+        caption: item.caption || null,
+        published_at: item.published_at || null,
+        job_id: null,
+        status: 'PENDING',
+        youtube_video_id: null,
+        drive_file_id: null,
+        error_details: null,
+        started_at: null,
+        completed_at: null,
+        created_at: now,
+        updated_at: now,
+      };
+
+      if (d1) {
+        await d1
+          .prepare(`
+            INSERT INTO automation_batch_items (
+              id, batch_id, position, shortcode, original_url,
+              caption, published_at, job_id, status, youtube_video_id,
+              drive_file_id, error_details, started_at, completed_at,
+              created_at, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, NULL, 'PENDING', NULL, NULL, NULL, NULL, NULL, ?, ?)
+          `)
+          .bind(
+            batchItem.id,
+            batchItem.batch_id,
+            batchItem.position,
+            batchItem.shortcode,
+            batchItem.original_url,
+            batchItem.caption,
+            batchItem.published_at,
+            now,
+            now
+          )
+          .run();
+      } else {
+        store.automationBatchItems.push(batchItem);
+      }
+      created.push(batchItem);
+    }
+    return created;
+  }
+
+  static async getAutomationBatchItems(batchId: string): Promise<AutomationBatchItem[]> {
+    const d1 = getD1Database();
+    if (d1) {
+      const res = await d1
+        .prepare('SELECT * FROM automation_batch_items WHERE batch_id = ? ORDER BY position ASC')
+        .bind(batchId)
+        .all<any>();
+      return (res.results || []).map((r) => this.mapRowToAutomationBatchItem(r));
+    }
+    return store.automationBatchItems
+      .filter((i) => i.batch_id === batchId)
+      .sort((a, b) => a.position - b.position);
+  }
+
+  static async updateAutomationBatchItem(
+    itemId: string,
+    updates: Partial<AutomationBatchItem>
+  ): Promise<AutomationBatchItem | null> {
+    const now = new Date().toISOString();
+    const d1 = getD1Database();
+    if (d1) {
+      const res = await d1
+        .prepare('SELECT * FROM automation_batch_items WHERE id = ? LIMIT 1')
+        .bind(itemId)
+        .first<any>();
+      if (!res) return null;
+      const current = this.mapRowToAutomationBatchItem(res);
+      const updated = { ...current, ...updates, updated_at: now };
+
+      await d1
+        .prepare(`
+          UPDATE automation_batch_items SET
+            job_id = ?,
+            status = ?,
+            youtube_video_id = ?,
+            drive_file_id = ?,
+            error_details = ?,
+            started_at = ?,
+            completed_at = ?,
+            updated_at = ?
+          WHERE id = ?
+        `)
+        .bind(
+          updated.job_id,
+          updated.status,
+          updated.youtube_video_id,
+          updated.drive_file_id,
+          updated.error_details,
+          updated.started_at,
+          updated.completed_at,
+          now,
+          itemId
+        )
+        .run();
+      return updated;
+    } else {
+      const item = store.automationBatchItems.find((i) => i.id === itemId);
+      if (!item) return null;
+      Object.assign(item, updates, { updated_at: now });
+      return { ...item };
+    }
+  }
+
+  static async acquireAutomationBatchLock(
+    batchId: string,
+    lockDurationMs: number = 60_000
+  ): Promise<{ acquired: boolean; token?: string }> {
+    const token = crypto.randomUUID();
+    const now = Date.now();
+    const expiresAt = now + lockDurationMs;
+    const nowIso = new Date().toISOString();
+
+    const d1 = getD1Database();
+    if (d1) {
+      const res = await d1
+        .prepare(`
+          UPDATE automation_batches
+          SET execution_lock_token = ?,
+              execution_lock_expires_at = ?,
+              updated_at = ?
+          WHERE batch_id = ?
+            AND (
+              execution_lock_token IS NULL
+              OR execution_lock_expires_at IS NULL
+              OR execution_lock_expires_at < ?
+            )
+        `)
+        .bind(token, expiresAt, nowIso, batchId, now)
+        .run();
+
+      const changed = res.meta?.changes ?? 0;
+      if (changed > 0) {
+        return { acquired: true, token };
+      }
+      return { acquired: false };
+    } else {
+      const batch = store.automationBatches.find((b) => b.batch_id === batchId);
+      if (!batch) return { acquired: false };
+
+      const isLocked =
+        batch.execution_lock_token !== null &&
+        batch.execution_lock_expires_at !== null &&
+        batch.execution_lock_expires_at >= now;
+
+      if (isLocked) {
+        return { acquired: false };
+      }
+
+      batch.execution_lock_token = token;
+      batch.execution_lock_expires_at = expiresAt;
+      batch.updated_at = nowIso;
+      return { acquired: true, token };
+    }
+  }
+
+  static async releaseAutomationBatchLock(
+    batchId: string,
+    token: string
+  ): Promise<boolean> {
+    const nowIso = new Date().toISOString();
+    const d1 = getD1Database();
+    if (d1) {
+      const res = await d1
+        .prepare(`
+          UPDATE automation_batches
+          SET execution_lock_token = NULL,
+              execution_lock_expires_at = NULL,
+              updated_at = ?
+          WHERE batch_id = ? AND execution_lock_token = ?
+        `)
+        .bind(nowIso, batchId, token)
+        .run();
+      return (res.meta?.changes ?? 0) > 0;
+    } else {
+      const batch = store.automationBatches.find((b) => b.batch_id === batchId);
+      if (!batch) return false;
+      if (batch.execution_lock_token === token) {
+        batch.execution_lock_token = null;
+        batch.execution_lock_expires_at = null;
+        batch.updated_at = nowIso;
+        return true;
+      }
+      return false;
     }
   }
 }
