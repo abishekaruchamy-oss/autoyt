@@ -539,7 +539,11 @@ export class ExternalCloudResolverProvider implements IMediaProvider {
 
   private getEndpoint(): { url: string; token?: string } | null {
     const rawUrl = process.env.MEDIA_RESOLVER_URL?.trim();
-    if (!rawUrl || !rawUrl.startsWith('https://')) return null;
+    if (!rawUrl) return null;
+    const isLocalDev =
+      process.env.NODE_ENV !== 'production' &&
+      (rawUrl.startsWith('http://localhost') || rawUrl.startsWith('http://127.0.0.1'));
+    if (!rawUrl.startsWith('https://') && !isLocalDev) return null;
     const token = process.env.MEDIA_RESOLVER_TOKEN?.trim();
     return { url: rawUrl.replace(/\/+$/, ''), token };
   }

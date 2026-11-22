@@ -46,7 +46,8 @@
     "test:rc5": "tsx tests/rc5-zackdfilms-and-pipeline-validation.test.ts",
     "test:master": "tsx tests/master-pipeline-and-manifest-validation.test.ts",
     "test:flexible": "tsx tests/flexible-ingestion-and-source-fallback.test.ts",
-    "test:extractor": "tsx tests/instadl-extraction-optimization.test.ts"
+    "test:extractor": "tsx tests/instadl-extraction-optimization.test.ts",
+    "test:e2e-microservice": "tsx tests/e2e-microservice-pipeline.test.ts"
   },
   "dependencies": {
     "lucide-react": "^1.70.0",
