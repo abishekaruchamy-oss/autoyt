@@ -32,6 +32,9 @@ interface IntegrationsPanelProps {
   readiness?: ExecutionReadiness;
   isProduction?: boolean;
   accountsCount: number;
+  databaseBinding?: string;
+  cronSchedule?: string;
+  isPassive?: boolean;
   oauthBanner?: OAuthBannerFeedback | null;
   onDismissOAuthBanner?: () => void;
   onUpdate: () => void;
@@ -43,6 +46,9 @@ export function IntegrationsPanel({
   readiness,
   isProduction = false,
   accountsCount,
+  databaseBinding,
+  cronSchedule,
+  isPassive,
   oauthBanner,
   onDismissOAuthBanner,
   onUpdate,
@@ -491,11 +497,15 @@ export function IntegrationsPanel({
             <div className="space-y-2.5 bg-zinc-950/60 p-4 rounded-2xl border border-zinc-800/80 text-xs">
               <div className="flex justify-between gap-2">
                 <span className="text-zinc-400">Cron Schedule:</span>
-                <span className="font-mono text-zinc-300">*/30 * * * * (Every 30m)</span>
+                <span className="font-mono text-zinc-300">
+                  {cronSchedule || (isPassive ? '0 triggers (Disabled / Passive Staging)' : (isProduction ? '*/30 * * * * (Every 30m)' : '0 triggers (Disabled)'))}
+                </span>
               </div>
               <div className="flex justify-between gap-2">
                 <span className="text-zinc-400">Database Binding:</span>
-                <span className="font-mono text-zinc-300">DB (autoshorts-db)</span>
+                <span className="font-mono text-zinc-300">
+                  {databaseBinding || (isProduction ? 'DB (autoshorts-db)' : 'DB (autoshorts-db-staging)')}
+                </span>
               </div>
               <div className="flex justify-between gap-2">
                 <span className="text-zinc-400">Concurrency Lock:</span>

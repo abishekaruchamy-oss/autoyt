@@ -17,6 +17,9 @@ function SettingsContent() {
   const [automation, setAutomation] = useState<AutomationSettings | null>(null);
   const [readiness, setReadiness] = useState<ExecutionReadiness | null>(null);
   const [isProduction, setIsProduction] = useState(false);
+  const [databaseBinding, setDatabaseBinding] = useState<string | undefined>(undefined);
+  const [cronSchedule, setCronSchedule] = useState<string | undefined>(undefined);
+  const [isPassive, setIsPassive] = useState<boolean | undefined>(undefined);
   const [accountsCount, setAccountsCount] = useState<number>(0);
   const [loading, setLoading] = useState(true);
   const [retrying, setRetrying] = useState(false);
@@ -42,6 +45,10 @@ function SettingsContent() {
       readiness?: ExecutionReadiness;
       is_production?: boolean;
       accounts_count?: number;
+      database_binding?: string;
+      cron_schedule?: string;
+      is_passive?: boolean;
+      environment?: string;
       error?: string;
     }>('/api/settings');
 
@@ -72,6 +79,9 @@ function SettingsContent() {
         setAutomation(data.automation);
         setReadiness(data.readiness || null);
         setIsProduction(Boolean(data.is_production));
+        setDatabaseBinding(data.database_binding);
+        setCronSchedule(data.cron_schedule);
+        setIsPassive(data.is_passive);
         setAccountsCount(data.accounts_count ?? 0);
       } else {
         setLoadError(data.error || 'Failed to load integration settings.');
@@ -94,6 +104,9 @@ function SettingsContent() {
           setAutomation(data.automation);
           setReadiness(data.readiness || null);
           setIsProduction(Boolean(data.is_production));
+          setDatabaseBinding(data.database_binding);
+          setCronSchedule(data.cron_schedule);
+          setIsPassive(data.is_passive);
           setAccountsCount(data.accounts_count ?? 0);
         } else {
           setLoadError(data.error || 'Failed to load integration settings.');
@@ -167,6 +180,9 @@ function SettingsContent() {
         readiness={readiness || undefined}
         isProduction={isProduction}
         accountsCount={accountsCount}
+        databaseBinding={databaseBinding}
+        cronSchedule={cronSchedule}
+        isPassive={isPassive}
         oauthBanner={activeOAuthBanner}
         onDismissOAuthBanner={handleDismissOAuthBanner}
         onUpdate={fetchData}

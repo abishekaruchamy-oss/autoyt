@@ -61,61 +61,6 @@ async function performPublicHttpsGet(
     ...(extraHeaders || {}),
   };
 
-  // In Node.js, node:https HTTP/1.1 avoids undici auto-injected headers that trigger empty HTML shells
-  if (!isCloudflareWorkerRuntime()) {
-    try {
-      const httpsModule = await import('node:https');
-      return await new Promise<PublicHttpResponse>((resolve, reject) => {
-        const req = httpsModule.get(targetUrl, { headers, timeout: timeoutMs }, (res) => {
-          const status = res.statusCode || 0;
-          const location = res.headers.location;
-          if (status >= 300 && status < 400 && location) {
-            res.resume();
-            const nextUrl = new URL(location, targetUrl).toString();
-            resolve({
-              status,
-              url: nextUrl,
-              setCookies: Array.isArray(res.headers['set-cookie']) ? res.headers['set-cookie'] : [],
-              body: '',
-            });
-            return;
-          }
-
-          const chunks: Buffer[] = [];
-          res.on('data', (chunk: Buffer | string) => {
-            chunks.push(typeof chunk === 'string' ? Buffer.from(chunk) : chunk);
-          });
-          res.on('end', () => {
-            const rawCookies = res.headers['set-cookie'];
-            const retryAfterHeader = Array.isArray(res.headers['retry-after'])
-              ? res.headers['retry-after'][0]
-              : res.headers['retry-after'];
-            resolve({
-              status,
-              url: targetUrl,
-              setCookies: Array.isArray(rawCookies) ? rawCookies : [],
-              body: Buffer.concat(chunks).toString('utf8'),
-              retryAfterSeconds: parseRetryAfterHeader(retryAfterHeader),
-            });
-          });
-        });
-
-        if (externalSignal) {
-          externalSignal.addEventListener('abort', () => {
-            req.destroy(new Error('[ABORT] Dispatch lock expired or cancelled in-flight'));
-          });
-        }
-
-        req.on('timeout', () => {
-          req.destroy(new Error(`HTTPS request timed out after ${timeoutMs}ms`));
-        });
-        req.on('error', reject);
-      });
-    } catch {
-      // Fall through to native fetch()
-    }
-  }
-
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
 

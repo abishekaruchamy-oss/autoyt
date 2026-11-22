@@ -21,6 +21,29 @@ export async function GET(request: NextRequest) {
       Repository.evaluateExecutionReadiness(),
     ]);
 
+    const isStaging =
+      process.env.ENVIRONMENT === 'staging' ||
+      process.env.PASSIVE_STAGING_MODE === 'true';
+
+    const isPassive =
+      isStaging ||
+      process.env.DISABLE_SCHEDULED_POLLING === 'true' ||
+      process.env.POLLING_INTERVAL_MINUTES === '0';
+
+    const environmentName =
+      process.env.ENVIRONMENT ||
+      (process.env.NODE_ENV === 'production' ? 'production' : 'development');
+
+    const databaseBinding = isStaging
+      ? 'DB (autoshorts-db-staging)'
+      : Repository.isD1Active()
+      ? 'DB (autoshorts-db)'
+      : 'Local SQLite / In-Memory';
+
+    const cronSchedule = isPassive
+      ? '0 triggers (Disabled / Passive Staging)'
+      : '*/30 * * * * (Every 30m)';
+
     return NextResponse.json(
       {
         success: true,
@@ -29,6 +52,10 @@ export async function GET(request: NextRequest) {
         readiness,
         is_production: process.env.NODE_ENV === 'production',
         accounts_count: accounts.length,
+        environment: environmentName,
+        database_binding: databaseBinding,
+        cron_schedule: cronSchedule,
+        is_passive: isPassive,
       },
       { headers: NO_STORE_HEADERS }
     );

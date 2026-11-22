@@ -45,6 +45,7 @@ import {
 } from './mockData';
 import {
   normalizeProfileUrl,
+  validateInstagramDestinationUrl,
   StandardPublicWebAdapter,
 } from '../monitoring/adapter';
 import crypto from 'node:crypto';
@@ -308,6 +309,13 @@ export class Repository {
     inputUrl: string,
     displayName?: string
   ): Promise<MonitoredProfile> {
+    if (inputUrl && (inputUrl.includes('://') || inputUrl.startsWith('http:') || inputUrl.startsWith('https:'))) {
+      const destCheck = validateInstagramDestinationUrl(inputUrl);
+      if (!destCheck.isValid) {
+        throw new Error(destCheck.error || 'Invalid destination URL. Only instagram.com domains are permitted.');
+      }
+    }
+
     const { username, cleanUrl } = normalizeProfileUrl(inputUrl);
 
     if (!username) {
@@ -327,17 +335,25 @@ export class Repository {
       const adapter = new StandardPublicWebAdapter();
       const checkResult = await adapter.checkProfile(cleanUrl);
 
+      if (checkResult.status === 'ERROR') {
+        throw new Error(checkResult.status_reason || `Failed to verify profile @${username} on Instagram.`);
+      }
+      if (checkResult.status === 'NOT_FOUND') {
+        throw new Error(checkResult.status_reason || `Profile @${username} not found on Instagram (HTTP 404).`);
+      }
+
       const countRow = await d1
         .prepare('SELECT COUNT(*) as cnt FROM monitored_profiles')
         .first<{ cnt: number }>();
       const isFirst = (countRow?.cnt || 0) === 0;
 
       const now = new Date().toISOString();
+      const resolvedDisplayName = displayName || checkResult.display_name || `@${username}`;
       const newProfile: MonitoredProfile = {
         id: `prof-${crypto.randomUUID()}`,
         profile_url: cleanUrl,
         username,
-        display_name: displayName || `@${username}`,
+        display_name: resolvedDisplayName,
         avatar_url:
           checkResult.avatar_url ||
           'https://images.unsplash.com/photo-1618005182384-a83a8bd57fbe?w=150',
@@ -401,12 +417,20 @@ export class Repository {
     const adapter = new StandardPublicWebAdapter();
     const checkResult = await adapter.checkProfile(cleanUrl);
 
+    if (checkResult.status === 'ERROR') {
+      throw new Error(checkResult.status_reason || `Failed to verify profile @${username} on Instagram.`);
+    }
+    if (checkResult.status === 'NOT_FOUND') {
+      throw new Error(checkResult.status_reason || `Profile @${username} not found on Instagram (HTTP 404).`);
+    }
+
     const now = new Date().toISOString();
+    const resolvedDisplayName = displayName || checkResult.display_name || `@${username}`;
     const newProfile: MonitoredProfile = {
       id: `prof-${crypto.randomUUID()}`,
       profile_url: cleanUrl,
       username,
-      display_name: displayName || `@${username}`,
+      display_name: resolvedDisplayName,
       avatar_url:
         checkResult.avatar_url ||
         'https://images.unsplash.com/photo-1618005182384-a83a8bd57fbe?w=150',
