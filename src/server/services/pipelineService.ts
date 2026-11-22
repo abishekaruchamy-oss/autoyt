@@ -261,6 +261,13 @@ export class PipelineService {
           }
 
           if (reel.video_source_url && driveToken && youtubeToken) {
+            const isStaging =
+              process.env.ENVIRONMENT === 'staging' ||
+              process.env.PASSIVE_STAGING_MODE === 'true';
+            const targetVisibility = isStaging
+              ? 'private'
+              : (automation.default_visibility || 'private');
+
             try {
               await this.executeJobUpload(
                 job.id,
@@ -269,7 +276,7 @@ export class PipelineService {
                 driveToken,
                 youtubeToken,
                 automation.drive_folder_name,
-                automation.default_visibility || 'public'
+                targetVisibility
               );
               uploadsThisRun += 1;
               result.jobsSucceeded += 1;
@@ -384,6 +391,11 @@ export class PipelineService {
     const driveStreamUrl = GoogleDriveService.getMediaDownloadUrl(driveResult.fileId);
     const driveHeaders = GoogleDriveService.getAuthHeaders(driveToken);
 
+    const isStagingEnv =
+      process.env.ENVIRONMENT === 'staging' ||
+      process.env.PASSIVE_STAGING_MODE === 'true';
+    const effectiveVisibility = isStagingEnv ? 'private' : (defaultVisibility || 'private');
+
     try {
       const ytResult = await YouTubeService.streamVideoToYouTube(
         driveStreamUrl,
@@ -393,7 +405,7 @@ export class PipelineService {
           tags: generatedMeta.tags,
           caption: generatedMeta.title,
           username,
-          privacyStatus: defaultVisibility,
+          privacyStatus: effectiveVisibility,
         },
         youtubeToken,
         {

@@ -38,6 +38,22 @@ export async function POST(request: NextRequest) {
 
   try {
     const body = (await request.json()) as Partial<AutomationSettings>;
+
+    const isStaging =
+      process.env.ENVIRONMENT === 'staging' ||
+      process.env.PASSIVE_STAGING_MODE === 'true';
+
+    if (isStaging && body.default_visibility && body.default_visibility !== 'private') {
+      return NextResponse.json(
+        {
+          success: false,
+          error:
+            'Staging environment strictly requires default_visibility to be "private". Public or unlisted publishing is prohibited.',
+        },
+        { status: 400, headers: NO_STORE_HEADERS }
+      );
+    }
+
     const updated = await Repository.updateAutomationSettings(body);
     const readiness = await Repository.evaluateExecutionReadiness();
     return NextResponse.json(

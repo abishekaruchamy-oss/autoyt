@@ -42,7 +42,8 @@
         "PASSIVE_STAGING_MODE": "true",
         "DISABLE_SCHEDULED_POLLING": "true",
         "DISABLE_AUTOMATIC_BACKFILL": "true",
-        "DISABLE_AUTOMATIC_UPLOADS": "true"
+        "DISABLE_AUTOMATIC_UPLOADS": "true",
+        "STAGING_DIAGNOSTIC_KEY": "autoshorts-staging-diagnostic-token-2026"
       },
       "d1_databases": [
         {

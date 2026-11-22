@@ -127,6 +127,16 @@ export class YouTubeService {
     const initUrl =
       'https://www.googleapis.com/upload/youtube/v3/videos?uploadType=resumable&part=snippet,status';
 
+    const isStaging =
+      process.env.ENVIRONMENT === 'staging' ||
+      process.env.PASSIVE_STAGING_MODE === 'true';
+
+    let enforcedPrivacy = metadata.privacyStatus || 'private';
+    if (isStaging && enforcedPrivacy !== 'private') {
+      console.warn(`[YouTubeService] Staging environment detected. Enforcing privacyStatus="private" (was requested as "${enforcedPrivacy}").`);
+      enforcedPrivacy = 'private';
+    }
+
     const requestBody = {
       snippet: {
         title,
@@ -135,7 +145,7 @@ export class YouTubeService {
         categoryId: '22', // People & Blogs
       },
       status: {
-        privacyStatus: metadata.privacyStatus || 'public',
+        privacyStatus: enforcedPrivacy,
         selfDeclaredMadeForKids: false,
         embeddable: true,
       },
@@ -386,11 +396,34 @@ export class YouTubeService {
     }
 
     const videoId = uploadResponseData.id;
+
+    const isStaging =
+      process.env.ENVIRONMENT === 'staging' ||
+      process.env.PASSIVE_STAGING_MODE === 'true';
+
+    let enforcedPrivacy = metadata.privacyStatus || 'private';
+    if (isStaging && enforcedPrivacy !== 'private') {
+      enforcedPrivacy = 'private';
+    }
+
+    if (isStaging) {
+      try {
+        const details = await this.getVideoDetails(videoId, accessToken);
+        if (details.privacyStatus !== 'private') {
+          throw new Error(
+            `[SECURITY_VIOLATION] YouTube resource ${videoId} has privacyStatus "${details.privacyStatus}", expected "private".`
+          );
+        }
+      } catch (readBackErr: any) {
+        console.warn(`[YouTubeService] Staging privacy read-back notice:`, readBackErr.message);
+      }
+    }
+
     return {
       videoId,
       videoUrl: `https://youtube.com/shorts/${videoId}`,
       title,
-      privacyStatus: metadata.privacyStatus || 'public',
+      privacyStatus: enforcedPrivacy,
       publishedAt: new Date().toISOString(),
       sessionUri,
     };

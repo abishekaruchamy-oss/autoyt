@@ -39,7 +39,7 @@ export function AutomationSettingsForm({
   const [activeAccountId, setActiveAccountId] = useState(automation.active_account_id || '');
   const [interval, setInterval] = useState(automation.polling_interval_minutes);
   const [maxUploads, setMaxUploads] = useState(automation.max_uploads_per_day);
-  const [visibility, setVisibility] = useState<PublishingVisibility>(automation.default_visibility);
+  const [visibility, setVisibility] = useState<PublishingVisibility>(automation.default_visibility || 'private');
   const [folderName, setFolderName] = useState(automation.drive_folder_name);
   const [saving, setSaving] = useState(false);
   const [syncing, setSyncing] = useState(false);
@@ -248,9 +248,9 @@ export function AutomationSettingsForm({
             onChange={(e) => setVisibility(e.target.value as PublishingVisibility)}
             className="w-full bg-zinc-950 border border-zinc-800 rounded-xl px-4 py-3 text-xs text-white focus:outline-none focus:border-rose-500"
           >
-            <option value="public">Public (Immediate Live Shorts)</option>
+            <option value="private">Private (Restricted - Recommended & Staging Enforced)</option>
             <option value="unlisted">Unlisted (Review before public)</option>
-            <option value="private">Private (Restricted)</option>
+            <option value="public">Public (Immediate Live Shorts)</option>
           </select>
           <span className="text-[11px] text-zinc-400 block">
             Privacy state assigned to new YouTube Shorts when uploaded.
