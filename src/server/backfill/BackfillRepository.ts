@@ -27,6 +27,8 @@ import {
   DiscoveredReelCandidate,
   BackfillDashboardSummary,
   BackfillQueueType,
+  IngestionSourceType,
+  IngestionProvenanceKind,
 } from '@/types/backfill';
 
 function getIsoDate(date: Date = new Date()): string {
@@ -125,6 +127,8 @@ export class BackfillRepository {
     authorizedBy?: string;
     discoveryStatus?: 'PENDING' | 'IN_PROGRESS' | 'DISCOVERED' | 'LOGIN_GATED' | 'RATE_LIMITED' | 'FAILED';
     discoveryProvider?: string;
+    selectedSource?: IngestionSourceType;
+    sourceDiagnostics?: string;
   }): Promise<BackfillProfile> {
     const d1 = this.getDb();
     const existing = await this.getProfileByUrl(payload.profileUrl);
@@ -139,6 +143,8 @@ export class BackfillRepository {
               authorization_text = ?, authorized_by = ?, authorized_at = ?,
               discovery_status = COALESCE(?, discovery_status),
               discovery_provider = COALESCE(?, discovery_provider),
+              selected_source = COALESCE(?, selected_source),
+              source_diagnostics = COALESCE(?, source_diagnostics),
               updated_at = ?
           WHERE id = ?
         `)
@@ -152,6 +158,8 @@ export class BackfillRepository {
           payload.authorizationStatus === 'AUTHORIZED' ? now : existing.authorized_at,
           payload.discoveryStatus || null,
           payload.discoveryProvider || null,
+          payload.selectedSource || null,
+          payload.sourceDiagnostics || null,
           now,
           existing.id
         )
@@ -166,9 +174,9 @@ export class BackfillRepository {
         INSERT INTO ig_backfill_profiles (
           id, profile_url, username, display_name, avatar_url,
           authorization_status, authorization_text, authorized_by, authorized_at,
-          discovery_status, discovery_provider, is_active, is_paused,
+          discovery_status, discovery_provider, selected_source, source_diagnostics, is_active, is_paused,
           total_reels_discovered, created_at, updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, 0, 0, ?, ?)
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, 0, 0, ?, ?)
       `)
       .bind(
         id,
@@ -182,6 +190,8 @@ export class BackfillRepository {
         payload.authorizationStatus === 'AUTHORIZED' ? now : null,
         payload.discoveryStatus || 'PENDING',
         payload.discoveryProvider || null,
+        payload.selectedSource || null,
+        payload.sourceDiagnostics || null,
         now,
         now
       )
@@ -210,9 +220,11 @@ export class BackfillRepository {
       .prepare(`
         UPDATE ig_backfill_profiles
         SET display_name = ?, avatar_url = ?, authorization_status = ?,
-            discovery_status = ?, discovery_provider = ?, is_active = ?,
-            is_paused = ?, total_reels_discovered = ?, last_discovered_at = ?,
-            last_error = ?, updated_at = ?
+            discovery_status = ?, discovery_provider = ?,
+            selected_source = COALESCE(?, selected_source),
+            source_diagnostics = COALESCE(?, source_diagnostics),
+            is_active = ?, is_paused = ?, total_reels_discovered = ?,
+            last_discovered_at = ?, last_error = ?, updated_at = ?
         WHERE id = ?
       `)
       .bind(
@@ -221,6 +233,8 @@ export class BackfillRepository {
         updates.authorization_status ?? existing.authorization_status,
         updates.discovery_status ?? existing.discovery_status,
         updates.discovery_provider ?? existing.discovery_provider,
+        updates.selected_source ?? null,
+        updates.source_diagnostics ?? null,
         updates.is_active !== undefined ? (updates.is_active ? 1 : 0) : (existing.is_active ? 1 : 0),
         updates.is_paused !== undefined ? (updates.is_paused ? 1 : 0) : (existing.is_paused ? 1 : 0),
         updates.total_reels_discovered ?? existing.total_reels_discovered,
@@ -303,9 +317,10 @@ export class BackfillRepository {
             INSERT INTO ig_backfill_reels (
               id, profile_id, shortcode, canonical_url, caption, published_at,
               published_at_iso, thumbnail_url, duration_seconds, discovery_provider,
+              source_type, provenance_kind, sha256_checksum,
               queue_type, historical_position, processing_status, authorization_status,
               media_source_url, created_at, updated_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'HISTORICAL', ?, 'PENDING', ?, ?, ?, ?)
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'HISTORICAL', ?, 'PENDING', ?, ?, ?, ?)
           `)
           .bind(
             id,
@@ -318,6 +333,9 @@ export class BackfillRepository {
             item.thumbnailUrl || null,
             item.durationSeconds || null,
             provider,
+            item.sourceType || 'PUBLIC_PROFILE',
+            item.provenanceKind || 'GENUINE_INSTAGRAM_DISCOVERY',
+            item.sha256Checksum || null,
             currentPos,
             profile.authorization_status,
             item.mediaUrl || null,
@@ -360,9 +378,10 @@ export class BackfillRepository {
             INSERT INTO ig_backfill_reels (
               id, profile_id, shortcode, canonical_url, caption, published_at,
               published_at_iso, thumbnail_url, duration_seconds, discovery_provider,
+              source_type, provenance_kind, sha256_checksum,
               queue_type, historical_position, processing_status, authorization_status,
               media_source_url, created_at, updated_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'NEW_ARRIVAL', NULL, 'PENDING', ?, ?, ?, ?)
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'NEW_ARRIVAL', NULL, 'PENDING', ?, ?, ?, ?)
           `)
           .bind(
             id,
@@ -375,6 +394,9 @@ export class BackfillRepository {
             item.thumbnailUrl || null,
             item.durationSeconds || null,
             provider,
+            item.sourceType || 'PUBLIC_PROFILE',
+            item.provenanceKind || 'GENUINE_INSTAGRAM_DISCOVERY',
+            item.sha256Checksum || null,
             profile.authorization_status,
             item.mediaUrl || null,
             now,
@@ -1533,6 +1555,20 @@ export class BackfillRepository {
         successfullyUploadedCount: 0,
         failedReelsCount: 0,
         newArrivalsCount: 0,
+        provenanceBreakdown: {
+          genuineInstagramCount: 0,
+          ownerManifestCount: 0,
+          ownerMediaFilesCount: 0,
+          importedExportCount: 0,
+          syntheticFixtureCount: 0,
+          bySource: {
+            creatorOriginalMedia: 0,
+            googleDriveContent: 0,
+            instagramExport: 0,
+            creatorManifest: 0,
+            publicProfile: 0,
+          },
+        },
       };
     }
 
@@ -1621,6 +1657,44 @@ export class BackfillRepository {
       successfullyUploadedCount: Number(counts?.completed_count || 0),
       failedReelsCount: Number(counts?.failed_count || 0),
       newArrivalsCount: Number(counts?.new_arrivals_count || 0),
+      provenanceBreakdown: await this.getProvenanceBreakdown(profile.id),
+    };
+  }
+
+  private static async getProvenanceBreakdown(profileId: string) {
+    const d1 = this.getDb();
+    const provCounts = await d1
+      .prepare(`
+        SELECT
+          SUM(CASE WHEN provenance_kind = 'GENUINE_INSTAGRAM_DISCOVERY' THEN 1 ELSE 0 END) as genuine_ig,
+          SUM(CASE WHEN provenance_kind = 'OWNER_MANIFEST_ENTRY' THEN 1 ELSE 0 END) as owner_manifest,
+          SUM(CASE WHEN provenance_kind = 'OWNER_MEDIA_FILE' THEN 1 ELSE 0 END) as owner_media,
+          SUM(CASE WHEN provenance_kind = 'IMPORTED_EXPORT_ENTRY' THEN 1 ELSE 0 END) as imported_export,
+          SUM(CASE WHEN provenance_kind = 'SYNTHETIC_TEST_FIXTURE' THEN 1 ELSE 0 END) as synthetic_fixture,
+          SUM(CASE WHEN source_type = 'CREATOR_ORIGINAL_MEDIA' THEN 1 ELSE 0 END) as src_creator_media,
+          SUM(CASE WHEN source_type = 'GOOGLE_DRIVE_CONTENT' THEN 1 ELSE 0 END) as src_google_drive,
+          SUM(CASE WHEN source_type = 'INSTAGRAM_EXPORT' THEN 1 ELSE 0 END) as src_export,
+          SUM(CASE WHEN source_type = 'CREATOR_MANIFEST' THEN 1 ELSE 0 END) as src_manifest,
+          SUM(CASE WHEN source_type = 'PUBLIC_PROFILE' THEN 1 ELSE 0 END) as src_public_profile
+        FROM ig_backfill_reels
+        WHERE profile_id = ?
+      `)
+      .bind(profileId)
+      .first<any>();
+
+    return {
+      genuineInstagramCount: Number(provCounts?.genuine_ig || 0),
+      ownerManifestCount: Number(provCounts?.owner_manifest || 0),
+      ownerMediaFilesCount: Number(provCounts?.owner_media || 0),
+      importedExportCount: Number(provCounts?.imported_export || 0),
+      syntheticFixtureCount: Number(provCounts?.synthetic_fixture || 0),
+      bySource: {
+        creatorOriginalMedia: Number(provCounts?.src_creator_media || 0),
+        googleDriveContent: Number(provCounts?.src_google_drive || 0),
+        instagramExport: Number(provCounts?.src_export || 0),
+        creatorManifest: Number(provCounts?.src_manifest || 0),
+        publicProfile: Number(provCounts?.src_public_profile || 0),
+      },
     };
   }
 
@@ -1672,6 +1746,8 @@ export class BackfillRepository {
       total_reels_discovered: Number(r.total_reels_discovered || 0),
       last_discovered_at: r.last_discovered_at,
       last_error: r.last_error,
+      selected_source: r.selected_source,
+      source_diagnostics: r.source_diagnostics,
       created_at: r.created_at,
       updated_at: r.updated_at,
     };
@@ -1701,6 +1777,9 @@ export class BackfillRepository {
       drive_file_id: r.drive_file_id,
       drive_file_url: r.drive_file_url,
       media_source_url: r.media_source_url,
+      source_type: r.source_type,
+      provenance_kind: r.provenance_kind,
+      sha256_checksum: r.sha256_checksum,
       last_error: r.last_error,
       lease_token: r.lease_token,
       lease_expires_at: r.lease_expires_at !== null ? Number(r.lease_expires_at) : null,

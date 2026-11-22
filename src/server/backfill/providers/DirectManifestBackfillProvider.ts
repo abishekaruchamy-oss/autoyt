@@ -11,6 +11,7 @@
 
 import { IBackfillDiscoveryProvider, BackfillDiscoveryResult, BackfillDiscoveryOptions } from './types';
 import { DiscoveredReelCandidate } from '@/types/backfill';
+import { isValidPublicMediaUrl } from '@/server/media/streamValidation';
 
 export class DirectManifestBackfillProvider implements IBackfillDiscoveryProvider {
   readonly providerName = 'DIRECT_MANIFEST';
@@ -24,8 +25,20 @@ export class DirectManifestBackfillProvider implements IBackfillDiscoveryProvide
       let items: DiscoveredReelCandidate[] = options?.candidates ? [...options.candidates] : [];
       let manifestRaw = options?.manifestJson;
 
-      // If a manifestUrl is provided and manifestJson is absent, fetch with bounded 8s timeout
+      // If a manifestUrl is provided and manifestJson is absent, fetch with bounded 8s timeout and SSRF check
       if (!items.length && !manifestRaw && options?.manifestUrl) {
+        const urlValidation = isValidPublicMediaUrl(options.manifestUrl);
+        if (!urlValidation.isValid) {
+          return {
+            success: false,
+            provider: this.providerName,
+            status: 'FAILED',
+            reels: [],
+            hasTraversedAllPages: false,
+            error: `Manifest URL rejected by SSRF guard: ${urlValidation.error || 'Disallowed host'}`,
+          };
+        }
+
         try {
           const resp = await fetch(options.manifestUrl, {
             signal: AbortSignal.timeout(8000),
@@ -55,7 +68,20 @@ export class DirectManifestBackfillProvider implements IBackfillDiscoveryProvide
       }
 
       if (!items.length && manifestRaw) {
-        const parsed = JSON.parse(manifestRaw);
+        let parsed: any;
+        try {
+          parsed = JSON.parse(manifestRaw);
+        } catch (jsonErr) {
+          return {
+            success: false,
+            provider: this.providerName,
+            status: 'FAILED',
+            reels: [],
+            hasTraversedAllPages: false,
+            error: `Manifest JSON parsing failed: ${(jsonErr as Error).message}`,
+          };
+        }
+
         const rawList = Array.isArray(parsed)
           ? parsed
           : (parsed.reels || parsed.candidates || parsed.items || parsed.media || []);
@@ -73,6 +99,18 @@ export class DirectManifestBackfillProvider implements IBackfillDiscoveryProvide
               }
 
               const sc = item.shortcode || item.id || item.code;
+              const directUrl =
+                item.mediaUrl ||
+                item.directVideoUrl ||
+                item.videoUrl ||
+                item.video_url ||
+                item.source_url;
+
+              const isSynthetic =
+                item.provenanceKind === 'SYNTHETIC_TEST_FIXTURE' ||
+                item.isSynthetic === true ||
+                Boolean(options?.isSynthetic);
+
               return {
                 shortcode: sc,
                 canonicalUrl:
@@ -81,12 +119,7 @@ export class DirectManifestBackfillProvider implements IBackfillDiscoveryProvide
                   (sc ? `https://www.instagram.com/reel/${sc}/` : ''),
                 publishedAt: pubMs,
                 caption: item.caption || item.title || item.text,
-                mediaUrl:
-                  item.mediaUrl ||
-                  item.directVideoUrl ||
-                  item.videoUrl ||
-                  item.video_url ||
-                  item.source_url,
+                mediaUrl: directUrl,
                 thumbnailUrl:
                   item.thumbnailUrl ||
                   item.thumbnail_url ||
@@ -97,10 +130,27 @@ export class DirectManifestBackfillProvider implements IBackfillDiscoveryProvide
                   item.duration_seconds ||
                   item.duration ||
                   item.video_duration,
+                mediaResolutionStatus: directUrl ? ('RESOLVED' as const) : ('SOURCE_REQUIRED' as const),
+                sourceType: 'CREATOR_MANIFEST' as const,
+                provenanceKind: isSynthetic ? ('SYNTHETIC_TEST_FIXTURE' as const) : ('OWNER_MANIFEST_ENTRY' as const),
+                sha256Checksum: item.sha256Checksum || item.sha256_checksum || item.checksum,
+                expectedSizeBytes: item.expectedSizeBytes || item.size_bytes || item.file_size,
               };
             })
             .filter((c: DiscoveredReelCandidate) => Boolean(c.shortcode));
         }
+      }
+
+      // If items came directly via options.candidates, enforce proper provenance tag
+      if (items.length > 0) {
+        items = items.map((c) => ({
+          ...c,
+          sourceType: c.sourceType || 'CREATOR_MANIFEST',
+          provenanceKind:
+            c.provenanceKind ||
+            (options?.isSynthetic ? 'SYNTHETIC_TEST_FIXTURE' : 'OWNER_MANIFEST_ENTRY'),
+          mediaResolutionStatus: c.mediaUrl ? ('RESOLVED' as const) : (c.mediaResolutionStatus || 'SOURCE_REQUIRED'),
+        }));
       }
 
       if (items.length === 0) {

@@ -254,6 +254,9 @@ export class PublicWebBackfillProvider implements IBackfillDiscoveryProvider {
                 caption: captionText,
                 thumbnailUrl: node.display_url || node.thumbnail_src,
                 durationSeconds: typeof node.video_duration === 'number' ? node.video_duration : undefined,
+                mediaResolutionStatus: 'SOURCE_REQUIRED',
+                sourceType: 'PUBLIC_PROFILE',
+                provenanceKind: 'GENUINE_INSTAGRAM_DISCOVERY',
               });
             }
           }

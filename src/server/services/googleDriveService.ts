@@ -441,4 +441,40 @@ export class GoogleDriveService {
       clearTimeout(timer);
     }
   }
+  /**
+   * Lists video files in an authorized Google Drive folder
+   */
+  static async listFolderVideos(
+    folderId: string,
+    accessToken: string
+  ): Promise<Array<DriveFileMetadata>> {
+    const cleanFolder = folderId.replace(/'/g, "\\'");
+    const query = `'${cleanFolder}' in parents and trashed = false and (mimeType contains 'video/' or name contains '.mp4')`;
+    const searchUrl = `https://www.googleapis.com/drive/v3/files?q=${encodeURIComponent(
+      query
+    )}&fields=files(id,name,size,mimeType,md5Checksum,webViewLink,webContentLink,trashed)&pageSize=100`;
+
+    const res = await fetch(searchUrl, {
+      headers: { Authorization: `Bearer ${accessToken}` },
+      signal: AbortSignal.timeout(8000),
+    });
+
+    if (!res.ok) {
+      const err = await res.text();
+      throw new Error(`Google Drive folder listing failed: ${err}`);
+    }
+
+    const data = (await res.json()) as { files?: Array<any> };
+    return (data.files || []).map((f) => ({
+      id: f.id,
+      name: f.name,
+      sizeBytes: f.size ? parseInt(f.size, 10) : 0,
+      mimeType: f.mimeType || 'video/mp4',
+      md5Checksum: f.md5Checksum,
+      webViewLink: f.webViewLink,
+      webContentLink: f.webContentLink,
+      trashed: Boolean(f.trashed),
+    }));
+  }
+
 }

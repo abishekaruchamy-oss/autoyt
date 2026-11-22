@@ -1,3 +1,4 @@
+import type { MediaResolutionStatus } from './index';
 /**
  * types/backfill.ts
  *
@@ -12,7 +13,10 @@ export type BackfillDiscoveryStatus =
   | 'DISCOVERED'
   | 'LOGIN_GATED'
   | 'RATE_LIMITED'
-  | 'FAILED';
+  | 'FAILED'
+  | 'SOURCE_REQUIRED'
+  | 'SOURCE_VALIDATION_FAILED'
+  | 'EXPORT_UNSUPPORTED';
 
 export type BackfillQueueType = 'HISTORICAL' | 'NEW_ARRIVAL' | 'RETRY';
 
@@ -29,6 +33,23 @@ export type BackfillCheckpointStatus = 'IDLE' | 'PROCESSING' | 'PAUSED' | 'COMPL
 export type BackfillRunStatus = 'RUNNING' | 'COMPLETED' | 'PAUSED_QUOTA' | 'FAILED';
 export type BackfillAttemptOutcome = 'SUCCESS' | 'FAILED' | 'UNCERTAIN_RECONCILED' | 'ABORTED';
 export type BackfillProviderStatus = 'HEALTHY' | 'DEGRADED' | 'DOWN' | 'UNCONFIGURED';
+
+export type IngestionSourceType =
+  | 'CREATOR_ORIGINAL_MEDIA' // Source A: Direct owner video file or approved source asset
+  | 'GOOGLE_DRIVE_CONTENT'   // Source B: Authorized Google Drive video or folder
+  | 'INSTAGRAM_EXPORT'       // Source C: Creator-authorized Instagram ZIP/JSON export
+  | 'CREATOR_MANIFEST'       // Source D: Creator-authorized structured manifest
+  | 'PUBLIC_PROFILE'         // Source E: Public profile web discovery
+  | 'PUBLIC_PROFILE_WEB'     // Source E alias: Anonymous public web diagnostic
+  | 'SYNTHETIC_TEST_FIXTURE';// Explicitly isolated test fixtures
+
+export type IngestionProvenanceKind =
+  | 'GENUINE_INSTAGRAM_DISCOVERY'
+  | 'OWNER_MANIFEST_ENTRY'
+  | 'OWNER_MEDIA_FILE'
+  | 'IMPORTED_EXPORT_ENTRY'
+  | 'SYNTHETIC_TEST_FIXTURE';
+
 
 export interface BackfillProfile {
   id: string;
@@ -47,6 +68,8 @@ export interface BackfillProfile {
   total_reels_discovered: number;
   last_discovered_at: string | null;
   last_error: string | null;
+  selected_source?: IngestionSourceType | null;
+  source_diagnostics?: string | null;
   youtube_channel_id?: string | null;
   created_at: string;
   updated_at: string;
@@ -75,6 +98,9 @@ export interface BackfillReel {
   drive_file_id: string | null;
   drive_file_url: string | null;
   media_source_url: string | null;
+  source_type?: IngestionSourceType | null;
+  provenance_kind?: IngestionProvenanceKind | null;
+  sha256_checksum?: string | null;
   last_error: string | null;
   lease_token: string | null;
   lease_expires_at: number | null;
@@ -154,7 +180,17 @@ export interface DiscoveredReelCandidate {
   caption?: string;
   thumbnailUrl?: string;
   mediaUrl?: string;
+  directVideoUrl?: string;
   durationSeconds?: number;
+  mediaResolutionStatus?: MediaResolutionStatus;
+  sourceType?: IngestionSourceType;
+  sourceProvider?: string;
+  provenanceKind?: IngestionProvenanceKind;
+  ownerIdentity?: string;
+  sha256Checksum?: string;
+  expectedSizeBytes?: number;
+  driveFileId?: string;
+  isSynthetic?: boolean;
 }
 
 export interface BackfillProfileSubmissionPayload {
@@ -166,6 +202,19 @@ export interface BackfillProfileSubmissionPayload {
   manifestJson?: string;
   manifestUrl?: string;
   candidates?: DiscoveredReelCandidate[];
+  directVideoUrl?: string;
+  driveFolderId?: string;
+  driveFileIds?: string[];
+  exportJson?: string;
+  exportUrl?: string;
+  sourceSelectionStrategy?:
+    | 'AUTO'
+    | 'AUTOMATIC_FALLBACK'
+    | 'CREATOR_ORIGINAL_MEDIA'
+    | 'GOOGLE_DRIVE_CONTENT'
+    | 'INSTAGRAM_EXPORT'
+    | 'CREATOR_MANIFEST'
+    | 'PUBLIC_PROFILE';
 }
 
 export interface BackfillDashboardSummary {
@@ -197,4 +246,18 @@ export interface BackfillDashboardSummary {
   successfullyUploadedCount?: number;
   failedReelsCount?: number;
   newArrivalsCount?: number;
+  provenanceBreakdown?: {
+    genuineInstagramCount: number;
+    ownerManifestCount: number;
+    ownerMediaFilesCount: number;
+    importedExportCount: number;
+    syntheticFixtureCount: number;
+    bySource: {
+      creatorOriginalMedia: number;
+      googleDriveContent: number;
+      instagramExport: number;
+      creatorManifest: number;
+      publicProfile: number;
+    };
+  };
 }

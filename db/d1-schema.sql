@@ -260,6 +260,8 @@ CREATE TABLE IF NOT EXISTS ig_backfill_profiles (
     total_reels_discovered INTEGER NOT NULL DEFAULT 0,
     last_discovered_at TEXT,
     last_error TEXT,
+    selected_source TEXT,
+    source_diagnostics TEXT,
     created_at TEXT NOT NULL DEFAULT (datetime('now')),
     updated_at TEXT NOT NULL DEFAULT (datetime('now'))
 );
@@ -290,6 +292,9 @@ CREATE TABLE IF NOT EXISTS ig_backfill_reels (
     drive_file_id TEXT,
     drive_file_url TEXT,
     media_source_url TEXT,
+    source_type TEXT DEFAULT 'UNKNOWN',
+    provenance_kind TEXT DEFAULT 'UNKNOWN',
+    sha256_checksum TEXT,
     last_error TEXT,
     lease_token TEXT,
     lease_expires_at INTEGER,

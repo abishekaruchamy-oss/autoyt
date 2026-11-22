@@ -454,6 +454,7 @@ export interface BulkQueueStatusResponse {
  */
 export type MediaResolutionStatus =
   | 'MEDIA_AVAILABLE'
+  | 'RESOLVED'
   | 'WAITING_FOR_AUTHORIZED_MEDIA'
   | 'AGE_RESTRICTED'
   | 'LOGIN_GATED'
@@ -465,6 +466,11 @@ export type MediaResolutionStatus =
   | 'INVALID_MEDIA'
   | 'UNSUPPORTED_FORMAT'
   | 'PROVIDER_UNAVAILABLE'
+  | 'RIGHTS_UNCONFIRMED'
+  | 'SOURCE_REQUIRED'
+  | 'SOURCE_EXPIRED'
+  | 'EXPORT_UNSUPPORTED'
+  | 'SOURCE_VALIDATION_FAILED'
   | 'ERROR';
 
 // Persistent Instagram Profile Backfill Engine Types

@@ -17,6 +17,12 @@ export async function POST(request: NextRequest) {
       manifestJson,
       manifestUrl,
       candidates,
+      directVideoUrl,
+      driveFolderId,
+      driveFileIds,
+      exportJson,
+      exportUrl,
+      sourceSelectionStrategy,
     } = body;
 
     if (!profileUrl || typeof profileUrl !== 'string') {
@@ -34,6 +40,12 @@ export async function POST(request: NextRequest) {
       manifestJson,
       manifestUrl,
       candidates,
+      directVideoUrl,
+      driveFolderId,
+      driveFileIds,
+      exportJson,
+      exportUrl,
+      sourceSelectionStrategy,
     });
 
     if (!result.success) {

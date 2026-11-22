@@ -38,6 +38,11 @@ export default function BackfillDashboardPage() {
   const [confirmedRights, setConfirmedRights] = useState(false);
   const [manifestJson, setManifestJson] = useState('');
   const [manifestUrl, setManifestUrl] = useState('');
+  const [directVideoUrl, setDirectVideoUrl] = useState('');
+  const [driveFolderId, setDriveFolderId] = useState('');
+  const [exportJson, setExportJson] = useState('');
+  const [exportUrl, setExportUrl] = useState('');
+  const [activeSourceTab, setActiveSourceTab] = useState<'auto' | 'media' | 'drive' | 'export' | 'manifest' | 'web'>('auto');
   const [showManifestInput, setShowManifestInput] = useState(false);
   const [submitting, setSubmitting] = useState(false);
   const [processingBatch, setProcessingBatch] = useState(false);
@@ -110,8 +115,24 @@ export default function BackfillDashboardPage() {
         body: JSON.stringify({
           profileUrl,
           confirmedRights: true,
+          directVideoUrl: directVideoUrl.trim() || undefined,
+          driveFolderId: driveFolderId.trim() || undefined,
+          exportJson: exportJson.trim() || undefined,
+          exportUrl: exportUrl.trim() || undefined,
           manifestJson: manifestJson.trim() || undefined,
           manifestUrl: manifestUrl.trim() || undefined,
+          sourceSelectionStrategy:
+            activeSourceTab === 'media'
+              ? 'CREATOR_ORIGINAL_MEDIA'
+              : activeSourceTab === 'drive'
+              ? 'GOOGLE_DRIVE_CONTENT'
+              : activeSourceTab === 'export'
+              ? 'INSTAGRAM_EXPORT'
+              : activeSourceTab === 'manifest'
+              ? 'CREATOR_MANIFEST'
+              : activeSourceTab === 'web'
+              ? 'PUBLIC_PROFILE'
+              : 'AUTOMATIC_FALLBACK',
         }),
       });
 
@@ -123,6 +144,10 @@ export default function BackfillDashboardPage() {
         setProfileUrl('');
         setManifestJson('');
         setManifestUrl('');
+        setDirectVideoUrl('');
+        setDriveFolderId('');
+        setExportJson('');
+        setExportUrl('');
         loadSummary();
       } else {
         setFeedback({
@@ -417,55 +442,178 @@ export default function BackfillDashboardPage() {
             </label>
           </div>
 
-          {/* Expandable Creator Manifest Section */}
-          <div className="border border-gray-800 rounded-lg overflow-hidden bg-black/20">
-            <button
-              type="button"
-              onClick={() => setShowManifestInput(!showManifestInput)}
-              className="w-full px-4 py-2.5 text-xs font-medium text-gray-300 hover:text-white flex items-center justify-between bg-gray-900/40 hover:bg-gray-900/60 transition"
-            >
-              <span className="flex items-center gap-2">
-                <FileCode className="w-4 h-4 text-purple-400" />
-                Creator-Authorized Manifest / Direct Media Ingestion (Optional — For Login-Gated Profiles)
-              </span>
-              {showManifestInput ? <ChevronUp className="w-4 h-4" /> : <ChevronDown className="w-4 h-4" />}
-            </button>
+          {/* Flexible Multi-Source Ingestion Tabs */}
+          <div className="border border-gray-800 rounded-xl overflow-hidden bg-black/30">
+            <div className="p-3 bg-gray-950 border-b border-gray-800 flex flex-wrap gap-2 text-xs">
+              <button
+                type="button"
+                onClick={() => setActiveSourceTab('auto')}
+                className={`px-3 py-1.5 rounded-lg font-medium transition ${
+                  activeSourceTab === 'auto'
+                    ? 'bg-pink-600 text-white shadow'
+                    : 'text-gray-400 hover:text-gray-200 bg-gray-900'
+                }`}
+              >
+                Auto (Priority Fallback)
+              </button>
+              <button
+                type="button"
+                onClick={() => setActiveSourceTab('media')}
+                className={`px-3 py-1.5 rounded-lg font-medium transition ${
+                  activeSourceTab === 'media'
+                    ? 'bg-emerald-600 text-white shadow'
+                    : 'text-gray-400 hover:text-gray-200 bg-gray-900'
+                }`}
+              >
+                Source A: Direct Video URL
+              </button>
+              <button
+                type="button"
+                onClick={() => setActiveSourceTab('drive')}
+                className={`px-3 py-1.5 rounded-lg font-medium transition ${
+                  activeSourceTab === 'drive'
+                    ? 'bg-blue-600 text-white shadow'
+                    : 'text-gray-400 hover:text-gray-200 bg-gray-900'
+                }`}
+              >
+                Source B: Google Drive Folder
+              </button>
+              <button
+                type="button"
+                onClick={() => setActiveSourceTab('export')}
+                className={`px-3 py-1.5 rounded-lg font-medium transition ${
+                  activeSourceTab === 'export'
+                    ? 'bg-purple-600 text-white shadow'
+                    : 'text-gray-400 hover:text-gray-200 bg-gray-900'
+                }`}
+              >
+                Source C: Instagram Export
+              </button>
+              <button
+                type="button"
+                onClick={() => setActiveSourceTab('manifest')}
+                className={`px-3 py-1.5 rounded-lg font-medium transition ${
+                  activeSourceTab === 'manifest'
+                    ? 'bg-indigo-600 text-white shadow'
+                    : 'text-gray-400 hover:text-gray-200 bg-gray-900'
+                }`}
+              >
+                Source D: Creator Manifest
+              </button>
+              <button
+                type="button"
+                onClick={() => setActiveSourceTab('web')}
+                className={`px-3 py-1.5 rounded-lg font-medium transition ${
+                  activeSourceTab === 'web'
+                    ? 'bg-amber-600 text-white shadow'
+                    : 'text-gray-400 hover:text-gray-200 bg-gray-900'
+                }`}
+              >
+                Source E: Public Web
+              </button>
+            </div>
 
-            {showManifestInput && (
-              <div className="p-4 space-y-4 border-t border-gray-800 bg-black/40">
-                <p className="text-xs text-gray-400">
-                  If Instagram web discovery is login-gated for your profile (such as for `@zackdfilms`), provide your authorized Reel manifest or direct media URLs below. AutoShorts will index your inventory without bypassing any platform access controls.
+            <div className="p-4 space-y-4">
+              {activeSourceTab === 'auto' && (
+                <p className="text-xs text-gray-400 leading-relaxed">
+                  <strong>Automatic Selection with Priority Fallback:</strong> AutoShorts automatically tries Source A (Direct Media) &rarr; Source B (Google Drive) &rarr; Source C (Instagram Export) &rarr; Source D (Manifest) &rarr; Source E (Public Web). You can populate any of the fields below or leave blank for public discovery.
                 </p>
+              )}
 
+              {(activeSourceTab === 'auto' || activeSourceTab === 'media') && (
                 <div>
-                  <label className="block text-[11px] font-semibold text-gray-400 uppercase tracking-wider mb-1">
-                    Manifest URL (Optional)
+                  <label className="block text-[11px] font-semibold text-emerald-400 uppercase tracking-wider mb-1">
+                    Source A: Direct MP4 Video URL (Optional)
                   </label>
                   <input
                     type="url"
-                    placeholder="https://example.com/authorized-reels-manifest.json"
-                    value={manifestUrl}
-                    onChange={(e) => setManifestUrl(e.target.value)}
-                    className="w-full bg-black/60 border border-gray-700 rounded-lg px-3 py-2 text-xs text-white placeholder-gray-500 focus:outline-none focus:ring-1 focus:ring-purple-500"
+                    placeholder="https://storage.googleapis.com/my-bucket/sample-reel.mp4"
+                    value={directVideoUrl}
+                    onChange={(e) => setDirectVideoUrl(e.target.value)}
+                    className="w-full bg-black/60 border border-gray-700 rounded-lg px-3 py-2 text-xs text-white placeholder-gray-500 focus:outline-none focus:ring-1 focus:ring-emerald-500"
                   />
                 </div>
+              )}
 
+              {(activeSourceTab === 'auto' || activeSourceTab === 'drive') && (
                 <div>
-                  <label className="block text-[11px] font-semibold text-gray-400 uppercase tracking-wider mb-1">
-                    Manifest JSON (Optional)
+                  <label className="block text-[11px] font-semibold text-blue-400 uppercase tracking-wider mb-1">
+                    Source B: Google Drive Folder ID (Optional — uses drive.file authorization)
                   </label>
-                  <textarea
-                    rows={4}
-                    placeholder={`[
-  { "shortcode": "C3b4XyzABC1", "caption": "My Video Title", "mediaUrl": "https://..." }
-]`}
-                    value={manifestJson}
-                    onChange={(e) => setManifestJson(e.target.value)}
-                    className="w-full bg-black/60 border border-gray-700 rounded-lg p-3 font-mono text-xs text-white placeholder-gray-500 focus:outline-none focus:ring-1 focus:ring-purple-500"
+                  <input
+                    type="text"
+                    placeholder="1aBcDeFgHiJkLmNoPqRsTuVwXyZ"
+                    value={driveFolderId}
+                    onChange={(e) => setDriveFolderId(e.target.value)}
+                    className="w-full bg-black/60 border border-gray-700 rounded-lg px-3 py-2 text-xs text-white placeholder-gray-500 focus:outline-none focus:ring-1 focus:ring-blue-500"
                   />
                 </div>
-              </div>
-            )}
+              )}
+
+              {(activeSourceTab === 'auto' || activeSourceTab === 'export') && (
+                <div className="space-y-3">
+                  <div>
+                    <label className="block text-[11px] font-semibold text-purple-400 uppercase tracking-wider mb-1">
+                      Source C: Instagram &quot;Download Your Information&quot; Export URL (Optional)
+                    </label>
+                    <input
+                      type="url"
+                      placeholder="https://example.com/reels.json"
+                      value={exportUrl}
+                      onChange={(e) => setExportUrl(e.target.value)}
+                      className="w-full bg-black/60 border border-gray-700 rounded-lg px-3 py-2 text-xs text-white placeholder-gray-500 focus:outline-none focus:ring-1 focus:ring-purple-500"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-[11px] font-semibold text-purple-400 uppercase tracking-wider mb-1">
+                      Source C: Instagram Export JSON (Optional — paste reels.json or posts_1.json)
+                    </label>
+                    <textarea
+                      rows={3}
+                      placeholder='{"ig_reels_media": [{"media": [{"uri": "media/reels/video.mp4", "creation_timestamp": 1705000000}]}]}'
+                      value={exportJson}
+                      onChange={(e) => setExportJson(e.target.value)}
+                      className="w-full bg-black/60 border border-gray-700 rounded-lg p-3 font-mono text-xs text-white placeholder-gray-500 focus:outline-none focus:ring-1 focus:ring-purple-500"
+                    />
+                  </div>
+                </div>
+              )}
+
+              {(activeSourceTab === 'auto' || activeSourceTab === 'manifest') && (
+                <div className="space-y-3">
+                  <div>
+                    <label className="block text-[11px] font-semibold text-indigo-400 uppercase tracking-wider mb-1">
+                      Source D: Creator Manifest URL (Optional)
+                    </label>
+                    <input
+                      type="url"
+                      placeholder="https://example.com/authorized-manifest.json"
+                      value={manifestUrl}
+                      onChange={(e) => setManifestUrl(e.target.value)}
+                      className="w-full bg-black/60 border border-gray-700 rounded-lg px-3 py-2 text-xs text-white placeholder-gray-500 focus:outline-none focus:ring-1 focus:ring-indigo-500"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-[11px] font-semibold text-indigo-400 uppercase tracking-wider mb-1">
+                      Source D: Creator Manifest JSON (Optional)
+                    </label>
+                    <textarea
+                      rows={3}
+                      placeholder='[{"shortcode":"C3b4XyzABC1","caption":"My Video Title","mediaUrl":"https://..."}]'
+                      value={manifestJson}
+                      onChange={(e) => setManifestJson(e.target.value)}
+                      className="w-full bg-black/60 border border-gray-700 rounded-lg p-3 font-mono text-xs text-white placeholder-gray-500 focus:outline-none focus:ring-1 focus:ring-indigo-500"
+                    />
+                  </div>
+                </div>
+              )}
+
+              {activeSourceTab === 'web' && (
+                <p className="text-xs text-amber-300/80 leading-relaxed">
+                  <strong>Source E: Public Web Discovery:</strong> Standard public web scraping without credentials. If Instagram requires login (LOGIN_GATED), AutoShorts honestly reports gating without bypassing access controls.
+                </p>
+              )}
+            </div>
           </div>
         </form>
       </div>
@@ -778,6 +926,65 @@ export default function BackfillDashboardPage() {
               ))}
             </div>
           </div>
+
+          {/* Provenance & Multi-Source Ingestion Breakdown */}
+          {summary.provenanceBreakdown && (
+            <div className="bg-gray-900/60 border border-gray-800 rounded-xl p-5 shadow-sm space-y-4">
+              <div className="flex items-center justify-between">
+                <h3 className="text-sm font-semibold text-white flex items-center gap-2">
+                  <ShieldCheck className="w-4 h-4 text-emerald-400" />
+                  Content Provenance & Source Transparency Breakdown
+                </h3>
+                {p.selected_source && (
+                  <span className="text-xs px-2.5 py-1 rounded-full font-medium bg-gradient-to-r from-pink-500/20 to-amber-500/20 text-pink-300 border border-pink-700/40">
+                    Selected Source: <strong>{p.selected_source}</strong>
+                  </span>
+                )}
+              </div>
+
+              <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-5 gap-3">
+                <div className="bg-black/40 border border-gray-800 rounded-lg p-3">
+                  <div className="text-[11px] text-gray-400 uppercase tracking-wider">Genuine IG</div>
+                  <div className="text-lg font-bold text-emerald-400 mt-1">
+                    {summary.provenanceBreakdown.genuineInstagramCount}
+                  </div>
+                  <div className="text-[10px] text-gray-500 mt-1">Public Discovery</div>
+                </div>
+
+                <div className="bg-black/40 border border-gray-800 rounded-lg p-3">
+                  <div className="text-[11px] text-gray-400 uppercase tracking-wider">Owner Media</div>
+                  <div className="text-lg font-bold text-blue-400 mt-1">
+                    {summary.provenanceBreakdown.ownerMediaFilesCount}
+                  </div>
+                  <div className="text-[10px] text-gray-500 mt-1">Direct / Drive Files</div>
+                </div>
+
+                <div className="bg-black/40 border border-gray-800 rounded-lg p-3">
+                  <div className="text-[11px] text-gray-400 uppercase tracking-wider">Owner Manifest</div>
+                  <div className="text-lg font-bold text-indigo-400 mt-1">
+                    {summary.provenanceBreakdown.ownerManifestCount}
+                  </div>
+                  <div className="text-[10px] text-gray-500 mt-1">Structured Entries</div>
+                </div>
+
+                <div className="bg-black/40 border border-gray-800 rounded-lg p-3">
+                  <div className="text-[11px] text-gray-400 uppercase tracking-wider">Export Entries</div>
+                  <div className="text-lg font-bold text-purple-400 mt-1">
+                    {summary.provenanceBreakdown.importedExportCount}
+                  </div>
+                  <div className="text-[10px] text-gray-500 mt-1">Data Download Import</div>
+                </div>
+
+                <div className="bg-black/40 border border-gray-800 rounded-lg p-3">
+                  <div className="text-[11px] text-gray-400 uppercase tracking-wider">Synthetic Fixtures</div>
+                  <div className="text-lg font-bold text-gray-400 mt-1">
+                    {summary.provenanceBreakdown.syntheticFixtureCount}
+                  </div>
+                  <div className="text-[10px] text-gray-500 mt-1">Segregated Tests</div>
+                </div>
+              </div>
+            </div>
+          )}
 
           {/* Reel Inventory Snapshot Table */}
           <div className="bg-gray-900/60 border border-gray-800 rounded-xl overflow-hidden shadow-sm">

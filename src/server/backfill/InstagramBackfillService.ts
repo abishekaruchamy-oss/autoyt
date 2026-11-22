@@ -24,6 +24,8 @@ import { VerifiedUploadReceipt } from './uploadProvenance';
 import { PublicWebBackfillProvider } from './providers/PublicWebBackfillProvider';
 import { RemoteReclipBackfillProvider } from './providers/RemoteReclipBackfillProvider';
 import { DirectManifestBackfillProvider } from './providers/DirectManifestBackfillProvider';
+import { FlexibleIngestionCoordinator } from './FlexibleIngestionCoordinator';
+import { BackfillDiscoveryOptions } from './providers/types';
 import { IBackfillDiscoveryProvider, BackfillDiscoveryResult } from './providers/types';
 import {
   BackfillProfile,
@@ -243,12 +245,18 @@ export class InstagramBackfillService {
       discoveryStatus: 'IN_PROGRESS',
     });
 
-    // 4. Run historical discovery with merged payload manifest/candidate options
-    const mergedOptions = {
+    // 4. Run historical discovery with merged payload manifest/candidate options and flexible sources
+    const mergedOptions: BackfillDiscoveryOptions = {
       customHtml: options?.customHtml,
-      customCandidates: options?.customCandidates || payload.candidates,
+      candidates: options?.customCandidates || payload.candidates,
       manifestJson: options?.manifestJson || payload.manifestJson,
       manifestUrl: payload.manifestUrl,
+      directVideoUrl: payload.directVideoUrl,
+      driveFolderId: payload.driveFolderId,
+      driveFileIds: payload.driveFileIds,
+      exportJson: payload.exportJson,
+      exportUrl: payload.exportUrl,
+      sourceSelectionStrategy: payload.sourceSelectionStrategy,
     };
     const discovery = await this.discoverProfileReels(profile.profile_url, profile.username, mergedOptions);
 
@@ -263,6 +271,8 @@ export class InstagramBackfillService {
       await BackfillRepository.updateProfile(profile.id, {
         discovery_status: discovery.status,
         last_error: discovery.error,
+        selected_source: discovery.selectedSource,
+        source_diagnostics: discovery.sourceEvaluations ? JSON.stringify(discovery.sourceEvaluations) : undefined,
       });
 
       return {
@@ -281,15 +291,15 @@ export class InstagramBackfillService {
       true // isInitialHistorical
     );
 
-    // Update profile metadata if discovered
-    if (discovery.profileInfo) {
-      await BackfillRepository.updateProfile(profile.id, {
-        display_name: discovery.profileInfo.displayName,
-        avatar_url: discovery.profileInfo.avatarUrl,
-        discovery_status: 'DISCOVERED',
-        discovery_provider: discovery.provider,
-      });
-    }
+    // Update profile metadata and selected source
+    await BackfillRepository.updateProfile(profile.id, {
+      display_name: discovery.profileInfo?.displayName,
+      avatar_url: discovery.profileInfo?.avatarUrl,
+      discovery_status: 'DISCOVERED',
+      discovery_provider: discovery.provider,
+      selected_source: discovery.selectedSource,
+      source_diagnostics: discovery.sourceEvaluations ? JSON.stringify(discovery.sourceEvaluations) : undefined,
+    });
 
     const updatedProfile = await BackfillRepository.getProfileById(profile.id);
 
@@ -302,57 +312,22 @@ export class InstagramBackfillService {
   }
 
   /**
-   * Evaluates available non-Meta discovery providers in prioritized order:
-   * Provider A (PublicWeb) -> Provider B (RemoteReclip) -> Provider C (DirectManifest).
+   * Evaluates available non-Meta discovery providers in prioritized order via FlexibleIngestionCoordinator:
+   * Source A (Creator Original Media) -> Source B (Google Drive) -> Source C (Instagram Export) ->
+   * Source D (Direct Manifest) -> Source E (Public Web & Remote Resolver).
    */
   static async discoverProfileReels(
     profileUrl: string,
     username: string,
-    options?: {
-      customHtml?: string;
+    options?: BackfillDiscoveryOptions & {
       customCandidates?: DiscoveredReelCandidate[];
-      manifestJson?: string;
-      manifestUrl?: string;
     }
   ): Promise<BackfillDiscoveryResult> {
-    // If explicit manifest, test candidates, or manifestUrl provided, Provider C takes precedence
-    if (options?.customCandidates || options?.manifestJson || options?.manifestUrl) {
-      return this.manifestProvider.discoverReels(profileUrl, username, {
-        candidates: options.customCandidates,
-        manifestJson: options.manifestJson,
-        manifestUrl: options.manifestUrl,
-      });
-    }
-
-    // Try Provider A: Public Instagram Web & SSR State Resolver
-    const resA = await this.webProvider.discoverReels(profileUrl, username, {
-      customHtml: options?.customHtml,
-    });
-
-    if (resA.success && resA.reels.length > 0) {
-      return resA;
-    }
-
-    // If Provider A was login-gated or rate-limited, try Provider B (Remote Resolver) if available
-    const serviceUrl =
-      process.env.BACKFILL_RESOLVER_SERVICE_URL || process.env.RECLIP_SERVICE_URL;
-
-    if (serviceUrl) {
-      const resB = await this.remoteProvider.discoverReels(profileUrl, username, {
-        serviceUrl,
-      });
-      if (resB.success && resB.reels.length > 0) {
-        return resB;
-      }
-    }
-
-    // If Provider A was login-gated, provide an actionable explanation
-    if (resA.status === 'LOGIN_GATED') {
-      resA.error = `${resA.error || 'Instagram profile returned an unauthenticated login wall (anonymous web requests are login-gated).'}\nBecause you own or are authorized for @${username}, provide an authorized reel manifest (JSON), direct manifest URL, or candidate list to ingest the reels without bypassing access controls.`;
-    }
-
-    // Return the specific reason from Provider A if Provider B was not configured
-    return resA;
+    const coordinatorOptions: BackfillDiscoveryOptions = {
+      ...options,
+      candidates: options?.candidates || options?.customCandidates,
+    };
+    return FlexibleIngestionCoordinator.discoverProfileReels(profileUrl, username, coordinatorOptions);
   }
 
   /**
@@ -377,10 +352,11 @@ export class InstagramBackfillService {
       return { success: false, error: `Profile ${profileId} not found.` };
     }
 
-    const discovery = await this.manifestProvider.discoverReels(profile.profile_url, profile.username, {
+    const discovery = await FlexibleIngestionCoordinator.discoverProfileReels(profile.profile_url, profile.username, {
       candidates: params.candidates,
       manifestJson: params.manifestJson,
       manifestUrl: params.manifestUrl,
+      sourceSelectionStrategy: 'CREATOR_MANIFEST',
     });
 
     if (!discovery.success) {
@@ -407,6 +383,8 @@ export class InstagramBackfillService {
     await BackfillRepository.updateProfile(profile.id, {
       discovery_status: 'DISCOVERED',
       discovery_provider: discovery.provider,
+      selected_source: discovery.selectedSource || 'CREATOR_MANIFEST',
+      source_diagnostics: discovery.sourceEvaluations ? JSON.stringify(discovery.sourceEvaluations) : undefined,
       last_error: null,
     });
 
