@@ -1,0 +1,80 @@
+[
+  {
+    "shortcode": "Df7Psj8haz2",
+    "qualityLabel": "1152p",
+    "ffprobe": {
+      "success": true,
+      "format": "mov,mp4,m4a,3gp,3g2,mj2",
+      "durationSeconds": 32.981333,
+      "sizeBytes": 7250487,
+      "bitRate": 1758688,
+      "video": {
+        "codec": "h264",
+        "profile": "High",
+        "width": 720,
+        "height": 1280,
+        "aspectRatio": "720:1280",
+        "isVerticalShort": true,
+        "fps": "2997/100",
+        "pixFmt": "yuv420p"
+      },
+      "audio": {
+        "codec": "aac",
+        "channels": 2,
+        "sampleRate": "48000"
+      }
+    }
+  },
+  {
+    "shortcode": "Dff42IfnIPz",
+    "qualityLabel": "720p",
+    "ffprobe": {
+      "success": true,
+      "format": "mov,mp4,m4a,3gp,3g2,mj2",
+      "durationSeconds": 38.377375,
+      "sizeBytes": 11123123,
+      "bitRate": 2318683,
+      "video": {
+        "codec": "h264",
+        "profile": "High",
+        "width": 720,
+        "height": 1280,
+        "aspectRatio": "720:1280",
+        "isVerticalShort": true,
+        "fps": "2997/100",
+        "pixFmt": "yuv420p"
+      },
+      "audio": {
+        "codec": "aac",
+        "channels": 2,
+        "sampleRate": "48000"
+      }
+    }
+  },
+  {
+    "shortcode": "DgAZUm1Bgsr",
+    "qualityLabel": "1152p",
+    "ffprobe": {
+      "success": true,
+      "format": "mov,mp4,m4a,3gp,3g2,mj2",
+      "durationSeconds": 32.276042,
+      "sizeBytes": 10742232,
+      "bitRate": 2662589,
+      "video": {
+        "codec": "h264",
+        "profile": "High",
+        "width": 720,
+        "height": 1280,
+        "aspectRatio": "720:1280",
+        "isVerticalShort": true,
+        "fps": "2997/100",
+        "pixFmt": "yuv420p"
+      },
+      "audio": {
+        "codec": "aac",
+        "channels": 2,
+        "sampleRate": "48000"
+      }
+    }
+  }
+]

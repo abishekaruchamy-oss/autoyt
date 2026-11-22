@@ -1,0 +1,77 @@
+[
+  {
+    "concurrencyLevel": 1,
+    "tasksCount": 2,
+    "totalDurationMs": 38710,
+    "avgLatencyMs": 19354,
+    "successes": 2,
+    "failures": 0,
+    "successRatePct": 100,
+    "results": [
+      {
+        "shortcode": "Df7Psj8haz2",
+        "success": true,
+        "durationMs": 7905,
+        "quality": "1152p"
+      },
+      {
+        "shortcode": "Dff42IfnIPz",
+        "success": true,
+        "durationMs": 30803,
+        "quality": "720p"
+      }
+    ]
+  },
+  {
+    "concurrencyLevel": 2,
+    "tasksCount": 2,
+    "totalDurationMs": 7798,
+    "avgLatencyMs": 6151,
+    "successes": 2,
+    "failures": 0,
+    "successRatePct": 100,
+    "results": [
+      {
+        "shortcode": "DgAZUm1Bgsr",
+        "success": true,
+        "durationMs": 4505,
+        "quality": "1152p"
+      },
+      {
+        "shortcode": "DgBXH60qegU",
+        "success": true,
+        "durationMs": 7797,
+        "quality": "1080p"
+      }
+    ]
+  },
+  {
+    "concurrencyLevel": 3,
+    "tasksCount": 3,
+    "totalDurationMs": 8809,
+    "avgLatencyMs": 7147,
+    "successes": 3,
+    "failures": 0,
+    "successRatePct": 100,
+    "results": [
+      {
+        "shortcode": "Df7Psj8haz2",
+        "success": true,
+        "durationMs": 4178,
+        "quality": "1152p"
+      },
+      {
+        "shortcode": "Dff42IfnIPz",
+        "success": true,
+        "durationMs": 8454,
+        "quality": "720p"
+      },
+      {
+        "shortcode": "DgAZUm1Bgsr",
+        "success": true,
+        "durationMs": 8809,
+        "quality": "1152p"
+      }
+    ]
+  }
+]
