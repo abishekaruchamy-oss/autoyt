@@ -1,0 +1,12 @@
+{
+  "totalBytesStreamed": 7250487,
+  "chunksCount": 2,
+  "localDiskBytesWritten": 0,
+  "tempFilesCreated": 0,
+  "baselineHeapMB": 39.96,
+  "peakHeapMB": 53.1,
+  "peakHeapDeltaMB": 13.14,
+  "baselineRssMB": 94.57,
+  "peakRssMB": 136.85,
+  "peakRssDeltaMB": 42.29
+}

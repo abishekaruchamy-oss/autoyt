@@ -1,0 +1,17 @@
+{
+  "name": "autoshorts-instagram-extractor",
+  "version": "1.0.0",
+  "description": "Production-grade headless browser Instagram Reel media extraction microservice for AutoShorts",
+  "main": "src/server.mjs",
+  "type": "module",
+  "scripts": {
+    "start": "node src/server.mjs",
+    "test": "node src/test.mjs"
+  },
+  "dependencies": {
+    "playwright-core": "^1.49.0"
+  },
+  "engines": {
+    "node": ">=18"
+  }
+}

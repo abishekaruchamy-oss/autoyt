@@ -61,6 +61,7 @@ downloads/
 
 # worktrees & local scratch
 .backfill/
+scratch/
 scripts/test-dispatch-gate.js
 
 # databases, secrets & wrangler state
