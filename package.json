@@ -53,7 +53,8 @@
     "test:staging-readiness": "tsx tests/staging-readiness.test.ts",
     "test:benchmarks": "tsx tests/extractor-and-scheduler-benchmarks.ts",
     "test:live-render": "tsx tests/live-render-single-extraction.ts",
-    "test:drive-fifo": "tsx tests/drive-fifo-queue.test.ts"
+    "test:drive-fifo": "tsx tests/drive-fifo-queue.test.ts",
+    "test:ai-investigation": "tsx tests/ai-video-analysis-investigation.test.ts"
   },
   "dependencies": {
     "lucide-react": "^1.70.0",
