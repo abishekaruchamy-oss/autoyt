@@ -9,6 +9,7 @@ import { ActiveSourceCard } from '@/components/dashboard/ActiveSourceCard';
 import { QuickControls } from '@/components/dashboard/QuickControls';
 import { BulkQueueSection } from '@/components/dashboard/BulkQueueSection';
 import { SequentialBatchCard } from '@/components/dashboard/SequentialBatchCard';
+import { DriveQueueOverview } from '@/components/dashboard/DriveQueueOverview';
 import { RecentActivityFeed } from '@/components/dashboard/RecentActivityFeed';
 import { fetchJsonWithTimeout } from '@/lib/apiClient';
 import {
@@ -183,10 +184,13 @@ export default function DashboardPage() {
           onNotice={setNotice}
         />
 
-        {/* 3b. Bulk Reel Queue Section */}
+        {/* 3b. Google Drive -> YouTube Shorts FIFO 5-Slot Scheduler */}
+        <DriveQueueOverview />
+
+        {/* 3c. Bulk Reel Queue Section */}
         <BulkQueueSection />
 
-        {/* 3c. Sequential 5-Reel Automation Scheduler */}
+        {/* 3d. Sequential 5-Reel Automation Scheduler */}
         <SequentialBatchCard />
 
         {/* 4. Recent Activity Event Feed */}
