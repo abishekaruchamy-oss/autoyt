@@ -38,6 +38,11 @@ import {
   AutomationBatchItem,
   AutomationBatchStatus,
   AutomationBatchItemStatus,
+  DriveQueueItem,
+  DriveQueueStatus,
+  VideoAiMetadata,
+  DailyPublishingQuota,
+  DriveUploadRecord,
 } from '@/types';
 import {
   createInitialMonitoredProfiles,
@@ -109,6 +114,10 @@ class DataStore {
   bulkQueueItems: BulkQueueItem[] = [];
   automationBatches: AutomationBatch[] = [];
   automationBatchItems: AutomationBatchItem[] = [];
+  driveVideoQueue: DriveQueueItem[] = [];
+  videoAiMetadata: Map<string, VideoAiMetadata> = new Map();
+  dailyPublishingQuota: Map<string, DailyPublishingQuota> = new Map();
+  driveUploadRecords: DriveUploadRecord[] = [];
   memoryGlobalSlotMs: number = 0;
   memoryDispatchGate: {
     activeToken: string | null;
@@ -133,6 +142,10 @@ class DataStore {
     this.bulkQueueItems = [];
     this.automationBatches = [];
     this.automationBatchItems = [];
+    this.driveVideoQueue = [];
+    this.videoAiMetadata.clear();
+    this.dailyPublishingQuota.clear();
+    this.driveUploadRecords = [];
     this.memoryGlobalSlotMs = 0;
     this.memoryDispatchGate = null;
   }
@@ -3962,4 +3975,521 @@ export class Repository {
       return false;
     }
   }
+
+  // ==========================================
+  // Google Drive to YouTube Shorts FIFO Queue (Phase 2)
+  // ==========================================
+
+  /**
+   * Adds a newly discovered video to the Google Drive FIFO queue.
+   * Enforces strict uniqueness on drive_file_id (idempotent, never duplicates).
+   */
+  static async addDriveQueueItem(item: DriveQueueItem): Promise<boolean> {
+    const d1 = getD1Database();
+    if (d1) {
+      const res = await d1
+        .prepare(`
+          INSERT INTO drive_video_queue (
+            id, drive_file_id, drive_filename, drive_created_time, mime_type,
+            size_bytes, md5_checksum, position, queue_status, retry_count,
+            max_retries, lease_token, lease_expires_at, error_details,
+            discovered_at, started_at, completed_at, created_at, updated_at
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+          ON CONFLICT(drive_file_id) DO NOTHING
+        `)
+        .bind(
+          item.id,
+          item.drive_file_id,
+          item.drive_filename,
+          item.drive_created_time,
+          item.mime_type,
+          item.size_bytes,
+          item.md5_checksum ?? null,
+          item.position,
+          item.queue_status,
+          item.retry_count,
+          item.max_retries,
+          item.lease_token ?? null,
+          item.lease_expires_at ?? null,
+          item.error_details ?? null,
+          item.discovered_at,
+          item.started_at ?? null,
+          item.completed_at ?? null,
+          item.created_at,
+          item.updated_at
+        )
+        .run();
+      return (res.meta?.changes ?? 0) > 0;
+    } else {
+      const existing = store.driveVideoQueue.find((x) => x.drive_file_id === item.drive_file_id);
+      if (existing) return false;
+      store.driveVideoQueue.push({ ...item });
+      return true;
+    }
+  }
+
+  /**
+   * Retrieves a single drive queue item by its Google Drive file ID.
+   */
+  static async getDriveQueueItemByFileId(driveFileId: string): Promise<DriveQueueItem | null> {
+    const d1 = getD1Database();
+    if (d1) {
+      const res = await d1
+        .prepare('SELECT * FROM drive_video_queue WHERE drive_file_id = ? LIMIT 1')
+        .bind(driveFileId)
+        .first<any>();
+      if (!res) return null;
+      return {
+        id: res.id,
+        drive_file_id: res.drive_file_id,
+        drive_filename: res.drive_filename,
+        drive_created_time: res.drive_created_time,
+        mime_type: res.mime_type,
+        size_bytes: Number(res.size_bytes || 0),
+        md5_checksum: res.md5_checksum,
+        position: Number(res.position || 0),
+        queue_status: res.queue_status as DriveQueueStatus,
+        retry_count: Number(res.retry_count || 0),
+        max_retries: Number(res.max_retries || 3),
+        lease_token: res.lease_token,
+        lease_expires_at: res.lease_expires_at ? Number(res.lease_expires_at) : null,
+        error_details: res.error_details,
+        discovered_at: res.discovered_at,
+        started_at: res.started_at,
+        completed_at: res.completed_at,
+        created_at: res.created_at,
+        updated_at: res.updated_at,
+      };
+    } else {
+      const item = store.driveVideoQueue.find((x) => x.drive_file_id === driveFileId);
+      return item ? { ...item } : null;
+    }
+  }
+
+  /**
+   * Lists all drive queue items, optionally filtered by status, ordered by position ASC.
+   */
+  static async getDriveQueueItems(status?: DriveQueueStatus): Promise<DriveQueueItem[]> {
+    const d1 = getD1Database();
+    if (d1) {
+      let query = 'SELECT * FROM drive_video_queue';
+      const params: any[] = [];
+      if (status) {
+        query += ' WHERE queue_status = ?';
+        params.push(status);
+      }
+      query += ' ORDER BY position ASC, drive_created_time ASC, drive_file_id ASC';
+      const stmt = d1.prepare(query);
+      const res = params.length > 0 ? await stmt.bind(...params).all<any>() : await stmt.all<any>();
+      return res.results.map((r) => ({
+        id: r.id,
+        drive_file_id: r.drive_file_id,
+        drive_filename: r.drive_filename,
+        drive_created_time: r.drive_created_time,
+        mime_type: r.mime_type,
+        size_bytes: Number(r.size_bytes || 0),
+        md5_checksum: r.md5_checksum,
+        position: Number(r.position || 0),
+        queue_status: r.queue_status as DriveQueueStatus,
+        retry_count: Number(r.retry_count || 0),
+        max_retries: Number(r.max_retries || 3),
+        lease_token: r.lease_token,
+        lease_expires_at: r.lease_expires_at ? Number(r.lease_expires_at) : null,
+        error_details: r.error_details,
+        discovered_at: r.discovered_at,
+        started_at: r.started_at,
+        completed_at: r.completed_at,
+        created_at: r.created_at,
+        updated_at: r.updated_at,
+      }));
+    } else {
+      let list = [...store.driveVideoQueue];
+      if (status) {
+        list = list.filter((x) => x.queue_status === status);
+      }
+      return list.sort((a, b) => {
+        if (a.position !== b.position) return a.position - b.position;
+        const timeA = new Date(a.drive_created_time).getTime();
+        const timeB = new Date(b.drive_created_time).getTime();
+        if (timeA !== timeB) return timeA - timeB;
+        return a.drive_file_id.localeCompare(b.drive_file_id);
+      });
+    }
+  }
+
+  /**
+   * Retrieves the next pending video in strict FIFO order (oldest createdTime first, file ID tie-breaker).
+   */
+  static async getNextPendingDriveQueueItem(): Promise<DriveQueueItem | null> {
+    const d1 = getD1Database();
+    if (d1) {
+      const res = await d1
+        .prepare(`
+          SELECT * FROM drive_video_queue
+          WHERE queue_status = 'PENDING'
+          ORDER BY drive_created_time ASC, drive_file_id ASC
+          LIMIT 1
+        `)
+        .first<any>();
+      if (!res) return null;
+      return {
+        id: res.id,
+        drive_file_id: res.drive_file_id,
+        drive_filename: res.drive_filename,
+        drive_created_time: res.drive_created_time,
+        mime_type: res.mime_type,
+        size_bytes: Number(res.size_bytes || 0),
+        md5_checksum: res.md5_checksum,
+        position: Number(res.position || 0),
+        queue_status: res.queue_status as DriveQueueStatus,
+        retry_count: Number(res.retry_count || 0),
+        max_retries: Number(res.max_retries || 3),
+        lease_token: res.lease_token,
+        lease_expires_at: res.lease_expires_at ? Number(res.lease_expires_at) : null,
+        error_details: res.error_details,
+        discovered_at: res.discovered_at,
+        started_at: res.started_at,
+        completed_at: res.completed_at,
+        created_at: res.created_at,
+        updated_at: res.updated_at,
+      };
+    } else {
+      const pending = store.driveVideoQueue
+        .filter((x) => x.queue_status === 'PENDING')
+        .sort((a, b) => {
+          const timeA = new Date(a.drive_created_time).getTime();
+          const timeB = new Date(b.drive_created_time).getTime();
+          if (timeA !== timeB) return timeA - timeB;
+          return a.drive_file_id.localeCompare(b.drive_file_id);
+        });
+      return pending[0] ? { ...pending[0] } : null;
+    }
+  }
+
+  /**
+   * Atomically acquires an execution lease for a video in the queue to prevent double-processing.
+   */
+  static async acquireDriveQueueLease(
+    driveFileId: string,
+    leaseToken: string,
+    durationMs: number = 300000
+  ): Promise<boolean> {
+    const now = Date.now();
+    const expiresAt = now + durationMs;
+    const nowIso = new Date(now).toISOString();
+
+    const d1 = getD1Database();
+    if (d1) {
+      const res = await d1
+        .prepare(`
+          UPDATE drive_video_queue
+          SET queue_status = 'PROCESSING',
+              lease_token = ?,
+              lease_expires_at = ?,
+              started_at = ?,
+              updated_at = ?
+          WHERE drive_file_id = ?
+            AND (
+              queue_status = 'PENDING'
+              OR (queue_status = 'PROCESSING' AND lease_expires_at < ?)
+            )
+        `)
+        .bind(leaseToken, expiresAt, nowIso, nowIso, driveFileId, now)
+        .run();
+      return (res.meta?.changes ?? 0) > 0;
+    } else {
+      const item = store.driveVideoQueue.find((x) => x.drive_file_id === driveFileId);
+      if (!item) return false;
+      const canAcquire =
+        item.queue_status === 'PENDING' ||
+        (item.queue_status === 'PROCESSING' && (item.lease_expires_at ?? 0) < now);
+      if (!canAcquire) return false;
+
+      item.queue_status = 'PROCESSING';
+      item.lease_token = leaseToken;
+      item.lease_expires_at = expiresAt;
+      item.started_at = nowIso;
+      item.updated_at = nowIso;
+      return true;
+    }
+  }
+
+  /**
+   * Releases an execution lease on a video, setting final PUBLISHED status or handling retry / FAILED.
+   */
+  static async releaseDriveQueueLease(
+    driveFileId: string,
+    leaseToken: string,
+    success: boolean,
+    errorDetails?: string
+  ): Promise<boolean> {
+    const nowIso = new Date().toISOString();
+    const d1 = getD1Database();
+
+    if (d1) {
+      if (success) {
+        const res = await d1
+          .prepare(`
+            UPDATE drive_video_queue
+            SET queue_status = 'PUBLISHED',
+                lease_token = NULL,
+                lease_expires_at = NULL,
+                completed_at = ?,
+                updated_at = ?
+            WHERE drive_file_id = ? AND lease_token = ?
+          `)
+          .bind(nowIso, nowIso, driveFileId, leaseToken)
+          .run();
+        return (res.meta?.changes ?? 0) > 0;
+      } else {
+        const res = await d1
+          .prepare(`
+            UPDATE drive_video_queue
+            SET retry_count = retry_count + 1,
+                queue_status = CASE WHEN retry_count + 1 >= max_retries THEN 'FAILED' ELSE 'PENDING' END,
+                lease_token = NULL,
+                lease_expires_at = NULL,
+                error_details = ?,
+                updated_at = ?
+            WHERE drive_file_id = ? AND lease_token = ?
+          `)
+          .bind(errorDetails || 'Unknown processing error', nowIso, driveFileId, leaseToken)
+          .run();
+        return (res.meta?.changes ?? 0) > 0;
+      }
+    } else {
+      const item = store.driveVideoQueue.find((x) => x.drive_file_id === driveFileId);
+      if (!item || item.lease_token !== leaseToken) return false;
+
+      if (success) {
+        item.queue_status = 'PUBLISHED';
+        item.lease_token = null;
+        item.lease_expires_at = null;
+        item.completed_at = nowIso;
+        item.updated_at = nowIso;
+      } else {
+        item.retry_count += 1;
+        item.queue_status = item.retry_count >= item.max_retries ? 'FAILED' : 'PENDING';
+        item.lease_token = null;
+        item.lease_expires_at = null;
+        item.error_details = errorDetails || 'Unknown processing error';
+        item.updated_at = nowIso;
+      }
+      return true;
+    }
+  }
+
+  /**
+   * Retrieves the daily publishing quota record for a given IST date string (YYYY-MM-DD).
+   */
+  static async getDailyPublishingQuota(istDate: string): Promise<DailyPublishingQuota | null> {
+    const d1 = getD1Database();
+    if (d1) {
+      const res = await d1
+        .prepare('SELECT * FROM daily_publishing_quota WHERE ist_date = ?')
+        .bind(istDate)
+        .first<any>();
+      if (!res) return null;
+      return {
+        ist_date: res.ist_date,
+        successful_uploads_count: Number(res.successful_uploads_count || 0),
+        max_limit: Number(res.max_limit || 5),
+        updated_at: res.updated_at,
+      };
+    } else {
+      const q = store.dailyPublishingQuota.get(istDate);
+      return q ? { ...q } : null;
+    }
+  }
+
+  /**
+   * Atomically increments the daily publishing quota count upon confirmed publication.
+   */
+  static async incrementDailyPublishingQuota(
+    istDate: string,
+    maxLimit: number = 5
+  ): Promise<DailyPublishingQuota> {
+    const nowIso = new Date().toISOString();
+    const d1 = getD1Database();
+
+    if (d1) {
+      const res = await d1
+        .prepare(`
+          INSERT INTO daily_publishing_quota (ist_date, successful_uploads_count, max_limit, updated_at)
+          VALUES (?, 1, ?, ?)
+          ON CONFLICT(ist_date) DO UPDATE SET
+            successful_uploads_count = successful_uploads_count + 1,
+            updated_at = excluded.updated_at
+          RETURNING *
+        `)
+        .bind(istDate, maxLimit, nowIso)
+        .first<any>();
+      return {
+        ist_date: res.ist_date,
+        successful_uploads_count: Number(res.successful_uploads_count || 0),
+        max_limit: Number(res.max_limit || maxLimit),
+        updated_at: res.updated_at,
+      };
+    } else {
+      const current = store.dailyPublishingQuota.get(istDate);
+      if (current) {
+        current.successful_uploads_count += 1;
+        current.updated_at = nowIso;
+        return { ...current };
+      } else {
+        const created: DailyPublishingQuota = {
+          ist_date: istDate,
+          successful_uploads_count: 1,
+          max_limit: maxLimit,
+          updated_at: nowIso,
+        };
+        store.dailyPublishingQuota.set(istDate, created);
+        return { ...created };
+      }
+    }
+  }
+
+  /**
+   * Saves or updates generated AI video metadata for a queue item.
+   */
+  static async saveVideoAiMetadata(metadata: VideoAiMetadata): Promise<boolean> {
+    const nowIso = new Date().toISOString();
+    const d1 = getD1Database();
+
+    if (d1) {
+      const res = await d1
+        .prepare(`
+          INSERT INTO video_ai_metadata (
+            drive_file_id, title, caption, description, hashtags_json, tags_json,
+            ai_model, generation_status, created_at, updated_at
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+          ON CONFLICT(drive_file_id) DO UPDATE SET
+            title = excluded.title,
+            caption = excluded.caption,
+            description = excluded.description,
+            hashtags_json = excluded.hashtags_json,
+            tags_json = excluded.tags_json,
+            ai_model = excluded.ai_model,
+            generation_status = excluded.generation_status,
+            updated_at = excluded.updated_at
+        `)
+        .bind(
+          metadata.drive_file_id,
+          metadata.title,
+          metadata.caption,
+          metadata.description,
+          metadata.hashtags_json,
+          metadata.tags_json ?? null,
+          metadata.ai_model,
+          metadata.generation_status,
+          metadata.created_at || nowIso,
+          nowIso
+        )
+        .run();
+      return (res.meta?.changes ?? 0) > 0;
+    } else {
+      store.videoAiMetadata.set(metadata.drive_file_id, {
+        ...metadata,
+        updated_at: nowIso,
+      });
+      return true;
+    }
+  }
+
+  /**
+   * Retrieves saved AI video metadata for a queue item.
+   */
+  static async getVideoAiMetadata(driveFileId: string): Promise<VideoAiMetadata | null> {
+    const d1 = getD1Database();
+    if (d1) {
+      const res = await d1
+        .prepare('SELECT * FROM video_ai_metadata WHERE drive_file_id = ?')
+        .bind(driveFileId)
+        .first<any>();
+      if (!res) return null;
+      return {
+        drive_file_id: res.drive_file_id,
+        title: res.title,
+        caption: res.caption,
+        description: res.description,
+        hashtags_json: res.hashtags_json,
+        tags_json: res.tags_json,
+        ai_model: res.ai_model,
+        generation_status: res.generation_status,
+        created_at: res.created_at,
+        updated_at: res.updated_at,
+      };
+    } else {
+      const meta = store.videoAiMetadata.get(driveFileId);
+      return meta ? { ...meta } : null;
+    }
+  }
+
+  /**
+   * Records a confirmed YouTube publication receipt for a Drive video.
+   */
+  static async recordDriveUpload(record: DriveUploadRecord): Promise<boolean> {
+    const d1 = getD1Database();
+    if (d1) {
+      const res = await d1
+        .prepare(`
+          INSERT INTO drive_upload_records (
+            id, drive_file_id, youtube_video_id, youtube_video_url, privacy_status,
+            ist_date, slot_time_ist, published_at, receipt_signature
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+        `)
+        .bind(
+          record.id,
+          record.drive_file_id,
+          record.youtube_video_id,
+          record.youtube_video_url,
+          record.privacy_status,
+          record.ist_date,
+          record.slot_time_ist ?? null,
+          record.published_at,
+          record.receipt_signature ?? null
+        )
+        .run();
+      return (res.meta?.changes ?? 0) > 0;
+    } else {
+      store.driveUploadRecords.push({ ...record });
+      return true;
+    }
+  }
+
+  /**
+   * Retrieves publication records, optionally filtered by IST date.
+   */
+  static async getDriveUploadRecords(istDate?: string): Promise<DriveUploadRecord[]> {
+    const d1 = getD1Database();
+    if (d1) {
+      let query = 'SELECT * FROM drive_upload_records';
+      const params: any[] = [];
+      if (istDate) {
+        query += ' WHERE ist_date = ?';
+        params.push(istDate);
+      }
+      query += ' ORDER BY published_at DESC';
+      const stmt = d1.prepare(query);
+      const res = params.length > 0 ? await stmt.bind(...params).all<any>() : await stmt.all<any>();
+      return res.results.map((r) => ({
+        id: r.id,
+        drive_file_id: r.drive_file_id,
+        youtube_video_id: r.youtube_video_id,
+        youtube_video_url: r.youtube_video_url,
+        privacy_status: r.privacy_status as any,
+        ist_date: r.ist_date,
+        slot_time_ist: r.slot_time_ist,
+        published_at: r.published_at,
+        receipt_signature: r.receipt_signature,
+      }));
+    } else {
+      let list = [...store.driveUploadRecords];
+      if (istDate) {
+        list = list.filter((x) => x.ist_date === istDate);
+      }
+      return list.sort((a, b) => new Date(b.published_at).getTime() - new Date(a.published_at).getTime());
+    }
+  }
 }
+

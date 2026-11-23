@@ -22,11 +22,19 @@ export interface DriveFileMetadata {
   name: string;
   sizeBytes: number;
   mimeType: string;
+  createdTime?: string;
   md5Checksum?: string;
   webViewLink?: string;
   webContentLink?: string;
   trashed: boolean;
 }
+
+export interface DriveFifoDiscoveryResult {
+  files: Array<DriveFileMetadata>;
+  totalPagesScanned: number;
+  totalFilesFound: number;
+}
+
 
 export class GoogleDriveService {
   /**
@@ -470,6 +478,7 @@ export class GoogleDriveService {
       name: f.name,
       sizeBytes: f.size ? parseInt(f.size, 10) : 0,
       mimeType: f.mimeType || 'video/mp4',
+      createdTime: f.createdTime,
       md5Checksum: f.md5Checksum,
       webViewLink: f.webViewLink,
       webContentLink: f.webContentLink,
@@ -477,4 +486,111 @@ export class GoogleDriveService {
     }));
   }
 
+  /**
+   * Discovers eligible video files in an authorized Google Drive folder in strict FIFO order.
+   *
+   * Adheres to Google Drive API v3 constraints:
+   * - Google Drive API v3 does not support 'id' in orderBy. Only 'createdTime asc' is used upstream.
+   * - In-memory deterministic tie-breaking sorts by file ID when createdTime is identical.
+   * - Fully follows multi-page pagination using nextPageToken across all available pages.
+   * - Filters for valid video files (MIME starts with 'video/' or extensions .mp4, .mov, .webm) and non-trashed.
+   */
+  static async discoverEligibleFifoVideos(
+    folderId: string,
+    accessToken: string,
+    options: {
+      pageSize?: number;
+      maxPages?: number;
+      fetchFn?: typeof fetch;
+    } = {}
+  ): Promise<DriveFifoDiscoveryResult> {
+    const fetchImpl = options.fetchFn || fetch;
+    const cleanFolder = folderId.replace(/'/g, "\\'");
+    const query = `'${cleanFolder}' in parents and trashed = false and (mimeType contains 'video/' or name contains '.mp4' or name contains '.mov' or name contains '.webm')`;
+    const pageSize = options.pageSize && options.pageSize > 0 ? options.pageSize : 100;
+    const maxPages = options.maxPages && options.maxPages > 0 ? options.maxPages : 100;
+
+    let pageToken: string | undefined = undefined;
+    let pageCount = 0;
+    const allFiles: DriveFileMetadata[] = [];
+
+    do {
+      pageCount++;
+      let searchUrl = `https://www.googleapis.com/drive/v3/files?q=${encodeURIComponent(
+        query
+      )}&fields=nextPageToken,files(id,name,size,mimeType,createdTime,md5Checksum,webViewLink,webContentLink,trashed)&orderBy=createdTime%20asc&pageSize=${pageSize}`;
+
+      if (pageToken) {
+        searchUrl += `&pageToken=${encodeURIComponent(pageToken)}`;
+      }
+
+      const res = await fetchImpl(searchUrl, {
+        headers: { Authorization: `Bearer ${accessToken}` },
+        signal: AbortSignal.timeout(10000),
+      });
+
+      if (!res.ok) {
+        const err = await res.text();
+        throw new Error(`Google Drive FIFO folder discovery failed on page ${pageCount}: ${err}`);
+      }
+
+      const data = (await res.json()) as {
+        nextPageToken?: string;
+        files?: Array<{
+          id: string;
+          name: string;
+          size?: string;
+          mimeType?: string;
+          createdTime?: string;
+          md5Checksum?: string;
+          webViewLink?: string;
+          webContentLink?: string;
+          trashed?: boolean;
+        }>;
+      };
+
+      const files = data.files || [];
+      for (const f of files) {
+        if (f.trashed) continue;
+        const mime = f.mimeType || 'video/mp4';
+        const name = f.name || '';
+        const isVideo =
+          mime.startsWith('video/') ||
+          name.endsWith('.mp4') ||
+          name.endsWith('.mov') ||
+          name.endsWith('.webm');
+        if (!isVideo) continue;
+
+        allFiles.push({
+          id: f.id,
+          name: f.name,
+          sizeBytes: f.size ? parseInt(f.size, 10) : 0,
+          mimeType: mime,
+          createdTime: f.createdTime,
+          md5Checksum: f.md5Checksum,
+          webViewLink: f.webViewLink,
+          webContentLink: f.webContentLink,
+          trashed: Boolean(f.trashed),
+        });
+      }
+
+      pageToken = data.nextPageToken;
+    } while (pageToken && pageCount < maxPages);
+
+    // Strict FIFO sorting with deterministic file ID tie-breaker
+    allFiles.sort((a, b) => {
+      const timeA = a.createdTime ? new Date(a.createdTime).getTime() : 0;
+      const timeB = b.createdTime ? new Date(b.createdTime).getTime() : 0;
+      if (timeA !== timeB) {
+        return timeA - timeB; // Oldest first
+      }
+      return a.id.localeCompare(b.id); // Deterministic secondary tie-breaker
+    });
+
+    return {
+      files: allFiles,
+      totalPagesScanned: pageCount,
+      totalFilesFound: allFiles.length,
+    };
+  }
 }

@@ -536,3 +536,69 @@ export interface AutomationBatchProgressResponse {
   remainingWaitSeconds?: number;
   error?: string;
 }
+
+// ============================================================================
+// Google Drive to YouTube Shorts FIFO Queue Types (Phase 2)
+// ============================================================================
+
+export type DriveQueueStatus =
+  | 'PENDING'
+  | 'PROCESSING'
+  | 'PUBLISHED'
+  | 'FAILED'
+  | 'SKIPPED';
+
+export interface DriveQueueItem {
+  id: string;
+  drive_file_id: string;
+  drive_filename: string;
+  drive_created_time: string;
+  mime_type: string;
+  size_bytes: number;
+  md5_checksum?: string | null;
+  position: number;
+  queue_status: DriveQueueStatus;
+  retry_count: number;
+  max_retries: number;
+  lease_token?: string | null;
+  lease_expires_at?: number | null;
+  error_details?: string | null;
+  discovered_at: string;
+  started_at?: string | null;
+  completed_at?: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface VideoAiMetadata {
+  drive_file_id: string;
+  title: string;
+  caption: string;
+  description: string;
+  hashtags_json: string;
+  tags_json?: string | null;
+  ai_model: string;
+  generation_status: 'PENDING' | 'COMPLETED' | 'FAILED';
+  created_at: string;
+  updated_at: string;
+}
+
+export interface DailyPublishingQuota {
+  ist_date: string;
+  successful_uploads_count: number;
+  max_limit: number;
+  updated_at: string;
+}
+
+export interface DriveUploadRecord {
+  id: string;
+  drive_file_id: string;
+  youtube_video_id: string;
+  youtube_video_url: string;
+  privacy_status: 'private' | 'unlisted' | 'public';
+  ist_date: string;
+  slot_time_ist?: string | null;
+  published_at: string;
+  receipt_signature?: string | null;
+}
+
