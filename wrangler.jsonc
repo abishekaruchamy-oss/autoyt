@@ -47,8 +47,7 @@
         "DISABLE_AUTOMATIC_BACKFILL": "true",
         "DISABLE_AUTOMATIC_UPLOADS": "true",
         "ENABLE_DRIVE_SHORTS_SCHEDULER": "true",
-        "GEMINI_MODEL": "gemini-3.8-flash",
-        "STAGING_DIAGNOSTIC_KEY": "autoshorts-staging-diagnostic-token-2026"
+        "GEMINI_MODEL": "gemini-3.8-flash"
       },
       "d1_databases": [
         {

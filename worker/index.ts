@@ -19,6 +19,7 @@ import { signUploadReceipt } from '../src/server/backfill/uploadProvenance';
 import { validateAndSanitizeYouTubeMetadata } from '../src/server/metadata/TopicMetadataService';
 import { SequentialSchedulerService } from '../src/server/queue/SequentialSchedulerService';
 import { DriveShortsSchedulerService } from '../src/server/queue/DriveShortsSchedulerService';
+import { GeminiVideoAiService } from '../src/server/services/geminiVideoAiService';
 
 export interface CloudflareEnv {
   DB?: any; // Cloudflare D1 Database binding
@@ -536,6 +537,72 @@ export default {
         results.tests.database = {
           success: false,
           error: dbErr.message,
+        };
+      }
+
+      // 7. Gemini Video AI Service & Model Availability Check
+      if (env.GEMINI_API_KEY || process.env.GEMINI_API_KEY) {
+        try {
+          const geminiKey = (env.GEMINI_API_KEY || process.env.GEMINI_API_KEY) as string;
+          const targetModel = env.GEMINI_MODEL || process.env.GEMINI_MODEL || 'gemini-3.8-flash';
+
+          const isModelAvailable = await GeminiVideoAiService.checkModelAvailability(
+            geminiKey,
+            targetModel,
+            fetch
+          );
+
+          let smokeTestResult = 'NOT_RUN';
+          let httpStatus = 0;
+          let smokeResponseText = '';
+
+          if (requestBody.executeGeminiSmokeTest) {
+            // Minimal text-only smoke test (zero media, zero SSD, zero cost)
+            const smokeUrl = `https://generativelanguage.googleapis.com/v1beta/models/${targetModel}:generateContent?key=${geminiKey}`;
+            const smokeRes = await fetch(smokeUrl, {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({
+                contents: [{ role: 'user', parts: [{ text: 'Respond with exactly: PONG' }] }],
+                generationConfig: { maxOutputTokens: 10, temperature: 0 },
+              }),
+              signal: AbortSignal.timeout(10000),
+            });
+
+            httpStatus = smokeRes.status;
+            if (smokeRes.ok) {
+              const resJson = (await smokeRes.json()) as any;
+              smokeResponseText = resJson.candidates?.[0]?.content?.parts?.[0]?.text?.trim() || 'OK';
+              smokeTestResult = 'PASS';
+            } else {
+              const errBody = await smokeRes.text();
+              smokeResponseText = `HTTP ${smokeRes.status}: ${errBody.slice(0, 100)}`;
+              smokeTestResult = 'FAIL';
+            }
+          }
+
+          results.tests.geminiAi = {
+            success: isModelAvailable && (requestBody.executeGeminiSmokeTest ? smokeTestResult === 'PASS' : true),
+            secretConfigured: true,
+            model: targetModel,
+            modelAvailable: isModelAvailable,
+            smokeTestExecuted: Boolean(requestBody.executeGeminiSmokeTest),
+            smokeTestResult,
+            httpStatus: httpStatus || (isModelAvailable ? 200 : 404),
+            responseSnippet: smokeResponseText || undefined,
+          };
+        } catch (geminiErr: any) {
+          results.tests.geminiAi = {
+            success: false,
+            secretConfigured: true,
+            error: geminiErr.message,
+          };
+        }
+      } else {
+        results.tests.geminiAi = {
+          success: false,
+          secretConfigured: false,
+          error: 'GEMINI_API_KEY is not bound in staging environment',
         };
       }
 
