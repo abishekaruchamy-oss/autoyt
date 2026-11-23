@@ -4491,5 +4491,12 @@ export class Repository {
       return list.sort((a, b) => new Date(b.published_at).getTime() - new Date(a.published_at).getTime());
     }
   }
+
+  /**
+   * Alias for getDriveUploadRecords(istDate)
+   */
+  static async getDriveUploadRecordsByDate(istDate: string): Promise<DriveUploadRecord[]> {
+    return this.getDriveUploadRecords(istDate);
+  }
 }
 
