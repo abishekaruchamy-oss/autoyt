@@ -56,11 +56,18 @@ export class GoogleDriveService {
   /**
    * Retrieves verified file metadata (size, MIME type, md5 checksum) from Google Drive API
    */
-  static async getFileMetadata(fileId: string, accessToken: string): Promise<DriveFileMetadata> {
+  static async getFileMetadata(
+    fileId: string,
+    accessToken: string,
+    fetchFn: typeof fetch = fetch
+  ): Promise<DriveFileMetadata> {
     const fields = 'id,name,size,mimeType,md5Checksum,webViewLink,webContentLink,trashed';
-    const res = await fetch(`https://www.googleapis.com/drive/v3/files/${fileId}?fields=${encodeURIComponent(fields)}`, {
-      headers: { Authorization: `Bearer ${accessToken}` },
-    });
+    const res = await fetchFn(
+      `https://www.googleapis.com/drive/v3/files/${fileId}?fields=${encodeURIComponent(fields)}`,
+      {
+        headers: { Authorization: `Bearer ${accessToken}` },
+      }
+    );
 
     if (!res.ok) {
       const err = await res.text();

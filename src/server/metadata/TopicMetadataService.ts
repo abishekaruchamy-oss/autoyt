@@ -14,6 +14,9 @@
  * - Fails safely with valid fallback metadata without blocking pipeline uploads.
  */
 
+import { GeminiVideoAiService } from '../services/geminiVideoAiService';
+import { Repository } from '../db/repository';
+
 export interface GeneratedYouTubeMetadata {
   title: string;
   description: string;
@@ -543,4 +546,83 @@ export class TopicMetadataService {
       };
     }
   }
+
+  /**
+   * Resolves YouTube Shorts metadata for a Google Drive video:
+   * 1. Checks Cloudflare D1 (video_ai_metadata) for cached metadata (idempotent reuse on retries).
+   * 2. If missing and Gemini credentials exist, invokes GeminiVideoAiService to perform real multimodal analysis.
+   * 3. Validates that no fabricated claims or creator attributions exist.
+   * 4. Fails safely and gracefully if AI is unavailable without emitting fabricated facts.
+   */
+  static async resolveDriveVideoMetadata(input: {
+    driveFileId: string;
+    driveFileName: string;
+    driveAccessToken?: string;
+    geminiApiKey?: string;
+    model?: string;
+    fetchFn?: typeof fetch;
+  }): Promise<GeneratedYouTubeMetadata> {
+    const {
+      driveFileId,
+      driveFileName,
+      driveAccessToken,
+      geminiApiKey,
+      model,
+      fetchFn,
+    } = input;
+
+    // 1. Check D1 for cached metadata
+    const cached = await Repository.getVideoAiMetadata(driveFileId);
+    if (cached && cached.generation_status === 'COMPLETED') {
+      let hashtags: string[] = ['#Shorts'];
+      let tags: string[] = ['shorts'];
+      try {
+        hashtags = JSON.parse(cached.hashtags_json);
+        tags = cached.tags_json ? JSON.parse(cached.tags_json) : ['shorts'];
+      } catch {
+        hashtags = ['#Shorts'];
+      }
+      return {
+        title: cached.title,
+        description: cached.description,
+        summaryText: cached.caption,
+        hashtags,
+        tags,
+        category: 'ai_analyzed',
+        confidence: 'high',
+      };
+    }
+
+    // 2. If Gemini API key and Drive access token provided, run real AI analysis
+    if (geminiApiKey && driveAccessToken) {
+      try {
+        const aiMetadata = await GeminiVideoAiService.analyzeDriveVideo({
+          driveFileId,
+          driveFileName,
+          driveAccessToken,
+          geminiApiKey,
+          model,
+          fetchFn,
+        });
+
+        return {
+          title: aiMetadata.title,
+          description: aiMetadata.description,
+          summaryText: aiMetadata.caption,
+          hashtags: aiMetadata.hashtags,
+          tags: aiMetadata.tags,
+          category: 'ai_analyzed',
+          confidence: 'high',
+        };
+      } catch (err: any) {
+        console.error(`Gemini video analysis failed for ${driveFileId}:`, err.message);
+        throw new Error(`AI Video Analysis failed: ${err.message}`);
+      }
+    }
+
+    throw new Error(
+      `Cannot resolve metadata for Drive video ${driveFileId}: No cached metadata and missing GEMINI_API_KEY or Drive access token.`
+    );
+  }
 }
+

@@ -54,7 +54,8 @@
     "test:benchmarks": "tsx tests/extractor-and-scheduler-benchmarks.ts",
     "test:live-render": "tsx tests/live-render-single-extraction.ts",
     "test:drive-fifo": "tsx tests/drive-fifo-queue.test.ts",
-    "test:ai-investigation": "tsx tests/ai-video-analysis-investigation.test.ts"
+    "test:ai-investigation": "tsx tests/ai-video-analysis-investigation.test.ts",
+    "test:gemini-e2e": "tsx tests/gemini-video-ai-e2e.test.ts"
   },
   "dependencies": {
     "lucide-react": "^1.70.0",
