@@ -55,6 +55,7 @@
     "test:live-render": "tsx tests/live-render-single-extraction.ts",
     "test:drive-fifo": "tsx tests/drive-fifo-queue.test.ts",
     "test:drive-scheduler": "tsx tests/drive-shorts-scheduler.test.ts",
+    "test:simulation": "tsx tests/drive-to-youtube-e2e-simulation.test.ts",
     "test:ai-investigation": "tsx tests/ai-video-analysis-investigation.test.ts",
     "test:gemini-e2e": "tsx tests/gemini-video-ai-e2e.test.ts"
   },
