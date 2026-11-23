@@ -376,7 +376,7 @@ The complete 2-day staging simulation (`tests/drive-to-youtube-e2e-simulation.te
 - **Confirmed Total Cost: ₹0 / month**.
 - **Google Drive API v3**: Free quota (1,000,000 queries/day; our 5 uploads use <50 queries/day).
 - **Google Gemini API**: Free tier for `gemini-3.8-flash` supports up to 15 RPM and 1M tokens/minute (our 5 uploads/day use ~0.003 RPM).
-- **YouTube Data API v3**: 10,000 units/day quota. Each video upload costs 1,600 units. 5 uploads/day cost 8,000 units (80% of daily quota, comfortably within ₹0 free allocation).
+- **YouTube Data API v3**: Operates under a dedicated **Video Upload Bucket** (`videos.insert`) documented at 100 calls/day, with a cost of 1 unit per upload call (corrected from legacy 1,600 units/call calculation). Our 5 scheduled Shorts per day consume exactly 5 units (only 5% of the 100 uploads/day allocation), leaving 95% headroom with zero quota strain.
 - **Cloudflare Workers & D1**: Free plan includes 100,000 requests/day, 5M D1 reads/month, and 100,000 D1 writes/month (our automation uses <0.5% of free tier).
 - **Zero Paid Dependencies**: No paid third-party APIs, proxies, or SaaS subscriptions required.
 
