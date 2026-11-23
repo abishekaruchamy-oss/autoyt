@@ -18,6 +18,7 @@ import { YouTubeService } from '../src/server/services/youtubeService';
 import { signUploadReceipt } from '../src/server/backfill/uploadProvenance';
 import { validateAndSanitizeYouTubeMetadata } from '../src/server/metadata/TopicMetadataService';
 import { SequentialSchedulerService } from '../src/server/queue/SequentialSchedulerService';
+import { DriveShortsSchedulerService } from '../src/server/queue/DriveShortsSchedulerService';
 
 export interface CloudflareEnv {
   DB?: any; // Cloudflare D1 Database binding
@@ -40,6 +41,9 @@ export interface CloudflareEnv {
   POLLING_INTERVAL_MINUTES?: string;
   STAGING_DIAGNOSTIC_KEY?: string;
   ENABLE_STAGING_SCHEDULER_CRON?: string;
+  ENABLE_DRIVE_SHORTS_SCHEDULER?: string;
+  GEMINI_API_KEY?: string;
+  GEMINI_MODEL?: string;
   WORKER_SELF_REFERENCE?: any;
 }
 
@@ -50,6 +54,9 @@ const FORWARDED_ENV_KEYS = [
   'DISABLE_AUTOMATIC_BACKFILL',
   'DISABLE_AUTOMATIC_UPLOADS',
   'ENABLE_STAGING_SCHEDULER_CRON',
+  'ENABLE_DRIVE_SHORTS_SCHEDULER',
+  'GEMINI_API_KEY',
+  'GEMINI_MODEL',
   'GOOGLE_CLIENT_ID',
   'GOOGLE_CLIENT_SECRET',
   'GOOGLE_REDIRECT_URI',
@@ -560,8 +567,32 @@ export default {
       env.ENABLE_STAGING_SCHEDULER_CRON === 'true' ||
       process.env.ENABLE_STAGING_SCHEDULER_CRON === 'true';
 
+    const enableDriveShortsScheduler =
+      env.ENABLE_DRIVE_SHORTS_SCHEDULER === 'true' ||
+      process.env.ENABLE_DRIVE_SHORTS_SCHEDULER === 'true';
+
     // Staging and Passive Guard: Do not execute general background polling or publishing in staging
     if (isStagingPassive) {
+      if (enableDriveShortsScheduler) {
+        console.log(`[Cloudflare Cron] Dedicated Drive Shorts Scheduler trigger executing at ${new Date(event.scheduledTime).toISOString()}...`);
+        ctx.waitUntil(
+          (async () => {
+            try {
+              const driveResult = await DriveShortsSchedulerService.processSchedulerTick();
+              console.log(
+                `[Cloudflare Cron] Drive Shorts Scheduler tick: ${driveResult.status} (${driveResult.message})`
+              );
+            } catch (err) {
+              console.error(
+                '[Cloudflare Cron] Drive Shorts Scheduler execution failed:',
+                (err as Error).message
+              );
+            }
+          })()
+        );
+        return;
+      }
+
       if (enableStagingScheduler) {
         console.log(`[Cloudflare Cron] Dedicated staging sequential scheduler trigger executing at ${new Date(event.scheduledTime).toISOString()}...`);
         ctx.waitUntil(
@@ -596,6 +627,11 @@ export default {
 
           const schedulerResult = await SequentialSchedulerService.processBatchTick();
           console.log(`[Cloudflare Cron] Sequential scheduler tick: ${schedulerResult.status} (${schedulerResult.message})`);
+
+          if (enableDriveShortsScheduler) {
+            const driveResult = await DriveShortsSchedulerService.processSchedulerTick();
+            console.log(`[Cloudflare Cron] Drive Shorts scheduler tick: ${driveResult.status} (${driveResult.message})`);
+          }
         } catch (err) {
           console.error('[Cloudflare Cron] Execution failed:', (err as Error).message);
         }

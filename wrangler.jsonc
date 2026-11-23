@@ -33,7 +33,10 @@
     "staging": {
       "name": "autoshorts-staging",
       "triggers": {
-        "crons": []
+        "crons": [
+          "30 2,5,8,11,14 * * *",
+          "*/30 * * * *"
+        ]
       },
       "vars": {
         "ENVIRONMENT": "staging",
@@ -43,6 +46,8 @@
         "DISABLE_SCHEDULED_POLLING": "true",
         "DISABLE_AUTOMATIC_BACKFILL": "true",
         "DISABLE_AUTOMATIC_UPLOADS": "true",
+        "ENABLE_DRIVE_SHORTS_SCHEDULER": "true",
+        "GEMINI_MODEL": "gemini-3.8-flash",
         "STAGING_DIAGNOSTIC_KEY": "autoshorts-staging-diagnostic-token-2026"
       },
       "d1_databases": [
