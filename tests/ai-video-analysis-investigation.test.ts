@@ -355,7 +355,7 @@ async function runInvestigationTests() {
     description: parsedA.description,
     hashtags_json: JSON.stringify(parsedA.hashtags),
     tags_json: JSON.stringify(parsedA.tags),
-    ai_model: 'gemini-2.0-flash',
+    ai_model: 'gemini-3.8-flash',
     generation_status: 'COMPLETED',
     created_at: new Date().toISOString(),
     updated_at: new Date().toISOString(),

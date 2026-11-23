@@ -50,7 +50,7 @@ async function runPhase3bTests() {
     hashtags: ['#shorts', '#illusion', '#science', '#mindblown'],
     tags: ['illusion', 'science', 'vision', 'brain'],
   });
-  const validResult = VideoAiMetadataValidator.parseAndValidate(cleanJson, 'gemini-2.0-flash');
+  const validResult = VideoAiMetadataValidator.parseAndValidate(cleanJson, 'gemini-3.8-flash');
   assert(validResult.title.length <= 70, 'Title within 70 chars');
   assert(validResult.caption.length > 10, 'Caption is non-empty sentence');
   assert(validResult.hashtags.includes('#shorts'), 'Hashtags contain #shorts');
@@ -60,7 +60,7 @@ async function runPhase3bTests() {
   const fencedJson = `\`\`\`json
 ${cleanJson}
 \`\`\``;
-  const fencedResult = VideoAiMetadataValidator.parseAndValidate(fencedJson, 'gemini-2.0-flash');
+  const fencedResult = VideoAiMetadataValidator.parseAndValidate(fencedJson, 'gemini-3.8-flash');
   assert(fencedResult.title === validResult.title, 'Successfully stripped ```json fences');
 
   // Test 1.3: Excessive title length rejection
@@ -393,14 +393,14 @@ ${cleanJson}
   const liveKey = process.env.GEMINI_API_KEY;
   if (liveKey) {
     console.log('  [LIVE GEMINI API TEST]: GEMINI_API_KEY detected in environment. Querying Google API...');
-    const liveModel = process.env.GEMINI_MODEL || 'gemini-2.0-flash';
+    const liveModel = process.env.GEMINI_MODEL || 'gemini-3.8-flash';
     const isAvailable = await GeminiVideoAiService.checkModelAvailability(liveKey, liveModel);
     assert(isAvailable, `Live Google API confirms model '${liveModel}' is active and supports generateContent`);
   } else {
     console.log('  [MOCK CONTRACT TEST]: GEMINI_API_KEY is not set in local shell environment.');
     console.log('  -> Mock contract test executed successfully to verify API request/response format.');
     console.log('  -> Live provider verification will occur once GEMINI_API_KEY secret is configured.');
-    assert(true, 'Mock contract format verified for Gemini 2.0 Flash REST protocol');
+    assert(true, 'Mock contract format verified for Gemini 3.8 Flash REST protocol');
   }
 
   console.log('\n================================================================');

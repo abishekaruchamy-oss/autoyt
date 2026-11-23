@@ -25,7 +25,7 @@ export class VideoAiMetadataValidator {
   /**
    * Validates and sanitizes raw AI response text into structured Shorts metadata.
    */
-  static parseAndValidate(rawText: string, modelName: string = 'gemini-2.0-flash'): GeminiShortsMetadata {
+  static parseAndValidate(rawText: string, modelName: string = 'gemini-3.8-flash'): GeminiShortsMetadata {
     if (!rawText || typeof rawText !== 'string') {
       throw new Error('AI response text is empty or invalid');
     }
@@ -291,7 +291,7 @@ export class GeminiVideoAiService {
       driveFileName,
       driveAccessToken,
       geminiApiKey,
-      model = process.env.GEMINI_MODEL || 'gemini-2.0-flash',
+      model = process.env.GEMINI_MODEL || 'gemini-3.8-flash',
       fetchFn = fetch,
       skipProviderDeletion = false,
     } = options;
