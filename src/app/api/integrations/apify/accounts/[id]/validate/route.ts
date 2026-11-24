@@ -41,11 +41,15 @@ export async function POST(
     const nowIso = new Date().toISOString();
 
     if (validation.valid && validation.user) {
+      const safePlan = typeof validation.user.plan === 'string'
+        ? validation.user.plan.trim()
+        : (validation.user.plan as any)?.id || account.plan_type || 'FREE';
+
       await Repository.updateApifyAccount(id, {
         connection_status: 'CONNECTED',
         user_id: validation.user.id,
         username: validation.user.username,
-        plan_type: validation.user.plan || account.plan_type,
+        plan_type: String(safePlan),
         last_validated_at: nowIso,
         last_error: null,
       });

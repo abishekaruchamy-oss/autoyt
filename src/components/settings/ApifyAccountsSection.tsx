@@ -25,6 +25,7 @@ export function ApifyAccountsSection() {
 
   // Modal State
   const [isModalOpen, setIsModalOpen] = useState(false);
+  const [modalError, setModalError] = useState<string | null>(null);
   const [accountName, setAccountName] = useState('');
   const [apiToken, setApiToken] = useState('');
   const [monthlyBudgetUsd, setMonthlyBudgetUsd] = useState('5.0');
@@ -58,11 +59,15 @@ export function ApifyAccountsSection() {
 
   const handleConnect = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!apiToken.trim()) return;
+    if (!apiToken.trim()) {
+      setModalError('Apify API token is required.');
+      return;
+    }
 
     try {
       setSubmitting(true);
       setError(null);
+      setModalError(null);
       setSuccessMsg(null);
 
       const res = await fetchJsonWithTimeout<{
@@ -84,13 +89,16 @@ export function ApifyAccountsSection() {
       if (res.ok && res.data?.success) {
         setSuccessMsg(res.data.message || 'Apify account connected successfully.');
         setIsModalOpen(false);
+        setModalError(null);
         setAccountName('');
         setApiToken('');
         setMonthlyBudgetUsd('5.0');
         setIsDefault(false);
         await fetchAccounts();
       } else {
-        setError(res.error || res.data?.error || 'Validation failed. Please check your token.');
+        const errMsg = res.error || res.data?.error || 'Validation failed. Please check your token.';
+        setModalError(errMsg);
+        setError(errMsg);
       }
     } finally {
       setSubmitting(false);
@@ -173,7 +181,10 @@ export function ApifyAccountsSection() {
         </div>
 
         <button
-          onClick={() => setIsModalOpen(true)}
+          onClick={() => {
+            setModalError(null);
+            setIsModalOpen(true);
+          }}
           className="px-4 py-2 rounded-xl text-xs font-bold bg-amber-500 hover:bg-amber-400 text-zinc-950 flex items-center justify-center gap-2 transition-all shadow-md shadow-amber-500/20"
         >
           <Plus className="w-4 h-4" />
@@ -305,7 +316,10 @@ export function ApifyAccountsSection() {
                 Connect Apify Account
               </h3>
               <button
-                onClick={() => setIsModalOpen(false)}
+                onClick={() => {
+                  setModalError(null);
+                  setIsModalOpen(false);
+                }}
                 className="text-zinc-400 hover:text-white text-sm"
               >
                 ✕
@@ -378,10 +392,20 @@ export function ApifyAccountsSection() {
                 </label>
               </div>
 
+              {modalError && (
+                <div className="bg-rose-500/10 border border-rose-500/20 text-rose-400 px-3.5 py-2.5 rounded-xl text-xs flex items-center gap-2">
+                  <AlertTriangle className="w-4 h-4 shrink-0" />
+                  <span>{modalError}</span>
+                </div>
+              )}
+
               <div className="flex items-center justify-end gap-3 pt-3">
                 <button
                   type="button"
-                  onClick={() => setIsModalOpen(false)}
+                  onClick={() => {
+                    setModalError(null);
+                    setIsModalOpen(false);
+                  }}
                   className="px-4 py-2 rounded-xl text-xs font-medium text-zinc-400 hover:text-white"
                 >
                   Cancel

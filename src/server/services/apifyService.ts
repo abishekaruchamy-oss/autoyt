@@ -110,13 +110,21 @@ export class ApifyService {
       const json: any = await response.json();
       const userData = json?.data || json;
 
+      // Extract plan string safely (Apify /v2/users/me returns plan as { id: 'Free', description: '...', isEnabled: true })
+      let planStr = 'FREE';
+      if (typeof userData.plan === 'string') {
+        planStr = userData.plan.trim();
+      } else if (userData.plan && typeof userData.plan === 'object') {
+        planStr = (userData.plan.id || userData.plan.name || userData.plan.type || 'FREE').toString().trim();
+      }
+
       return {
         valid: true,
         user: {
-          id: userData.id || userData.userId || 'unknown_id',
-          username: userData.username || userData.name || 'Apify User',
-          email: userData.email,
-          plan: userData.plan?.type || userData.plan || 'FREE',
+          id: String(userData.id || userData.userId || 'unknown_id'),
+          username: String(userData.username || userData.name || 'Apify User'),
+          email: typeof userData.email === 'string' ? userData.email : undefined,
+          plan: String(planStr),
         },
       };
     } catch (err: any) {

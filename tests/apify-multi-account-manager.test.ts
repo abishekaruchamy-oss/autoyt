@@ -142,6 +142,96 @@ async function runApifyMultiAccountTests() {
   assert.strictEqual(remaining[0].id, 'apify_acc_2');
   console.log(`  ✓ Account 1 disconnected cleanly without affecting Account 2.`);
 
+  // 7. Regression: Real-World Apify /v2/users/me Plan Object & D1 Type Safety
+  console.log('\n[Test 7] Regression: Real Apify /v2/users/me Plan Object Schema & D1 Binding Safety:');
+  const mockFetchRealApifyMe = async (): Promise<Response> => {
+    return new Response(
+      JSON.stringify({
+        data: {
+          id: 'w64b7389a12bc90fe',
+          username: 'abishek_autoshorts',
+          email: 'operator@example.com',
+          plan: {
+            id: 'Free',
+            description: 'Free plan tier with $5 monthly credits',
+            isEnabled: true,
+            monthlyBasePriceUsd: 0,
+            monthlyUsageCreditsUsd: 5,
+            maxMonthlyUsageUsd: 5,
+            maxActorMemoryGbytes: 32,
+          },
+        },
+      }),
+      { status: 200, headers: { 'Content-Type': 'application/json' } }
+    );
+  };
+
+  const realValidation = await ApifyService.validateToken('apify_api_real_token_123', mockFetchRealApifyMe as any);
+  assert.strictEqual(realValidation.valid, true);
+  assert.strictEqual(typeof realValidation.user?.plan, 'string', 'Plan must be a sanitized string, not an object');
+  assert.strictEqual(realValidation.user?.plan, 'Free');
+  console.log(`  ✓ Real Apify plan object successfully resolved to string: "${realValidation.user?.plan}"`);
+
+  // Verify simulated Cloudflare D1 strict type check (.bind rejects typeof object)
+  const simulatedD1Bind = (...args: any[]) => {
+    for (const [idx, arg] of args.entries()) {
+      if (typeof arg === 'object' && arg !== null) {
+        throw new Error(`D1_TYPE_ERROR: Type 'object' not supported for value '${arg}' at parameter index ${idx}`);
+      }
+    }
+    return { success: true };
+  };
+
+  // Reproduce the original failure condition:
+  const rawPlanObject = { id: 'Free', isEnabled: true };
+  assert.throws(
+    () => simulatedD1Bind('id_1', 'Account', rawPlanObject),
+    /D1_TYPE_ERROR: Type 'object' not supported/,
+    'Original code must throw D1_TYPE_ERROR when plain object is passed'
+  );
+  console.log('  ✓ Original D1_TYPE_ERROR successfully reproduced with raw object binding.');
+
+  // Verify that sanitized values pass simulated D1 bind without error:
+  const { sanitizeD1Value } = await import('../src/server/db/repository');
+  const sanitizedPlan = sanitizeD1Value(rawPlanObject, 'plan_type');
+  assert.strictEqual(typeof sanitizedPlan, 'string');
+  assert.strictEqual(sanitizedPlan, 'Free');
+  assert.doesNotThrow(() => {
+    simulatedD1Bind(
+      sanitizeD1Value('id_1'),
+      sanitizeD1Value('Account'),
+      sanitizeD1Value(rawPlanObject, 'plan_type'),
+      sanitizeD1Value(true),
+      sanitizeD1Value(5.0),
+      sanitizeD1Value(null)
+    );
+  });
+  console.log('  ✓ Sanitized values passed strict D1 binding simulation without error.');
+
+  // Test adding account with real-world validation output
+  const regressionAccount: ApifyAccount = {
+    id: 'apify_acc_regression',
+    account_name: 'autoshorts-apify',
+    user_id: realValidation.user!.id,
+    username: realValidation.user!.username,
+    encrypted_api_token: encryptToken('apify_api_regression_token'),
+    plan_type: realValidation.user!.plan || 'FREE',
+    monthly_budget_usd: 5.0,
+    current_month_usage_usd: 0.0,
+    is_default: true,
+    is_active: true,
+    connection_status: 'CONNECTED',
+    created_at: new Date().toISOString(),
+    updated_at: new Date().toISOString(),
+  };
+
+  await Repository.addApifyAccount(regressionAccount);
+  const fetched = await Repository.getApifyAccount('apify_acc_regression');
+  assert.strictEqual(fetched?.plan_type, 'Free');
+  assert.strictEqual(fetched?.monthly_budget_usd, 5.0);
+  assert.strictEqual(decryptToken(fetched!.encrypted_api_token), 'apify_api_regression_token');
+  console.log('  ✓ Regression account registered and read back successfully with string plan_type and AES-256-GCM decrypted token.');
+
   console.log('\n================================================================');
   console.log('🎉 ALL APIFY MULTI-ACCOUNT TESTS PASSED');
   console.log('================================================================\n');

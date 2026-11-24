@@ -201,6 +201,36 @@ if (!globalStore.__store) {
 }
 const store = globalStore.__store;
 
+/**
+ * Sanitizes any JavaScript value for safe Cloudflare D1 .bind() execution.
+ * Cloudflare D1 strictly supports only: string, number, null, ArrayBuffer.
+ * Passing plain JavaScript objects throws:
+ * D1_TYPE_ERROR: Type 'object' not supported for value '[object Object]'
+ */
+export function sanitizeD1Value(val: any, columnName?: string): string | number | null {
+  if (val === undefined || val === null) {
+    return null;
+  }
+  if (typeof val === 'boolean') {
+    return val ? 1 : 0;
+  }
+  if (typeof val === 'number') {
+    return Number.isFinite(val) ? val : null;
+  }
+  if (typeof val === 'bigint') {
+    return Number(val);
+  }
+  if (typeof val === 'object') {
+    // If it's a known plan object from Apify (/v2/users/me returns { id: 'Free', description: '...', isEnabled: true })
+    if (columnName === 'plan_type' || (val && typeof (val as any).id === 'string' && (val as any).isEnabled !== undefined)) {
+      return String((val as any).id || (val as any).name || (val as any).type || 'FREE');
+    }
+    // If it's an array or structured object intended for a JSON column
+    return JSON.stringify(val);
+  }
+  return String(val);
+}
+
 export class Repository {
   /**
    * Configures or overrides the active Cloudflare D1 database.
@@ -4564,23 +4594,23 @@ export class Repository {
       `);
       await stmt
         .bind(
-          account.id,
-          account.account_name,
-          account.user_id || null,
-          account.username || null,
-          account.encrypted_api_token,
-          account.plan_type,
-          account.monthly_budget_usd,
-          account.current_month_usage_usd,
+          sanitizeD1Value(account.id),
+          sanitizeD1Value(account.account_name),
+          sanitizeD1Value(account.user_id),
+          sanitizeD1Value(account.username),
+          sanitizeD1Value(account.encrypted_api_token),
+          sanitizeD1Value(account.plan_type, 'plan_type'),
+          typeof account.monthly_budget_usd === 'number' ? account.monthly_budget_usd : Number(account.monthly_budget_usd) || 5.0,
+          typeof account.current_month_usage_usd === 'number' ? account.current_month_usage_usd : Number(account.current_month_usage_usd) || 0.0,
           account.is_default ? 1 : 0,
           account.is_active ? 1 : 0,
-          account.connection_status,
-          account.last_validated_at || null,
-          account.last_successful_run_at || null,
-          account.last_error || null,
-          account.actor_permissions_json || '[]',
-          account.created_at,
-          account.updated_at
+          sanitizeD1Value(account.connection_status),
+          sanitizeD1Value(account.last_validated_at),
+          sanitizeD1Value(account.last_successful_run_at),
+          sanitizeD1Value(account.last_error),
+          sanitizeD1Value(account.actor_permissions_json),
+          sanitizeD1Value(account.created_at),
+          sanitizeD1Value(account.updated_at)
         )
         .run();
       return true;
@@ -4588,7 +4618,11 @@ export class Repository {
       if (account.is_default) {
         store.apifyAccounts.forEach((a) => (a.is_default = false));
       }
-      store.apifyAccounts.push({ ...account });
+      const normalizedAccount = {
+        ...account,
+        plan_type: (sanitizeD1Value(account.plan_type, 'plan_type') as string) || 'FREE',
+      };
+      store.apifyAccounts.push(normalizedAccount);
       return true;
     }
   }
@@ -4722,11 +4756,7 @@ export class Repository {
       for (const [key, val] of Object.entries(updates)) {
         if (key === 'id') continue;
         clauses.push(`${key} = ?`);
-        if (typeof val === 'boolean') {
-          values.push(val ? 1 : 0);
-        } else {
-          values.push(val === undefined ? null : val);
-        }
+        values.push(sanitizeD1Value(val, key));
       }
       clauses.push('updated_at = ?');
       values.push(nowIso);
@@ -4741,9 +4771,13 @@ export class Repository {
       if (updates.is_default) {
         store.apifyAccounts.forEach((a) => (a.is_default = false));
       }
+      const normalizedUpdates = { ...updates };
+      if (normalizedUpdates.plan_type !== undefined) {
+        normalizedUpdates.plan_type = (sanitizeD1Value(normalizedUpdates.plan_type, 'plan_type') as string) || 'FREE';
+      }
       store.apifyAccounts[idx] = {
         ...store.apifyAccounts[idx],
-        ...updates,
+        ...normalizedUpdates,
         updated_at: nowIso,
       };
       return true;
@@ -4908,11 +4942,7 @@ export class Repository {
       for (const [key, val] of Object.entries(updates)) {
         if (key === 'id') continue;
         clauses.push(`${key} = ?`);
-        if (typeof val === 'boolean') {
-          values.push(val ? 1 : 0);
-        } else {
-          values.push(val === undefined ? null : val);
-        }
+        values.push(sanitizeD1Value(val, key));
       }
       clauses.push('updated_at = ?');
       values.push(nowIso);
@@ -5193,11 +5223,7 @@ export class Repository {
       for (const [key, val] of Object.entries(updates)) {
         if (key === 'shortcode') continue;
         clauses.push(`${key} = ?`);
-        if (typeof val === 'boolean') {
-          values.push(val ? 1 : 0);
-        } else {
-          values.push(val === undefined ? null : val);
-        }
+        values.push(sanitizeD1Value(val, key));
       }
       clauses.push('updated_at = ?');
       values.push(nowIso);
@@ -5493,11 +5519,7 @@ export class Repository {
       for (const [key, val] of Object.entries(updates)) {
         if (key === 'id') continue;
         clauses.push(`${key} = ?`);
-        if (typeof val === 'boolean') {
-          values.push(val ? 1 : 0);
-        } else {
-          values.push(val === undefined ? null : val);
-        }
+        values.push(sanitizeD1Value(val, key));
       }
       clauses.push('updated_at = ?');
       values.push(nowIso);

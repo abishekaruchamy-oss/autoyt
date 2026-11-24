@@ -78,44 +78,67 @@ export async function POST(req: NextRequest) {
     const encryptedToken = encryptToken(cleanToken);
     const nowIso = new Date().toISOString();
 
-    // Check if this is the first account, making it default automatically
     const existingAccounts = await Repository.listApifyAccounts();
-    const makeDefault = isDefault || existingAccounts.length === 0;
+    const existing = existingAccounts.find(
+      (a) => a.user_id === validation.user?.id || (a.username && a.username === validation.user?.username)
+    );
 
-    const newAccount: ApifyAccount = {
-      id: `apify_${randomUUID()}`,
-      account_name: cleanName,
+    let targetId = existing?.id || `apify_${randomUUID()}`;
+    const makeDefault = isDefault || (existing ? existing.is_default : existingAccounts.length === 0);
+
+    const safePlanType = typeof validation.user.plan === 'string'
+      ? validation.user.plan.trim()
+      : (validation.user.plan as any)?.id || (validation.user.plan as any)?.name || 'FREE';
+
+    if (existing) {
+      await Repository.updateApifyAccount(existing.id, {
+        account_name: cleanName !== 'Apify Account' ? cleanName : existing.account_name,
+        encrypted_api_token: encryptedToken,
+        plan_type: String(safePlanType),
+        monthly_budget_usd: Number(monthlyBudgetUsd) || existing.monthly_budget_usd || 5.0,
+        is_active: true,
+        connection_status: 'CONNECTED',
+        last_validated_at: nowIso,
+        last_error: null,
+        is_default: makeDefault,
+      });
+    } else {
+      const newAccount: ApifyAccount = {
+        id: targetId,
+        account_name: cleanName,
+        user_id: validation.user.id,
+        username: validation.user.username,
+        encrypted_api_token: encryptedToken,
+        plan_type: String(safePlanType),
+        monthly_budget_usd: Number(monthlyBudgetUsd) || 5.0,
+        current_month_usage_usd: 0.0,
+        is_default: makeDefault,
+        is_active: true,
+        connection_status: 'CONNECTED',
+        last_validated_at: nowIso,
+        created_at: nowIso,
+        updated_at: nowIso,
+      };
+      await Repository.addApifyAccount(newAccount);
+    }
+
+    const savedAccount = await Repository.getApifyAccount(targetId);
+
+    const dto: ApifyAccountPublicDto = {
+      id: targetId,
+      account_name: savedAccount?.account_name || cleanName,
       user_id: validation.user.id,
       username: validation.user.username,
-      encrypted_api_token: encryptedToken,
-      plan_type: validation.user.plan || 'FREE',
-      monthly_budget_usd: Number(monthlyBudgetUsd) || 5.0,
-      current_month_usage_usd: 0.0,
-      is_default: makeDefault,
+      token_preview: ApifyService.maskApifyToken(cleanToken),
+      plan_type: savedAccount?.plan_type || validation.user.plan || 'FREE',
+      monthly_budget_usd: savedAccount?.monthly_budget_usd || Number(monthlyBudgetUsd) || 5.0,
+      current_month_usage_usd: savedAccount?.current_month_usage_usd || 0.0,
+      is_default: savedAccount?.is_default || makeDefault,
       is_active: true,
       connection_status: 'CONNECTED',
       last_validated_at: nowIso,
-      created_at: nowIso,
+      created_at: savedAccount?.created_at || nowIso,
       updated_at: nowIso,
-    };
-
-    await Repository.addApifyAccount(newAccount);
-
-    const dto: ApifyAccountPublicDto = {
-      id: newAccount.id,
-      account_name: newAccount.account_name,
-      user_id: newAccount.user_id,
-      username: newAccount.username,
-      token_preview: ApifyService.maskApifyToken(cleanToken),
-      plan_type: newAccount.plan_type,
-      monthly_budget_usd: newAccount.monthly_budget_usd,
-      current_month_usage_usd: newAccount.current_month_usage_usd,
-      is_default: newAccount.is_default,
-      is_active: newAccount.is_active,
-      connection_status: newAccount.connection_status,
-      last_validated_at: newAccount.last_validated_at,
-      created_at: newAccount.created_at,
-      updated_at: newAccount.updated_at,
     };
 
     return NextResponse.json({
