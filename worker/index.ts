@@ -544,7 +544,7 @@ export default {
       if (env.GEMINI_API_KEY || process.env.GEMINI_API_KEY) {
         try {
           const geminiKey = (env.GEMINI_API_KEY || process.env.GEMINI_API_KEY) as string;
-          const targetModel = env.GEMINI_MODEL || process.env.GEMINI_MODEL || 'gemini-3.8-flash';
+          const targetModel = (requestBody.modelOverride as string) || env.GEMINI_MODEL || process.env.GEMINI_MODEL || 'gemini-3.8-flash';
 
           const isModelAvailable = await GeminiVideoAiService.checkModelAvailability(
             geminiKey,
@@ -555,29 +555,70 @@ export default {
           let smokeTestResult = 'NOT_RUN';
           let httpStatus = 0;
           let smokeResponseText = '';
+          let availableModelsList: string[] = [];
+
+          if (requestBody.listGeminiModels) {
+            try {
+              const listRes = await fetch(`https://generativelanguage.googleapis.com/v1beta/models?key=${geminiKey}`, {
+                signal: AbortSignal.timeout(10000),
+              });
+              if (listRes.ok) {
+                const listData = (await listRes.json()) as any;
+                availableModelsList = (listData.models || [])
+                  .filter((m: any) => m.supportedGenerationMethods?.includes('generateContent'))
+                  .map((m: any) => m.name.replace(/^models\//, ''));
+              }
+            } catch {}
+          }
 
           if (requestBody.executeGeminiSmokeTest) {
             // Minimal text-only smoke test (zero media, zero SSD, zero cost)
             const smokeUrl = `https://generativelanguage.googleapis.com/v1beta/models/${targetModel}:generateContent?key=${geminiKey}`;
-            const smokeRes = await fetch(smokeUrl, {
-              method: 'POST',
-              headers: { 'Content-Type': 'application/json' },
-              body: JSON.stringify({
-                contents: [{ role: 'user', parts: [{ text: 'Respond with exactly: PONG' }] }],
-                generationConfig: { maxOutputTokens: 10, temperature: 0 },
-              }),
-              signal: AbortSignal.timeout(10000),
-            });
+            
+            // Handle transient 503 / 429 high-demand spikes with backoff (up to 3 attempts)
+            let attempts = 0;
+            const maxAttempts = 3;
+            let lastErrBody = '';
 
-            httpStatus = smokeRes.status;
-            if (smokeRes.ok) {
-              const resJson = (await smokeRes.json()) as any;
-              smokeResponseText = resJson.candidates?.[0]?.content?.parts?.[0]?.text?.trim() || 'OK';
-              smokeTestResult = 'PASS';
-            } else {
-              const errBody = await smokeRes.text();
-              smokeResponseText = `HTTP ${smokeRes.status}: ${errBody.slice(0, 100)}`;
-              smokeTestResult = 'FAIL';
+            while (attempts < maxAttempts) {
+              attempts++;
+              try {
+                const smokeRes = await fetch(smokeUrl, {
+                  method: 'POST',
+                  headers: { 'Content-Type': 'application/json' },
+                  body: JSON.stringify({
+                    contents: [{ role: 'user', parts: [{ text: 'Respond with exactly: PONG' }] }],
+                    generationConfig: { maxOutputTokens: 10, temperature: 0 },
+                  }),
+                  signal: AbortSignal.timeout(15000),
+                });
+
+                httpStatus = smokeRes.status;
+                if (smokeRes.ok) {
+                  const resJson = (await smokeRes.json()) as any;
+                  smokeResponseText = resJson.candidates?.[0]?.content?.parts?.[0]?.text?.trim() || 'OK';
+                  smokeTestResult = 'PASS';
+                  break;
+                } else {
+                  lastErrBody = await smokeRes.text();
+                  if ((smokeRes.status === 503 || smokeRes.status === 429) && attempts < maxAttempts) {
+                    await new Promise((resolve) => setTimeout(resolve, attempts * 1500));
+                    continue;
+                  }
+                  smokeResponseText = `HTTP ${smokeRes.status}: ${lastErrBody.slice(0, 500)}`;
+                  smokeTestResult = 'FAIL';
+                  break;
+                }
+              } catch (attemptErr: any) {
+                if (attempts < maxAttempts) {
+                  await new Promise((resolve) => setTimeout(resolve, attempts * 1500));
+                  continue;
+                }
+                httpStatus = 504;
+                smokeResponseText = `Fetch error: ${attemptErr.message}`;
+                smokeTestResult = 'FAIL';
+                break;
+              }
             }
           }
 
@@ -590,6 +631,7 @@ export default {
             smokeTestResult,
             httpStatus: httpStatus || (isModelAvailable ? 200 : 404),
             responseSnippet: smokeResponseText || undefined,
+            availableModels: availableModelsList.length > 0 ? availableModelsList : undefined,
           };
         } catch (geminiErr: any) {
           results.tests.geminiAi = {
