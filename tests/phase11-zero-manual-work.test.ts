@@ -139,6 +139,8 @@ async function runTests() {
   // Test 4: MP4 ftyp signature verification & External Cloud Resolver validation
   console.log('\n[Test 4] MP4 container signature check & external cloud resolver validation...');
   const originalFetch = globalThis.fetch;
+  const origEnv = process.env.ENVIRONMENT;
+  const origPassive = process.env.PASSIVE_STAGING_MODE;
   try {
     globalThis.fetch = (async () =>
       new Response(makeFakeMp4Header(32, 'isom') as unknown as BodyInit, {
@@ -199,7 +201,10 @@ async function runTests() {
 
     // Test 5: Full single-field automated end-to-end pipeline + PUBLIC visibility enforcement + deduplication
     console.log('\n[Test 5] Single-field automated pipeline (Drive archive -> Drive-backed YouTube PUBLIC -> Dedup)...');
+    process.env.ENVIRONMENT = 'production';
+    delete process.env.PASSIVE_STAGING_MODE;
     Repository.resetDemo();
+    await Repository.updateAutomationSettings({ default_visibility: 'public' });
     await Repository.saveRightsDeclaration({
       operatorIdentity: 'operator-admin',
       policyVersion: '1.0.0',
@@ -353,6 +358,9 @@ async function runTests() {
 
     console.log('✓ Full single-field automated pipeline verified: Drive archive -> Drive-backed PUBLIC YouTube upload -> Zero duplicates');
   } finally {
+    process.env.ENVIRONMENT = origEnv;
+    if (origPassive !== undefined) process.env.PASSIVE_STAGING_MODE = origPassive;
+    else delete process.env.PASSIVE_STAGING_MODE;
     globalThis.fetch = originalFetch;
   }
 
