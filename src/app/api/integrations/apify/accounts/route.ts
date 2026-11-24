@@ -2,7 +2,7 @@ import { NextRequest, NextResponse } from 'next/server';
 import { randomUUID } from 'node:crypto';
 import { Repository } from '@/server/db/repository';
 import { ApifyService } from '@/server/services/apifyService';
-import { encryptToken, maskToken } from '@/lib/crypto';
+import { encryptToken, decryptToken, maskToken } from '@/lib/crypto';
 import { ApifyAccount, ApifyAccountPublicDto } from '@/types';
 
 export const runtime = 'nodejs';
