@@ -2697,12 +2697,15 @@ export class Repository {
       blockingReasons.push(`Active profile @${activeProfile.username} is paused.`);
     }
 
-    if (
-      !Number.isInteger(automation.polling_interval_minutes) ||
-      automation.polling_interval_minutes < 1 ||
-      automation.polling_interval_minutes > 1440
-    ) {
-      blockingReasons.push('Polling interval must be configured between 1 and 1440 minutes.');
+    const isPassive = process.env.PASSIVE_STAGING_MODE === 'true';
+    if (!isPassive) {
+      if (
+        !Number.isInteger(automation.polling_interval_minutes) ||
+        automation.polling_interval_minutes < 1 ||
+        automation.polling_interval_minutes > 1440
+      ) {
+        blockingReasons.push('Polling interval must be configured between 1 and 1440 minutes.');
+      }
     }
 
     if (

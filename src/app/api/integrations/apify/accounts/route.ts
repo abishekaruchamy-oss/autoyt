@@ -15,24 +15,34 @@ export async function GET() {
   try {
     const accounts = await Repository.listApifyAccounts();
 
-    const dtos: ApifyAccountPublicDto[] = accounts.map((acc) => ({
-      id: acc.id,
-      account_name: acc.account_name,
-      user_id: acc.user_id,
-      username: acc.username,
-      token_preview: ApifyService.maskApifyToken(acc.encrypted_api_token),
-      plan_type: acc.plan_type,
-      monthly_budget_usd: acc.monthly_budget_usd,
-      current_month_usage_usd: acc.current_month_usage_usd,
-      is_default: acc.is_default,
-      is_active: acc.is_active,
-      connection_status: acc.connection_status,
-      last_validated_at: acc.last_validated_at,
-      last_successful_run_at: acc.last_successful_run_at,
-      last_error: acc.last_error,
-      created_at: acc.created_at,
-      updated_at: acc.updated_at,
-    }));
+    const dtos: ApifyAccountPublicDto[] = accounts.map((acc) => {
+      let preview = '••••••••';
+      try {
+        const plain = decryptToken(acc.encrypted_api_token);
+        preview = ApifyService.maskApifyToken(plain);
+      } catch {
+        preview = ApifyService.maskApifyToken(acc.encrypted_api_token);
+      }
+
+      return {
+        id: acc.id,
+        account_name: acc.account_name,
+        user_id: acc.user_id,
+        username: acc.username,
+        token_preview: preview,
+        plan_type: acc.plan_type,
+        monthly_budget_usd: acc.monthly_budget_usd,
+        current_month_usage_usd: acc.current_month_usage_usd,
+        is_default: acc.is_default,
+        is_active: acc.is_active,
+        connection_status: acc.connection_status,
+        last_validated_at: acc.last_validated_at,
+        last_successful_run_at: acc.last_successful_run_at,
+        last_error: acc.last_error,
+        created_at: acc.created_at,
+        updated_at: acc.updated_at,
+      };
+    });
 
     return NextResponse.json({ success: true, accounts: dtos });
   } catch (err: any) {
