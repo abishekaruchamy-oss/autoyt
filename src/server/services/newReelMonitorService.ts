@@ -247,10 +247,16 @@ export class NewReelMonitorService {
     } = {}
   ): Promise<{ success: boolean; message: string; result?: NewReelDiscoveryResult }> {
     const eventType = payload.eventType || payload.type || 'ACTOR.RUN.SUCCEEDED';
-    const eventData = payload.eventData || payload.data || payload;
-    const runId = eventData.actorRunId || eventData.runId || eventData.id;
-    const actorId = eventData.actorId || eventData.actId || 'apify/instagram-scraper';
-    const datasetId = eventData.defaultDatasetId || eventData.datasetId;
+    const eventData = payload.eventData || payload.data || {};
+    const resource = payload.resource || {};
+    const runId = eventData.actorRunId || eventData.runId || resource.id || eventData.id;
+    const actorId = eventData.actorId || eventData.actId || resource.actId || 'apify/instagram-scraper';
+    const datasetId = eventData.defaultDatasetId || eventData.datasetId || resource.defaultDatasetId;
+
+    // Gracefully handle test/template pings from webhook creation
+    if (String(eventType).includes('{{') || String(runId).includes('{{')) {
+      return { success: true, message: 'Skipped test/template ping from Apify webhook creator.' };
+    }
 
     if (!runId || !datasetId) {
       return { success: false, message: 'Missing actorRunId or defaultDatasetId in webhook payload.' };

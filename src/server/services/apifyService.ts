@@ -158,21 +158,11 @@ export class ApifyService {
     if (timeoutSecs) queryParams.set('timeout', String(timeoutSecs));
 
     if (webhookUrl) {
-      // Configure Apify Webhook for SUCCEEDED or FAILED run states
+      // Configure Apify Webhook for SUCCEEDED or FAILED run states (using default payload structure)
       const webhooks = [
         {
           eventTypes: ['ACTOR.RUN.SUCCEEDED', 'ACTOR.RUN.FAILED'],
           requestUrl: webhookUrl,
-          payloadTemplate: JSON.stringify({
-            userId: '{{userId}}',
-            createdAt: '{{createdAt}}',
-            eventType: '{{eventType}}',
-            eventData: {
-              actorId: '{{eventData.actorId}}',
-              actorRunId: '{{eventData.actorRunId}}',
-              defaultDatasetId: '{{eventData.defaultDatasetId}}',
-            },
-          }),
         },
       ];
       queryParams.set('webhooks', Buffer.from(JSON.stringify(webhooks)).toString('base64'));
