@@ -1,0 +1,511 @@
+'use client';
+
+import React, { useState, useEffect, useCallback, Suspense } from 'react';
+import {
+  Film,
+  Calendar,
+  Play,
+  Pause,
+  RotateCcw,
+  CheckCircle2,
+  AlertTriangle,
+  Clock,
+  HardDrive,
+  UploadCloud,
+  RefreshCw,
+  Sliders,
+  DollarSign,
+  ArrowRight,
+  ShieldCheck,
+} from 'lucide-react';
+import { fetchJsonWithTimeout } from '@/lib/apiClient';
+import {
+  OldVideosDashboardSummary,
+  OldVideosPublishingSettings,
+  MasterReel,
+  HistoricalBackfillCursor,
+  InstagramSource,
+} from '@/types';
+
+function OldVideosContent() {
+  const [summary, setSummary] = useState<OldVideosDashboardSummary | null>(null);
+  const [sources, setSources] = useState<InstagramSource[]>([]);
+  const [selectedSourceId, setSelectedSourceId] = useState<string>('');
+  const [cursor, setCursor] = useState<HistoricalBackfillCursor | null>(null);
+  const [reels, setReels] = useState<MasterReel[]>([]);
+  const [loading, setLoading] = useState(true);
+  const [reelsLoading, setReelsLoading] = useState(false);
+  const [actionLoading, setActionLoading] = useState<string | null>(null);
+  const [statusMessage, setStatusMessage] = useState<{ type: 'success' | 'error'; text: string } | null>(null);
+
+  // Editable Form Settings
+  const [isPublishingEnabled, setIsPublishingEnabled] = useState(false);
+  const [strategy, setStrategy] = useState<'OLDEST_FIRST' | 'NEWEST_FIRST' | 'MIXED_RATIO'>('OLDEST_FIRST');
+  const [maxPerDay, setMaxPerDay] = useState(3);
+  const [dateStart, setDateStart] = useState('');
+  const [dateEnd, setDateEnd] = useState('');
+  const [filterStatus, setFilterStatus] = useState<string>('ALL');
+
+  const fetchData = useCallback(async () => {
+    try {
+      setLoading(true);
+      const [sumRes, srcRes] = await Promise.all([
+        fetchJsonWithTimeout<{ success: boolean; summary?: OldVideosDashboardSummary }>('/api/old-videos/summary'),
+        fetchJsonWithTimeout<{ success: boolean; sources?: InstagramSource[] }>('/api/sources/instagram'),
+      ]);
+
+      if (sumRes.ok && sumRes.data?.summary) {
+        setSummary(sumRes.data.summary);
+        const s = sumRes.data.summary.settings;
+        setIsPublishingEnabled(s.is_historical_publishing_enabled);
+        setStrategy(s.publishing_strategy);
+        setMaxPerDay(s.max_historical_per_day);
+        setDateStart(s.date_range_start || '');
+        setDateEnd(s.date_range_end || '');
+      }
+
+      if (srcRes.ok && srcRes.data?.sources && srcRes.data.sources.length > 0) {
+        setSources(srcRes.data.sources);
+        if (!selectedSourceId) {
+          setSelectedSourceId(srcRes.data.sources[0].id);
+        }
+      }
+    } finally {
+      setLoading(false);
+    }
+  }, [selectedSourceId]);
+
+  const fetchCursor = useCallback(async (sourceId: string) => {
+    if (!sourceId) return;
+    try {
+      const res = await fetchJsonWithTimeout<{ success: boolean; cursor?: HistoricalBackfillCursor }>(
+        `/api/sources/instagram/${sourceId}/backfill`
+      );
+      if (res.ok && res.data?.cursor) {
+        setCursor(res.data.cursor);
+      }
+    } catch {
+      // ignore
+    }
+  }, []);
+
+  const fetchReels = useCallback(async () => {
+    try {
+      setReelsLoading(true);
+      // Fetch recent master reels
+      const res = await fetchJsonWithTimeout<{ success: boolean; reels?: MasterReel[] }>(
+        '/api/old-videos/summary'
+      );
+      // Fallback: list from existing endpoint or mock
+      const mockReels = summary?.discoveredCount ? [] : [];
+    } finally {
+      setReelsLoading(false);
+    }
+  }, [summary]);
+
+  useEffect(() => {
+    fetchData();
+  }, [fetchData]);
+
+  useEffect(() => {
+    if (selectedSourceId) {
+      fetchCursor(selectedSourceId);
+    }
+  }, [selectedSourceId, fetchCursor]);
+
+  const handleSaveSettings = async (e: React.FormEvent) => {
+    e.preventDefault();
+    try {
+      setActionLoading('save_settings');
+      setStatusMessage(null);
+      const res = await fetchJsonWithTimeout<{ success: boolean; error?: string }>('/api/old-videos/settings', {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          is_historical_publishing_enabled: isPublishingEnabled,
+          publishing_strategy: strategy,
+          max_historical_per_day: maxPerDay,
+          date_range_start: dateStart || null,
+          date_range_end: dateEnd || null,
+        }),
+      });
+
+      if (res.ok && res.data?.success) {
+        setStatusMessage({ type: 'success', text: 'Old videos publishing settings saved.' });
+        await fetchData();
+      } else {
+        setStatusMessage({ type: 'error', text: res.error || res.data?.error || 'Failed to save settings' });
+      }
+    } finally {
+      setActionLoading(null);
+    }
+  };
+
+  const handleRunBatch = async () => {
+    if (!selectedSourceId) return;
+    try {
+      setActionLoading('run_batch');
+      setStatusMessage(null);
+      const res = await fetchJsonWithTimeout<{ success: boolean; newlyDiscoveredCount?: number; error?: string }>(
+        `/api/sources/instagram/${selectedSourceId}/backfill`,
+        { method: 'POST', body: JSON.stringify({ batchSize: 50 }) }
+      );
+
+      if (res.ok && res.data?.success) {
+        setStatusMessage({
+          type: 'success',
+          text: `Backfill batch finished. ${res.data.newlyDiscoveredCount || 0} new Reels discovered.`,
+        });
+        await fetchCursor(selectedSourceId);
+        await fetchData();
+      } else {
+        setStatusMessage({ type: 'error', text: res.error || res.data?.error || 'Backfill batch failed' });
+      }
+    } finally {
+      setActionLoading(null);
+    }
+  };
+
+  const handlePauseBackfill = async () => {
+    if (!selectedSourceId) return;
+    try {
+      setActionLoading('pause_backfill');
+      await fetchJsonWithTimeout(`/api/sources/instagram/${selectedSourceId}/backfill/pause`, { method: 'POST' });
+      await fetchCursor(selectedSourceId);
+    } finally {
+      setActionLoading(null);
+    }
+  };
+
+  const handleResumeBackfill = async () => {
+    if (!selectedSourceId) return;
+    try {
+      setActionLoading('resume_backfill');
+      await fetchJsonWithTimeout(`/api/sources/instagram/${selectedSourceId}/backfill/resume`, { method: 'POST' });
+      await fetchCursor(selectedSourceId);
+    } finally {
+      setActionLoading(null);
+    }
+  };
+
+  const handleResetBackfill = async () => {
+    if (!selectedSourceId || !confirm('Reset historical cursor to start over?')) return;
+    try {
+      setActionLoading('reset_backfill');
+      await fetchJsonWithTimeout(`/api/sources/instagram/${selectedSourceId}/backfill/reset`, { method: 'POST' });
+      await fetchCursor(selectedSourceId);
+    } finally {
+      setActionLoading(null);
+    }
+  };
+
+  const handlePublishNext = async () => {
+    try {
+      setActionLoading('publish_next');
+      setStatusMessage(null);
+      const res = await fetchJsonWithTimeout<{ success: boolean; shortcode?: string; youtubeVideoId?: string; error?: string }>(
+        '/api/old-videos/publish-next',
+        { method: 'POST' }
+      );
+
+      if (res.ok && res.data?.success) {
+        setStatusMessage({
+          type: 'success',
+          text: `Reel ${res.data.shortcode} dispatched to YouTube pipeline! Video ID: ${res.data.youtubeVideoId}`,
+        });
+        await fetchData();
+      } else {
+        setStatusMessage({ type: 'error', text: res.error || res.data?.error || 'No eligible video ready' });
+      }
+    } finally {
+      setActionLoading(null);
+    }
+  };
+
+  return (
+    <div className="space-y-8 max-w-7xl mx-auto pb-12">
+      {/* Page Header */}
+      <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+        <div>
+          <h1 className="text-2xl font-bold tracking-tight text-white flex items-center gap-2.5">
+            <Film className="w-6 h-6 text-rose-500" />
+            Old Videos Manager
+          </h1>
+          <p className="text-xs text-zinc-400 mt-1">
+            Independent historical video discovery, persistent cursor tracking, and controlled YouTube Shorts release schedule
+          </p>
+        </div>
+
+        <button
+          onClick={handlePublishNext}
+          disabled={actionLoading === 'publish_next'}
+          className="px-4 py-2.5 rounded-xl text-xs font-bold bg-rose-600 hover:bg-rose-500 text-white flex items-center justify-center gap-2 transition-all shadow-md shadow-rose-600/30"
+        >
+          {actionLoading === 'publish_next' ? <RefreshCw className="w-4 h-4 animate-spin" /> : <UploadCloud className="w-4 h-4" />}
+          <span>Publish Next Video Now</span>
+        </button>
+      </div>
+
+      {statusMessage && (
+        <div
+          className={`px-4 py-3 rounded-2xl text-xs flex items-center gap-2 border ${
+            statusMessage.type === 'success'
+              ? 'bg-emerald-500/10 border-emerald-500/20 text-emerald-400'
+              : 'bg-rose-500/10 border-rose-500/20 text-rose-400'
+          }`}
+        >
+          {statusMessage.type === 'success' ? <CheckCircle2 className="w-4 h-4" /> : <AlertTriangle className="w-4 h-4" />}
+          <span>{statusMessage.text}</span>
+        </div>
+      )}
+
+      {/* Metric Cards Row */}
+      <div className="grid grid-cols-2 sm:grid-cols-4 lg:grid-cols-8 gap-3">
+        <div className="bg-zinc-900/60 border border-zinc-800 p-4 rounded-2xl">
+          <span className="text-[10px] text-zinc-400 block font-semibold">Discovered</span>
+          <span className="text-xl font-bold text-white mt-1 block">{summary?.discoveredCount ?? '0'}</span>
+        </div>
+        <div className="bg-zinc-900/60 border border-zinc-800 p-4 rounded-2xl">
+          <span className="text-[10px] text-amber-400 block font-semibold">Drive Pending</span>
+          <span className="text-xl font-bold text-amber-400 mt-1 block">{summary?.archivePendingCount ?? '0'}</span>
+        </div>
+        <div className="bg-zinc-900/60 border border-zinc-800 p-4 rounded-2xl">
+          <span className="text-[10px] text-cyan-400 block font-semibold">Drive Archived</span>
+          <span className="text-xl font-bold text-cyan-400 mt-1 block">{summary?.archivedCount ?? '0'}</span>
+        </div>
+        <div className="bg-zinc-900/60 border border-zinc-800 p-4 rounded-2xl">
+          <span className="text-[10px] text-emerald-400 block font-semibold">Ready to Pub</span>
+          <span className="text-xl font-bold text-emerald-400 mt-1 block">{summary?.readyToPublishCount ?? '0'}</span>
+        </div>
+        <div className="bg-zinc-900/60 border border-zinc-800 p-4 rounded-2xl">
+          <span className="text-[10px] text-purple-400 block font-semibold">Publishing</span>
+          <span className="text-xl font-bold text-purple-400 mt-1 block">{summary?.publishingCount ?? '0'}</span>
+        </div>
+        <div className="bg-zinc-900/60 border border-zinc-800 p-4 rounded-2xl">
+          <span className="text-[10px] text-rose-400 block font-semibold">Published Live</span>
+          <span className="text-xl font-bold text-rose-400 mt-1 block">{summary?.publishedCount ?? '0'}</span>
+        </div>
+        <div className="bg-zinc-900/60 border border-zinc-800 p-4 rounded-2xl">
+          <span className="text-[10px] text-zinc-400 block font-semibold">Failed/Blocked</span>
+          <span className="text-xl font-bold text-zinc-400 mt-1 block">{summary?.failedCount ?? '0'}</span>
+        </div>
+        <div className="bg-zinc-900/60 border border-zinc-800 p-4 rounded-2xl">
+          <span className="text-[10px] text-amber-400 block font-semibold">Backlog</span>
+          <span className="text-xl font-bold text-amber-400 mt-1 block">{summary?.remainingBacklogCount ?? '0'}</span>
+        </div>
+      </div>
+
+      <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
+        {/* Left Column: Historical Backfill Cursor & Progress */}
+        <div className="bg-zinc-900/60 border border-zinc-800 rounded-3xl p-6 space-y-6">
+          <div className="flex items-center justify-between">
+            <div className="flex items-center gap-3">
+              <div className="w-10 h-10 rounded-2xl bg-purple-500/10 text-purple-400 flex items-center justify-center">
+                <Clock className="w-5 h-5" />
+              </div>
+              <div>
+                <h3 className="text-base font-bold text-white">Historical Scraping & Cursor</h3>
+                <span className="text-xs text-zinc-400">Persistent progress across older Reels</span>
+              </div>
+            </div>
+
+            {cursor && (
+              <span
+                className={`px-3 py-1 rounded-full text-xs font-bold border ${
+                  cursor.status === 'RUNNING'
+                    ? 'bg-cyan-500/10 text-cyan-400 border-cyan-500/20'
+                    : cursor.status === 'PAUSED'
+                    ? 'bg-amber-500/10 text-amber-400 border-amber-500/20'
+                    : cursor.status === 'COMPLETED'
+                    ? 'bg-emerald-500/10 text-emerald-400 border-emerald-500/20'
+                    : 'bg-zinc-800 text-zinc-400 border-zinc-700'
+                }`}
+              >
+                {cursor.status}
+              </span>
+            )}
+          </div>
+
+          {/* Profile Selector */}
+          <div>
+            <label className="block text-xs font-semibold text-zinc-300 mb-1">Target Profile Source</label>
+            <select
+              value={selectedSourceId}
+              onChange={(e) => setSelectedSourceId(e.target.value)}
+              className="w-full px-3.5 py-2.5 rounded-xl text-xs bg-zinc-950 border border-zinc-800 text-white focus:outline-none focus:border-purple-500"
+            >
+              {sources.map((s) => (
+                <option key={s.id} value={s.id}>
+                  @{s.username} ({s.total_reels_discovered} discovered)
+                </option>
+              ))}
+            </select>
+          </div>
+
+          {/* Cursor Telemetry */}
+          <div className="bg-zinc-950/60 border border-zinc-800/80 rounded-2xl p-4 space-y-3 text-xs">
+            <div className="flex justify-between items-center">
+              <span className="text-zinc-400">Oldest Timestamp Reached:</span>
+              <span className="font-mono text-zinc-200">
+                {cursor?.oldest_timestamp_reached ? new Date(cursor.oldest_timestamp_reached).toLocaleString() : 'Not started'}
+              </span>
+            </div>
+            <div className="flex justify-between items-center">
+              <span className="text-zinc-400">Total Backfill Discovered:</span>
+              <span className="font-bold text-zinc-200">{cursor?.total_discovered_count || 0} Reels</span>
+            </div>
+            <div className="flex justify-between items-center">
+              <span className="text-zinc-400">Batches Processed:</span>
+              <span className="text-zinc-200">{cursor?.current_batch_count || 0}</span>
+            </div>
+            <div className="flex justify-between items-center">
+              <span className="text-zinc-400">Accumulated Cost:</span>
+              <span className="font-semibold text-amber-400">
+                ${(cursor?.accumulated_cost_usd || 0).toFixed(4)} / ${(cursor?.max_cost_limit_usd || 5.0).toFixed(2)}
+              </span>
+            </div>
+          </div>
+
+          {/* Action Buttons */}
+          <div className="flex items-center gap-3 pt-2">
+            <button
+              onClick={handleRunBatch}
+              disabled={actionLoading === 'run_batch' || cursor?.status === 'PAUSED'}
+              className="flex-1 py-2.5 rounded-xl text-xs font-bold bg-purple-600 hover:bg-purple-500 text-white flex items-center justify-center gap-2 transition-all shadow-md shadow-purple-600/30"
+            >
+              {actionLoading === 'run_batch' ? <RefreshCw className="w-3.5 h-3.5 animate-spin" /> : <Play className="w-3.5 h-3.5 fill-white" />}
+              <span>Scrape Next Batch</span>
+            </button>
+
+            {cursor?.status === 'PAUSED' ? (
+              <button
+                onClick={handleResumeBackfill}
+                disabled={actionLoading === 'resume_backfill'}
+                className="px-4 py-2.5 rounded-xl text-xs font-semibold bg-zinc-800 hover:bg-zinc-700 text-zinc-200 border border-zinc-700"
+              >
+                Resume
+              </button>
+            ) : (
+              <button
+                onClick={handlePauseBackfill}
+                disabled={actionLoading === 'pause_backfill'}
+                className="px-4 py-2.5 rounded-xl text-xs font-semibold bg-zinc-800 hover:bg-zinc-700 text-zinc-200 border border-zinc-700"
+              >
+                Pause
+              </button>
+            )}
+
+            <button
+              onClick={handleResetBackfill}
+              disabled={actionLoading === 'reset_backfill'}
+              className="p-2.5 rounded-xl text-zinc-400 hover:text-rose-400 bg-zinc-900 border border-zinc-800"
+              title="Reset Cursor"
+            >
+              <RotateCcw className="w-4 h-4" />
+            </button>
+          </div>
+        </div>
+
+        {/* Right Column: Historical Publishing Rules */}
+        <div className="bg-zinc-900/60 border border-zinc-800 rounded-3xl p-6 space-y-6">
+          <div className="flex items-center gap-3">
+            <div className="w-10 h-10 rounded-2xl bg-rose-500/10 text-rose-400 flex items-center justify-center">
+              <Sliders className="w-5 h-5" />
+            </div>
+            <div>
+              <h3 className="text-base font-bold text-white">Publishing Strategy & Quota</h3>
+              <span className="text-xs text-zinc-400">Control order and volume into YouTube Shorts</span>
+            </div>
+          </div>
+
+          <form onSubmit={handleSaveSettings} className="space-y-4">
+            {/* Enable/Disable Toggle */}
+            <div className="flex items-center justify-between p-3.5 rounded-2xl bg-zinc-950/60 border border-zinc-800/80">
+              <div>
+                <span className="text-xs font-bold text-white block">Historical Publishing</span>
+                <span className="text-[11px] text-zinc-400">
+                  When paused, only newly uploaded Reels will be published
+                </span>
+              </div>
+              <input
+                type="checkbox"
+                checked={isPublishingEnabled}
+                onChange={(e) => setIsPublishingEnabled(e.target.checked)}
+                className="w-4 h-4 rounded border-zinc-700 bg-zinc-950 text-rose-500 focus:ring-0"
+              />
+            </div>
+
+            {/* Strategy Selection */}
+            <div>
+              <label className="block text-xs font-semibold text-zinc-300 mb-1">Release Ordering Strategy</label>
+              <select
+                value={strategy}
+                onChange={(e) => setStrategy(e.target.value as any)}
+                className="w-full px-3.5 py-2.5 rounded-xl text-xs bg-zinc-950 border border-zinc-800 text-white focus:outline-none focus:border-rose-500"
+              >
+                <option value="OLDEST_FIRST">Oldest First (Chronological FIFO Backfill)</option>
+                <option value="NEWEST_FIRST">Newest Historical First</option>
+                <option value="MIXED_RATIO">Mixed Ratio (Alternate New & Old)</option>
+              </select>
+            </div>
+
+            {/* Max per day */}
+            <div>
+              <label className="block text-xs font-semibold text-zinc-300 mb-1">Max Historical Videos Per Day</label>
+              <input
+                type="number"
+                min="1"
+                max="5"
+                value={maxPerDay}
+                onChange={(e) => setMaxPerDay(parseInt(e.target.value) || 1)}
+                className="w-full px-3.5 py-2.5 rounded-xl text-xs bg-zinc-950 border border-zinc-800 text-white focus:outline-none focus:border-rose-500"
+              />
+              <span className="text-[10px] text-zinc-500 mt-1 block">
+                Prevents burning daily YouTube Data API quota (Safe default: 1 to 3 Shorts/day).
+              </span>
+            </div>
+
+            {/* Date Range Filters */}
+            <div className="grid grid-cols-2 gap-3">
+              <div>
+                <label className="block text-xs font-semibold text-zinc-300 mb-1">Start Date (Optional)</label>
+                <input
+                  type="date"
+                  value={dateStart}
+                  onChange={(e) => setDateStart(e.target.value)}
+                  className="w-full px-3 py-2 rounded-xl text-xs bg-zinc-950 border border-zinc-800 text-white focus:outline-none focus:border-rose-500"
+                />
+              </div>
+              <div>
+                <label className="block text-xs font-semibold text-zinc-300 mb-1">End Date (Optional)</label>
+                <input
+                  type="date"
+                  value={dateEnd}
+                  onChange={(e) => setDateEnd(e.target.value)}
+                  className="w-full px-3 py-2 rounded-xl text-xs bg-zinc-950 border border-zinc-800 text-white focus:outline-none focus:border-rose-500"
+                />
+              </div>
+            </div>
+
+            <button
+              type="submit"
+              disabled={actionLoading === 'save_settings'}
+              className="w-full py-2.5 rounded-xl text-xs font-bold bg-zinc-800 hover:bg-zinc-700 text-zinc-200 border border-zinc-700 transition-colors flex items-center justify-center gap-2"
+            >
+              {actionLoading === 'save_settings' && <RefreshCw className="w-3.5 h-3.5 animate-spin" />}
+              <span>Save Publishing Rules</span>
+            </button>
+          </form>
+        </div>
+      </div>
+    </div>
+  );
+}
+
+export default function OldVideosPage() {
+  return (
+    <Suspense fallback={<div className="p-8 text-center text-xs text-zinc-500">Loading Old Videos Manager...</div>}>
+      <OldVideosContent />
+    </Suspense>
+  );
+}

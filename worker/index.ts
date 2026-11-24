@@ -20,6 +20,9 @@ import { validateAndSanitizeYouTubeMetadata } from '../src/server/metadata/Topic
 import { SequentialSchedulerService } from '../src/server/queue/SequentialSchedulerService';
 import { DriveShortsSchedulerService } from '../src/server/queue/DriveShortsSchedulerService';
 import { GeminiVideoAiService } from '../src/server/services/geminiVideoAiService';
+import { NewReelMonitorService } from '../src/server/services/newReelMonitorService';
+import { OldVideosManagerService } from '../src/server/services/oldVideosManagerService';
+import { ApifyMediaStreamingService } from '../src/server/services/apifyMediaStreamingService';
 
 export interface CloudflareEnv {
   DB?: any; // Cloudflare D1 Database binding
@@ -43,6 +46,8 @@ export interface CloudflareEnv {
   STAGING_DIAGNOSTIC_KEY?: string;
   ENABLE_STAGING_SCHEDULER_CRON?: string;
   ENABLE_DRIVE_SHORTS_SCHEDULER?: string;
+  ENABLE_APIFY_MONITOR_CRON?: string;
+  APIFY_API_TOKEN?: string;
   GEMINI_API_KEY?: string;
   GEMINI_MODEL?: string;
   WORKER_SELF_REFERENCE?: any;
@@ -56,6 +61,8 @@ const FORWARDED_ENV_KEYS = [
   'DISABLE_AUTOMATIC_UPLOADS',
   'ENABLE_STAGING_SCHEDULER_CRON',
   'ENABLE_DRIVE_SHORTS_SCHEDULER',
+  'ENABLE_APIFY_MONITOR_CRON',
+  'APIFY_API_TOKEN',
   'GEMINI_API_KEY',
   'GEMINI_MODEL',
   'GOOGLE_CLIENT_ID',
@@ -740,6 +747,16 @@ export default {
           if (enableDriveShortsScheduler) {
             const driveResult = await DriveShortsSchedulerService.processSchedulerTick();
             console.log(`[Cloudflare Cron] Drive Shorts scheduler tick: ${driveResult.status} (${driveResult.message})`);
+          }
+
+          if (env.ENABLE_APIFY_MONITOR_CRON === 'true' || process.env.ENABLE_APIFY_MONITOR_CRON === 'true') {
+            console.log(`[Cloudflare Cron] Executing Apify Instagram Sources monitoring check...`);
+            const sources = await Repository.listInstagramSources();
+            for (const s of sources.filter((x) => x.is_monitoring_enabled)) {
+              await NewReelMonitorService.triggerMonitoringRun(s.id, {
+                webhookBaseUrl: env.NEXT_PUBLIC_APP_URL || process.env.NEXT_PUBLIC_APP_URL,
+              });
+            }
           }
         } catch (err) {
           console.error('[Cloudflare Cron] Execution failed:', (err as Error).message);

@@ -1,0 +1,348 @@
+/**
+ * newReelMonitorService.ts
+ * AutoShorts NEW_REEL_MONITOR Workflow Orchestrator
+ *
+ * Capabilities:
+ * 1. Schedules / initiates Apify scraper Actor runs for active Instagram profiles.
+ * 2. Processes incoming Apify run-completion webhooks idempotently.
+ * 3. Enforces SSRF validation on incoming Meta CDN video URLs.
+ * 4. Ingests fresh Reels into `master_reels` table with deterministic deduplication.
+ * 5. Prepares discovered Reels for immediate Zero-SSD Google Drive archiving.
+ */
+
+import { randomUUID } from 'node:crypto';
+import { Repository } from '../db/repository';
+import { ApifyService, ApifyDatasetItem } from './apifyService';
+import { decryptToken } from '@/lib/crypto';
+import { MasterReel, InstagramSource, ApifyAccount } from '@/types';
+
+export interface NewReelDiscoveryResult {
+  success: boolean;
+  sourceUsername: string;
+  runId: string;
+  totalInDataset: number;
+  newlyDiscoveredCount: number;
+  alreadyExistedCount: number;
+  skippedCount: number;
+  items: MasterReel[];
+  error?: string;
+}
+
+export class NewReelMonitorService {
+  /**
+   * SSRF Defense: Validates that a video URL strictly targets authorized Meta CDN edge domains.
+   */
+  static isPermittedMetaCdnUrl(urlStr?: string | null): boolean {
+    if (!urlStr || typeof urlStr !== 'string') return false;
+    try {
+      const parsed = new URL(urlStr);
+      if (parsed.protocol !== 'https:') return false;
+
+      const hostname = parsed.hostname.toLowerCase();
+      // Only permit official Meta edge domains (*.fbcdn.net)
+      const isMetaCdn =
+        /^instagram\.[a-z0-9-]+\.fna\.fbcdn\.net$/.test(hostname) ||
+        /^[a-z0-9-]+\.fbcdn\.net$/.test(hostname) ||
+        hostname.endsWith('.fbcdn.net');
+
+      return isMetaCdn;
+    } catch {
+      return false;
+    }
+  }
+
+  /**
+   * Initiates a new monitoring scrape run for an active Instagram source.
+   */
+  static async triggerMonitoringRun(
+    sourceId: string,
+    options: {
+      webhookBaseUrl?: string;
+      fetchFn?: typeof fetch;
+    } = {}
+  ): Promise<{ success: boolean; runId?: string; error?: string }> {
+    const source = await Repository.getInstagramSource(sourceId);
+    if (!source || !source.is_monitoring_enabled) {
+      return { success: false, error: 'Source not found or monitoring is paused.' };
+    }
+
+    let apifyAccount: ApifyAccount | null = null;
+    if (source.assigned_apify_account_id) {
+      apifyAccount = await Repository.getApifyAccount(source.assigned_apify_account_id);
+    }
+    if (!apifyAccount) {
+      apifyAccount = await Repository.getDefaultApifyAccount();
+    }
+    if (!apifyAccount) {
+      return { success: false, error: 'No active Apify account configured for scraping.' };
+    }
+
+    // Check monthly budget ceiling
+    if (apifyAccount.current_month_usage_usd >= apifyAccount.monthly_budget_usd) {
+      return {
+        success: false,
+        error: `Monthly budget limit reached for account '${apifyAccount.account_name}' ($${apifyAccount.current_month_usage_usd} / $${apifyAccount.monthly_budget_usd}). Scraping paused.`,
+      };
+    }
+
+    const plainToken = decryptToken(apifyAccount.encrypted_api_token);
+    const actorId = source.scraper_actor_id || 'apify/instagram-scraper';
+
+    const input = {
+      profiles: [source.profile_url],
+      resultsType: 'reels' as const,
+      resultsLimit: source.max_batch_size || 50,
+    };
+
+    let webhookUrl: string | undefined;
+    if (options.webhookBaseUrl) {
+      const cleanBase = options.webhookBaseUrl.replace(/\/$/, '');
+      webhookUrl = `${cleanBase}/api/webhooks/apify?sourceId=${encodeURIComponent(source.id)}&accountId=${encodeURIComponent(apifyAccount.id)}`;
+    }
+
+    try {
+      const run = await ApifyService.startActorRun(plainToken, actorId, input, {
+        webhookUrl,
+        fetchFn: options.fetchFn,
+      });
+
+      await Repository.updateInstagramSource(source.id, {
+        last_monitored_at: new Date().toISOString(),
+        last_error: null,
+      });
+
+      return { success: true, runId: run.runId };
+    } catch (err: any) {
+      await Repository.updateInstagramSource(source.id, {
+        last_error: err.message,
+      });
+      return { success: false, error: err.message };
+    }
+  }
+
+  /**
+   * Processes an incoming Apify dataset or completed run webhook idempotently.
+   */
+  static async processDatasetItems(
+    items: ApifyDatasetItem[],
+    context: {
+      source: InstagramSource;
+      apifyAccountId: string;
+      runId: string;
+      datasetId: string;
+      workflow?: 'NEW_REEL_MONITOR' | 'HISTORICAL_BACKFILL';
+    }
+  ): Promise<NewReelDiscoveryResult> {
+    const { source, apifyAccountId, runId, datasetId, workflow = 'NEW_REEL_MONITOR' } = context;
+
+    let newlyDiscoveredCount = 0;
+    let alreadyExistedCount = 0;
+    let skippedCount = 0;
+    const ingestedReels: MasterReel[] = [];
+    const nowIso = new Date().toISOString();
+
+    for (const item of items) {
+      // 1. Resolve stable shortcode
+      let shortcode = item.shortcode;
+      if (!shortcode && item.url) {
+        const match = item.url.match(/(?:reel|p)\/([A-Za-z0-9_-]+)/);
+        if (match) shortcode = match[1];
+      }
+
+      if (!shortcode) {
+        skippedCount++;
+        continue;
+      }
+
+      // 2. Check if already recorded in master_reels
+      const existing = await Repository.getMasterReelByShortcode(shortcode);
+      if (existing) {
+        alreadyExistedCount++;
+        // Update views / likes metrics if changed
+        if (item.likesCount || item.viewsCount) {
+          await Repository.updateMasterReelStatus(shortcode, {
+            likes_count: item.likesCount || existing.likes_count,
+            views_count: item.viewsCount || existing.views_count,
+          });
+        }
+        continue;
+      }
+
+      // 3. Validate video URL & SSRF
+      const videoUrl = item.videoUrl;
+      const isValidMedia = videoUrl && this.isPermittedMetaCdnUrl(videoUrl);
+
+      const duration = typeof item.duration === 'number' ? item.duration : 0;
+      // Skip videos longer than 60 seconds (ineligible for YouTube Shorts)
+      if (duration > 60) {
+        skippedCount++;
+        continue;
+      }
+
+      const reel: MasterReel = {
+        id: `reel_${randomUUID()}`,
+        shortcode,
+        media_id: item.id || null,
+        source_id: source.id,
+        source_username: source.username,
+        canonical_url: item.url || `https://www.instagram.com/reel/${shortcode}/`,
+        video_url: isValidMedia ? videoUrl : null,
+        thumbnail_url: item.thumbnailUrl || item.imageUrl || null,
+        caption: item.caption || null,
+        duration_seconds: duration,
+        original_published_at: item.timestamp || nowIso,
+        views_count: item.viewsCount || 0,
+        likes_count: item.likesCount || 0,
+        comments_count: item.commentsCount || 0,
+        discovery_workflow: workflow,
+        apify_account_id: apifyAccountId,
+        apify_run_id: runId,
+        apify_dataset_id: datasetId,
+        acquisition_status: isValidMedia ? 'PENDING' : 'URL_EXPIRED',
+        publishing_status: 'PENDING',
+        rights_confirmed: true,
+        retry_count: 0,
+        max_retries: 3,
+        created_at: nowIso,
+        updated_at: nowIso,
+      };
+
+      const added = await Repository.addMasterReel(reel);
+      if (added) {
+        newlyDiscoveredCount++;
+        ingestedReels.push(reel);
+      } else {
+        alreadyExistedCount++;
+      }
+    }
+
+    // Update total count on the source
+    if (newlyDiscoveredCount > 0) {
+      await Repository.updateInstagramSource(source.id, {
+        total_reels_discovered: (source.total_reels_discovered || 0) + newlyDiscoveredCount,
+      });
+    }
+
+    return {
+      success: true,
+      sourceUsername: source.username,
+      runId,
+      totalInDataset: items.length,
+      newlyDiscoveredCount,
+      alreadyExistedCount,
+      skippedCount,
+      items: ingestedReels,
+    };
+  }
+
+  /**
+   * Processes a webhook payload delivered from an Apify Actor run.
+   */
+  static async handleWebhookPayload(
+    payload: any,
+    options: {
+      sourceId?: string;
+      accountId?: string;
+      fetchFn?: typeof fetch;
+    } = {}
+  ): Promise<{ success: boolean; message: string; result?: NewReelDiscoveryResult }> {
+    const eventType = payload.eventType || payload.type || 'ACTOR.RUN.SUCCEEDED';
+    const eventData = payload.eventData || payload.data || payload;
+    const runId = eventData.actorRunId || eventData.runId || eventData.id;
+    const actorId = eventData.actorId || eventData.actId || 'apify/instagram-scraper';
+    const datasetId = eventData.defaultDatasetId || eventData.datasetId;
+
+    if (!runId || !datasetId) {
+      return { success: false, message: 'Missing actorRunId or defaultDatasetId in webhook payload.' };
+    }
+
+    // 1. Idempotency Check in apify_webhook_events
+    const eventId = `wh_${runId}`;
+    const existingEvent = await Repository.getApifyWebhookEvent(eventId);
+    if (existingEvent && existingEvent.processing_status === 'PROCESSED') {
+      return { success: true, message: `Webhook for run ${runId} already processed (idempotent skip).` };
+    }
+
+    await Repository.recordApifyWebhookEvent({
+      id: `evt_${randomUUID()}`,
+      event_id: eventId,
+      apify_account_id: options.accountId || null,
+      event_type: eventType,
+      run_id: runId,
+      actor_id: actorId,
+      dataset_id: datasetId,
+      payload_json: JSON.stringify(payload),
+      processing_status: 'PENDING',
+      reels_discovered_count: 0,
+      received_at: new Date().toISOString(),
+    });
+
+    if (eventType !== 'ACTOR.RUN.SUCCEEDED') {
+      await Repository.updateApifyWebhookStatus(eventId, 'IGNORED', `Ignored eventType ${eventType}`);
+      return { success: true, message: `Event ${eventType} recorded and ignored.` };
+    }
+
+    // 2. Resolve Apify Account & Token
+    let account = options.accountId ? await Repository.getApifyAccount(options.accountId) : null;
+    if (!account) {
+      account = await Repository.getDefaultApifyAccount();
+    }
+    if (!account) {
+      await Repository.updateApifyWebhookStatus(eventId, 'FAILED', 'No Apify account available to retrieve dataset.');
+      return { success: false, message: 'No Apify account found to fetch dataset.' };
+    }
+
+    const plainToken = decryptToken(account.encrypted_api_token);
+
+    // 3. Resolve Instagram Source
+    let source = options.sourceId ? await Repository.getInstagramSource(options.sourceId) : null;
+    if (!source) {
+      const sources = await Repository.listInstagramSources();
+      source = sources.find((s) => s.is_monitoring_enabled) || sources[0] || null;
+    }
+    if (!source) {
+      await Repository.updateApifyWebhookStatus(eventId, 'FAILED', 'No Instagram source configured.');
+      return { success: false, message: 'No configured Instagram source found for webhook.' };
+    }
+
+    // 4. Retrieve dataset items
+    const items = await ApifyService.getDatasetItems(plainToken, datasetId, {
+      limit: 200,
+      fetchFn: options.fetchFn,
+    });
+
+    // 5. Ingest items into master_reels
+    const discoveryResult = await this.processDatasetItems(items, {
+      source,
+      apifyAccountId: account.id,
+      runId,
+      datasetId,
+      workflow: 'NEW_REEL_MONITOR',
+    });
+
+    // 6. Record usage telemetry
+    await Repository.recordApifyUsage({
+      id: `usage_${randomUUID()}`,
+      apify_account_id: account.id,
+      run_id: runId,
+      actor_id: actorId,
+      workflow_type: 'NEW_REEL_MONITOR',
+      charge_usd: 0.025, // default cost estimation per batch
+      dataset_items_count: items.length,
+      recorded_at: new Date().toISOString(),
+    });
+
+    await Repository.updateApifyWebhookStatus(
+      eventId,
+      'PROCESSED',
+      undefined,
+      discoveryResult.newlyDiscoveredCount
+    );
+
+    return {
+      success: true,
+      message: `Processed ${items.length} dataset items. ${discoveryResult.newlyDiscoveredCount} newly discovered Reels queued.`,
+      result: discoveryResult,
+    };
+  }
+}

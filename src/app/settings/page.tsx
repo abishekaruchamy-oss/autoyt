@@ -4,6 +4,7 @@ import React, { Suspense, useEffect, useState, useCallback } from 'react';
 import { useRouter, useSearchParams } from 'next/navigation';
 import { IntegrationStatus, AutomationSettings, ExecutionReadiness } from '@/types';
 import { IntegrationsPanel } from '@/components/settings/IntegrationsPanel';
+import { ApifyAccountsSection } from '@/components/settings/ApifyAccountsSection';
 import { authFetch, redirectToPath } from '@/lib/clientAuthFetch';
 import { fetchJsonWithTimeout } from '@/lib/apiClient';
 import { resolveOAuthBannerFeedback } from '@/lib/oauthFeedback';
@@ -172,6 +173,9 @@ function SettingsContent() {
           <span>Sign Out</span>
         </button>
       </div>
+
+      {/* Apify Multi-Account Integration */}
+      <ApifyAccountsSection />
 
       {/* Main Integrations Panel */}
       <IntegrationsPanel

@@ -21,6 +21,7 @@ const NAV_ITEMS = [
   { label: 'Dashboard', href: '/', icon: LayoutDashboard },
   { label: 'Submit Reel', href: '/submit-reel', icon: Film },
   { label: 'Monitored Profiles', href: '/accounts', icon: Users },
+  { label: 'Old Videos Manager', href: '/old-videos', icon: Film },
   { label: 'Automation', href: '/automation', icon: Cpu },
   { label: 'Upload History', href: '/uploads', icon: History },
   { label: 'Settings', href: '/settings', icon: Settings },

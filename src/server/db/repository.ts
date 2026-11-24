@@ -43,6 +43,16 @@ import {
   VideoAiMetadata,
   DailyPublishingQuota,
   DriveUploadRecord,
+  ApifyAccount,
+  ApifyAccountPublicDto,
+  InstagramSource,
+  MasterReel,
+  HistoricalBackfillCursor,
+  ApifyWebhookEvent,
+  ApifyUsageRecord,
+  OldVideosPublishingSettings,
+  ReelAcquisitionStatus,
+  MasterReelPublishingStatus,
 } from '@/types';
 import {
   createInitialMonitoredProfiles,
@@ -118,6 +128,23 @@ class DataStore {
   videoAiMetadata: Map<string, VideoAiMetadata> = new Map();
   dailyPublishingQuota: Map<string, DailyPublishingQuota> = new Map();
   driveUploadRecords: DriveUploadRecord[] = [];
+  apifyAccounts: ApifyAccount[] = [];
+  instagramSources: InstagramSource[] = [];
+  masterReels: MasterReel[] = [];
+  historicalBackfillCursors: Map<string, HistoricalBackfillCursor> = new Map();
+  apifyWebhookEvents: ApifyWebhookEvent[] = [];
+  apifyUsageRecords: ApifyUsageRecord[] = [];
+  oldVideosPublishingSettings: OldVideosPublishingSettings = {
+    id: 'default',
+    is_historical_publishing_enabled: false,
+    is_historical_archiving_enabled: true,
+    publishing_strategy: 'OLDEST_FIRST',
+    max_historical_per_day: 3,
+    mix_ratio_historical: 1,
+    mix_ratio_new: 1,
+    created_at: new Date().toISOString(),
+    updated_at: new Date().toISOString(),
+  };
   memoryGlobalSlotMs: number = 0;
   memoryDispatchGate: {
     activeToken: string | null;
@@ -146,6 +173,23 @@ class DataStore {
     this.videoAiMetadata.clear();
     this.dailyPublishingQuota.clear();
     this.driveUploadRecords = [];
+    this.apifyAccounts = [];
+    this.instagramSources = [];
+    this.masterReels = [];
+    this.historicalBackfillCursors.clear();
+    this.apifyWebhookEvents = [];
+    this.apifyUsageRecords = [];
+    this.oldVideosPublishingSettings = {
+      id: 'default',
+      is_historical_publishing_enabled: false,
+      is_historical_archiving_enabled: true,
+      publishing_strategy: 'OLDEST_FIRST',
+      max_historical_per_day: 3,
+      mix_ratio_historical: 1,
+      mix_ratio_new: 1,
+      created_at: new Date().toISOString(),
+      updated_at: new Date().toISOString(),
+    };
     this.memoryGlobalSlotMs = 0;
     this.memoryDispatchGate = null;
   }
@@ -4497,6 +4541,978 @@ export class Repository {
    */
   static async getDriveUploadRecordsByDate(istDate: string): Promise<DriveUploadRecord[]> {
     return this.getDriveUploadRecords(istDate);
+  }
+
+  // ============================================================================
+  // Apify Multi-Account & Master Reel Architecture (Migration 0014)
+  // ============================================================================
+
+  static async addApifyAccount(account: ApifyAccount): Promise<boolean> {
+    const d1 = getD1Database();
+    if (d1) {
+      if (account.is_default) {
+        await d1.prepare('UPDATE apify_accounts SET is_default = 0').run();
+      }
+      const stmt = d1.prepare(`
+        INSERT INTO apify_accounts (
+          id, account_name, user_id, username, encrypted_api_token,
+          plan_type, monthly_budget_usd, current_month_usage_usd,
+          is_default, is_active, connection_status,
+          last_validated_at, last_successful_run_at, last_error,
+          actor_permissions_json, created_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      `);
+      await stmt
+        .bind(
+          account.id,
+          account.account_name,
+          account.user_id || null,
+          account.username || null,
+          account.encrypted_api_token,
+          account.plan_type,
+          account.monthly_budget_usd,
+          account.current_month_usage_usd,
+          account.is_default ? 1 : 0,
+          account.is_active ? 1 : 0,
+          account.connection_status,
+          account.last_validated_at || null,
+          account.last_successful_run_at || null,
+          account.last_error || null,
+          account.actor_permissions_json || '[]',
+          account.created_at,
+          account.updated_at
+        )
+        .run();
+      return true;
+    } else {
+      if (account.is_default) {
+        store.apifyAccounts.forEach((a) => (a.is_default = false));
+      }
+      store.apifyAccounts.push({ ...account });
+      return true;
+    }
+  }
+
+  static async getApifyAccount(id: string): Promise<ApifyAccount | null> {
+    const d1 = getD1Database();
+    if (d1) {
+      const res = await d1.prepare('SELECT * FROM apify_accounts WHERE id = ?').bind(id).first<any>();
+      if (!res) return null;
+      return {
+        id: res.id,
+        account_name: res.account_name,
+        user_id: res.user_id,
+        username: res.username,
+        encrypted_api_token: res.encrypted_api_token,
+        plan_type: res.plan_type,
+        monthly_budget_usd: res.monthly_budget_usd,
+        current_month_usage_usd: res.current_month_usage_usd,
+        is_default: Boolean(res.is_default),
+        is_active: Boolean(res.is_active),
+        connection_status: res.connection_status,
+        last_validated_at: res.last_validated_at,
+        last_successful_run_at: res.last_successful_run_at,
+        last_error: res.last_error,
+        actor_permissions_json: res.actor_permissions_json,
+        created_at: res.created_at,
+        updated_at: res.updated_at,
+      };
+    } else {
+      const found = store.apifyAccounts.find((a) => a.id === id);
+      return found ? { ...found } : null;
+    }
+  }
+
+  static async getDefaultApifyAccount(): Promise<ApifyAccount | null> {
+    const d1 = getD1Database();
+    if (d1) {
+      const res = await d1
+        .prepare('SELECT * FROM apify_accounts WHERE is_active = 1 AND is_default = 1 ORDER BY updated_at DESC LIMIT 1')
+        .first<any>();
+      if (res) {
+        return {
+          id: res.id,
+          account_name: res.account_name,
+          user_id: res.user_id,
+          username: res.username,
+          encrypted_api_token: res.encrypted_api_token,
+          plan_type: res.plan_type,
+          monthly_budget_usd: res.monthly_budget_usd,
+          current_month_usage_usd: res.current_month_usage_usd,
+          is_default: Boolean(res.is_default),
+          is_active: Boolean(res.is_active),
+          connection_status: res.connection_status,
+          last_validated_at: res.last_validated_at,
+          last_successful_run_at: res.last_successful_run_at,
+          last_error: res.last_error,
+          actor_permissions_json: res.actor_permissions_json,
+          created_at: res.created_at,
+          updated_at: res.updated_at,
+        };
+      }
+      // Fallback to any active account
+      const fallback = await d1
+        .prepare('SELECT * FROM apify_accounts WHERE is_active = 1 ORDER BY created_at ASC LIMIT 1')
+        .first<any>();
+      if (!fallback) return null;
+      return {
+        id: fallback.id,
+        account_name: fallback.account_name,
+        user_id: fallback.user_id,
+        username: fallback.username,
+        encrypted_api_token: fallback.encrypted_api_token,
+        plan_type: fallback.plan_type,
+        monthly_budget_usd: fallback.monthly_budget_usd,
+        current_month_usage_usd: fallback.current_month_usage_usd,
+        is_default: Boolean(fallback.is_default),
+        is_active: Boolean(fallback.is_active),
+        connection_status: fallback.connection_status,
+        last_validated_at: fallback.last_validated_at,
+        last_successful_run_at: fallback.last_successful_run_at,
+        last_error: fallback.last_error,
+        actor_permissions_json: fallback.actor_permissions_json,
+        created_at: fallback.created_at,
+        updated_at: fallback.updated_at,
+      };
+    } else {
+      const def = store.apifyAccounts.find((a) => a.is_active && a.is_default);
+      if (def) return { ...def };
+      const active = store.apifyAccounts.find((a) => a.is_active);
+      return active ? { ...active } : null;
+    }
+  }
+
+  static async listApifyAccounts(): Promise<ApifyAccount[]> {
+    const d1 = getD1Database();
+    if (d1) {
+      const res = await d1.prepare('SELECT * FROM apify_accounts ORDER BY is_default DESC, created_at ASC').all<any>();
+      return res.results.map((r) => ({
+        id: r.id,
+        account_name: r.account_name,
+        user_id: r.user_id,
+        username: r.username,
+        encrypted_api_token: r.encrypted_api_token,
+        plan_type: r.plan_type,
+        monthly_budget_usd: r.monthly_budget_usd,
+        current_month_usage_usd: r.current_month_usage_usd,
+        is_default: Boolean(r.is_default),
+        is_active: Boolean(r.is_active),
+        connection_status: r.connection_status,
+        last_validated_at: r.last_validated_at,
+        last_successful_run_at: r.last_successful_run_at,
+        last_error: r.last_error,
+        actor_permissions_json: r.actor_permissions_json,
+        created_at: r.created_at,
+        updated_at: r.updated_at,
+      }));
+    } else {
+      return store.apifyAccounts.map((a) => ({ ...a }));
+    }
+  }
+
+  static async updateApifyAccount(id: string, updates: Partial<ApifyAccount>): Promise<boolean> {
+    const d1 = getD1Database();
+    const nowIso = new Date().toISOString();
+    if (d1) {
+      if (updates.is_default) {
+        await d1.prepare('UPDATE apify_accounts SET is_default = 0 WHERE id != ?').bind(id).run();
+      }
+      const clauses: string[] = [];
+      const values: any[] = [];
+      for (const [key, val] of Object.entries(updates)) {
+        if (key === 'id') continue;
+        clauses.push(`${key} = ?`);
+        if (typeof val === 'boolean') {
+          values.push(val ? 1 : 0);
+        } else {
+          values.push(val === undefined ? null : val);
+        }
+      }
+      clauses.push('updated_at = ?');
+      values.push(nowIso);
+      values.push(id);
+
+      const query = `UPDATE apify_accounts SET ${clauses.join(', ')} WHERE id = ?`;
+      await d1.prepare(query).bind(...values).run();
+      return true;
+    } else {
+      const idx = store.apifyAccounts.findIndex((a) => a.id === id);
+      if (idx === -1) return false;
+      if (updates.is_default) {
+        store.apifyAccounts.forEach((a) => (a.is_default = false));
+      }
+      store.apifyAccounts[idx] = {
+        ...store.apifyAccounts[idx],
+        ...updates,
+        updated_at: nowIso,
+      };
+      return true;
+    }
+  }
+
+  static async deleteApifyAccount(id: string): Promise<boolean> {
+    const d1 = getD1Database();
+    if (d1) {
+      await d1.prepare('DELETE FROM apify_accounts WHERE id = ?').bind(id).run();
+      return true;
+    } else {
+      const initialLen = store.apifyAccounts.length;
+      store.apifyAccounts = store.apifyAccounts.filter((a) => a.id !== id);
+      return store.apifyAccounts.length < initialLen;
+    }
+  }
+
+  static async setDefaultApifyAccount(id: string): Promise<boolean> {
+    return this.updateApifyAccount(id, { is_default: true });
+  }
+
+  // --- Instagram Sources ---
+
+  static async addInstagramSource(source: InstagramSource): Promise<boolean> {
+    const d1 = getD1Database();
+    if (d1) {
+      const stmt = d1.prepare(`
+        INSERT INTO instagram_sources (
+          id, profile_url, username, display_name, avatar_url,
+          assigned_apify_account_id, scraper_actor_id, scraper_task_id,
+          monitoring_frequency_hours, max_batch_size, is_monitoring_enabled,
+          is_backfill_enabled, total_reels_discovered, last_monitored_at,
+          last_error, created_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      `);
+      await stmt
+        .bind(
+          source.id,
+          source.profile_url,
+          source.username,
+          source.display_name || null,
+          source.avatar_url || null,
+          source.assigned_apify_account_id || null,
+          source.scraper_actor_id,
+          source.scraper_task_id || null,
+          source.monitoring_frequency_hours,
+          source.max_batch_size,
+          source.is_monitoring_enabled ? 1 : 0,
+          source.is_backfill_enabled ? 1 : 0,
+          source.total_reels_discovered,
+          source.last_monitored_at || null,
+          source.last_error || null,
+          source.created_at,
+          source.updated_at
+        )
+        .run();
+      return true;
+    } else {
+      store.instagramSources.push({ ...source });
+      return true;
+    }
+  }
+
+  static async getInstagramSource(id: string): Promise<InstagramSource | null> {
+    const d1 = getD1Database();
+    if (d1) {
+      const res = await d1.prepare('SELECT * FROM instagram_sources WHERE id = ?').bind(id).first<any>();
+      if (!res) return null;
+      return {
+        id: res.id,
+        profile_url: res.profile_url,
+        username: res.username,
+        display_name: res.display_name,
+        avatar_url: res.avatar_url,
+        assigned_apify_account_id: res.assigned_apify_account_id,
+        scraper_actor_id: res.scraper_actor_id,
+        scraper_task_id: res.scraper_task_id,
+        monitoring_frequency_hours: res.monitoring_frequency_hours,
+        max_batch_size: res.max_batch_size,
+        is_monitoring_enabled: Boolean(res.is_monitoring_enabled),
+        is_backfill_enabled: Boolean(res.is_backfill_enabled),
+        total_reels_discovered: res.total_reels_discovered,
+        last_monitored_at: res.last_monitored_at,
+        last_error: res.last_error,
+        created_at: res.created_at,
+        updated_at: res.updated_at,
+      };
+    } else {
+      const found = store.instagramSources.find((s) => s.id === id);
+      return found ? { ...found } : null;
+    }
+  }
+
+  static async getInstagramSourceByUsername(username: string): Promise<InstagramSource | null> {
+    const cleanUsername = username.trim().replace(/^@/, '');
+    const d1 = getD1Database();
+    if (d1) {
+      const res = await d1.prepare('SELECT * FROM instagram_sources WHERE username = ? COLLATE NOCASE').bind(cleanUsername).first<any>();
+      if (!res) return null;
+      return {
+        id: res.id,
+        profile_url: res.profile_url,
+        username: res.username,
+        display_name: res.display_name,
+        avatar_url: res.avatar_url,
+        assigned_apify_account_id: res.assigned_apify_account_id,
+        scraper_actor_id: res.scraper_actor_id,
+        scraper_task_id: res.scraper_task_id,
+        monitoring_frequency_hours: res.monitoring_frequency_hours,
+        max_batch_size: res.max_batch_size,
+        is_monitoring_enabled: Boolean(res.is_monitoring_enabled),
+        is_backfill_enabled: Boolean(res.is_backfill_enabled),
+        total_reels_discovered: res.total_reels_discovered,
+        last_monitored_at: res.last_monitored_at,
+        last_error: res.last_error,
+        created_at: res.created_at,
+        updated_at: res.updated_at,
+      };
+    } else {
+      const found = store.instagramSources.find(
+        (s) => s.username.toLowerCase() === cleanUsername.toLowerCase()
+      );
+      return found ? { ...found } : null;
+    }
+  }
+
+  static async listInstagramSources(): Promise<InstagramSource[]> {
+    const d1 = getD1Database();
+    if (d1) {
+      const res = await d1.prepare('SELECT * FROM instagram_sources ORDER BY created_at ASC').all<any>();
+      return res.results.map((r) => ({
+        id: r.id,
+        profile_url: r.profile_url,
+        username: r.username,
+        display_name: r.display_name,
+        avatar_url: r.avatar_url,
+        assigned_apify_account_id: r.assigned_apify_account_id,
+        scraper_actor_id: r.scraper_actor_id,
+        scraper_task_id: r.scraper_task_id,
+        monitoring_frequency_hours: r.monitoring_frequency_hours,
+        max_batch_size: r.max_batch_size,
+        is_monitoring_enabled: Boolean(r.is_monitoring_enabled),
+        is_backfill_enabled: Boolean(r.is_backfill_enabled),
+        total_reels_discovered: r.total_reels_discovered,
+        last_monitored_at: r.last_monitored_at,
+        last_error: r.last_error,
+        created_at: r.created_at,
+        updated_at: r.updated_at,
+      }));
+    } else {
+      return store.instagramSources.map((s) => ({ ...s }));
+    }
+  }
+
+  static async updateInstagramSource(id: string, updates: Partial<InstagramSource>): Promise<boolean> {
+    const d1 = getD1Database();
+    const nowIso = new Date().toISOString();
+    if (d1) {
+      const clauses: string[] = [];
+      const values: any[] = [];
+      for (const [key, val] of Object.entries(updates)) {
+        if (key === 'id') continue;
+        clauses.push(`${key} = ?`);
+        if (typeof val === 'boolean') {
+          values.push(val ? 1 : 0);
+        } else {
+          values.push(val === undefined ? null : val);
+        }
+      }
+      clauses.push('updated_at = ?');
+      values.push(nowIso);
+      values.push(id);
+
+      const query = `UPDATE instagram_sources SET ${clauses.join(', ')} WHERE id = ?`;
+      await d1.prepare(query).bind(...values).run();
+      return true;
+    } else {
+      const idx = store.instagramSources.findIndex((s) => s.id === id);
+      if (idx === -1) return false;
+      store.instagramSources[idx] = {
+        ...store.instagramSources[idx],
+        ...updates,
+        updated_at: nowIso,
+      };
+      return true;
+    }
+  }
+
+  static async deleteInstagramSource(id: string): Promise<boolean> {
+    const d1 = getD1Database();
+    if (d1) {
+      await d1.prepare('DELETE FROM instagram_sources WHERE id = ?').bind(id).run();
+      return true;
+    } else {
+      const initial = store.instagramSources.length;
+      store.instagramSources = store.instagramSources.filter((s) => s.id !== id);
+      return store.instagramSources.length < initial;
+    }
+  }
+
+  // --- Master Reels ---
+
+  static async addMasterReel(reel: MasterReel): Promise<boolean> {
+    const d1 = getD1Database();
+    if (d1) {
+      const stmt = d1.prepare(`
+        INSERT OR IGNORE INTO master_reels (
+          id, shortcode, media_id, source_id, source_username, canonical_url,
+          video_url, thumbnail_url, caption, duration_seconds, original_published_at,
+          views_count, likes_count, comments_count, discovery_workflow,
+          apify_account_id, apify_run_id, apify_dataset_id, acquisition_status,
+          drive_file_id, drive_file_url, drive_folder_id, publishing_status,
+          youtube_video_id, youtube_video_url, youtube_privacy_status,
+          rights_confirmed, retry_count, max_retries, lease_token, lease_expires_at,
+          last_error, archived_at, published_at, created_at, updated_at
+        ) VALUES (
+          ?, ?, ?, ?, ?, ?,
+          ?, ?, ?, ?, ?,
+          ?, ?, ?, ?,
+          ?, ?, ?, ?,
+          ?, ?, ?, ?,
+          ?, ?, ?,
+          ?, ?, ?, ?, ?,
+          ?, ?, ?, ?, ?
+        )
+      `);
+      await stmt
+        .bind(
+          reel.id,
+          reel.shortcode,
+          reel.media_id || null,
+          reel.source_id || null,
+          reel.source_username,
+          reel.canonical_url,
+          reel.video_url || null,
+          reel.thumbnail_url || null,
+          reel.caption || null,
+          reel.duration_seconds || null,
+          reel.original_published_at || null,
+          reel.views_count || 0,
+          reel.likes_count || 0,
+          reel.comments_count || 0,
+          reel.discovery_workflow,
+          reel.apify_account_id || null,
+          reel.apify_run_id || null,
+          reel.apify_dataset_id || null,
+          reel.acquisition_status,
+          reel.drive_file_id || null,
+          reel.drive_file_url || null,
+          reel.drive_folder_id || null,
+          reel.publishing_status,
+          reel.youtube_video_id || null,
+          reel.youtube_video_url || null,
+          reel.youtube_privacy_status || 'private',
+          reel.rights_confirmed ? 1 : 0,
+          reel.retry_count || 0,
+          reel.max_retries || 3,
+          reel.lease_token || null,
+          reel.lease_expires_at || null,
+          reel.last_error || null,
+          reel.archived_at || null,
+          reel.published_at || null,
+          reel.created_at,
+          reel.updated_at
+        )
+        .run();
+      return true;
+    } else {
+      if (store.masterReels.some((r) => r.shortcode === reel.shortcode)) {
+        return false;
+      }
+      store.masterReels.push({ ...reel });
+      return true;
+    }
+  }
+
+  static async getMasterReelByShortcode(shortcode: string): Promise<MasterReel | null> {
+    const d1 = getD1Database();
+    if (d1) {
+      const res = await d1.prepare('SELECT * FROM master_reels WHERE shortcode = ?').bind(shortcode).first<any>();
+      if (!res) return null;
+      return {
+        id: res.id,
+        shortcode: res.shortcode,
+        media_id: res.media_id,
+        source_id: res.source_id,
+        source_username: res.source_username,
+        canonical_url: res.canonical_url,
+        video_url: res.video_url,
+        thumbnail_url: res.thumbnail_url,
+        caption: res.caption,
+        duration_seconds: res.duration_seconds,
+        original_published_at: res.original_published_at,
+        views_count: res.views_count,
+        likes_count: res.likes_count,
+        comments_count: res.comments_count,
+        discovery_workflow: res.discovery_workflow,
+        apify_account_id: res.apify_account_id,
+        apify_run_id: res.apify_run_id,
+        apify_dataset_id: res.apify_dataset_id,
+        acquisition_status: res.acquisition_status,
+        drive_file_id: res.drive_file_id,
+        drive_file_url: res.drive_file_url,
+        drive_folder_id: res.drive_folder_id,
+        publishing_status: res.publishing_status,
+        youtube_video_id: res.youtube_video_id,
+        youtube_video_url: res.youtube_video_url,
+        youtube_privacy_status: res.youtube_privacy_status,
+        rights_confirmed: Boolean(res.rights_confirmed),
+        retry_count: res.retry_count,
+        max_retries: res.max_retries,
+        lease_token: res.lease_token,
+        lease_expires_at: res.lease_expires_at,
+        last_error: res.last_error,
+        archived_at: res.archived_at,
+        published_at: res.published_at,
+        created_at: res.created_at,
+        updated_at: res.updated_at,
+      };
+    } else {
+      const found = store.masterReels.find((r) => r.shortcode === shortcode);
+      return found ? { ...found } : null;
+    }
+  }
+
+  static async listMasterReels(options: {
+    sourceId?: string;
+    acquisitionStatus?: ReelAcquisitionStatus;
+    publishingStatus?: MasterReelPublishingStatus;
+    discoveryWorkflow?: string;
+    limit?: number;
+    offset?: number;
+    orderBy?: 'published_at_desc' | 'published_at_asc';
+  } = {}): Promise<MasterReel[]> {
+    const {
+      sourceId,
+      acquisitionStatus,
+      publishingStatus,
+      discoveryWorkflow,
+      limit = 100,
+      offset = 0,
+      orderBy = 'published_at_desc',
+    } = options;
+
+    const d1 = getD1Database();
+    if (d1) {
+      let query = 'SELECT * FROM master_reels';
+      const clauses: string[] = [];
+      const params: any[] = [];
+
+      if (sourceId) {
+        clauses.push('source_id = ?');
+        params.push(sourceId);
+      }
+      if (acquisitionStatus) {
+        clauses.push('acquisition_status = ?');
+        params.push(acquisitionStatus);
+      }
+      if (publishingStatus) {
+        clauses.push('publishing_status = ?');
+        params.push(publishingStatus);
+      }
+      if (discoveryWorkflow) {
+        clauses.push('discovery_workflow = ?');
+        params.push(discoveryWorkflow);
+      }
+
+      if (clauses.length > 0) {
+        query += ` WHERE ${clauses.join(' AND ')}`;
+      }
+
+      if (orderBy === 'published_at_asc') {
+        query += ' ORDER BY original_published_at ASC';
+      } else {
+        query += ' ORDER BY original_published_at DESC';
+      }
+
+      query += ' LIMIT ? OFFSET ?';
+      params.push(limit, offset);
+
+      const res = await d1.prepare(query).bind(...params).all<any>();
+      return res.results.map((r) => ({
+        id: r.id,
+        shortcode: r.shortcode,
+        media_id: r.media_id,
+        source_id: r.source_id,
+        source_username: r.source_username,
+        canonical_url: r.canonical_url,
+        video_url: r.video_url,
+        thumbnail_url: r.thumbnail_url,
+        caption: r.caption,
+        duration_seconds: r.duration_seconds,
+        original_published_at: r.original_published_at,
+        views_count: r.views_count,
+        likes_count: r.likes_count,
+        comments_count: r.comments_count,
+        discovery_workflow: r.discovery_workflow,
+        apify_account_id: r.apify_account_id,
+        apify_run_id: r.apify_run_id,
+        apify_dataset_id: r.apify_dataset_id,
+        acquisition_status: r.acquisition_status,
+        drive_file_id: r.drive_file_id,
+        drive_file_url: r.drive_file_url,
+        drive_folder_id: r.drive_folder_id,
+        publishing_status: r.publishing_status,
+        youtube_video_id: r.youtube_video_id,
+        youtube_video_url: r.youtube_video_url,
+        youtube_privacy_status: r.youtube_privacy_status,
+        rights_confirmed: Boolean(r.rights_confirmed),
+        retry_count: r.retry_count,
+        max_retries: r.max_retries,
+        lease_token: r.lease_token,
+        lease_expires_at: r.lease_expires_at,
+        last_error: r.last_error,
+        archived_at: r.archived_at,
+        published_at: r.published_at,
+        created_at: r.created_at,
+        updated_at: r.updated_at,
+      }));
+    } else {
+      let list = [...store.masterReels];
+      if (sourceId) list = list.filter((r) => r.source_id === sourceId);
+      if (acquisitionStatus) list = list.filter((r) => r.acquisition_status === acquisitionStatus);
+      if (publishingStatus) list = list.filter((r) => r.publishing_status === publishingStatus);
+      if (discoveryWorkflow) list = list.filter((r) => r.discovery_workflow === discoveryWorkflow);
+
+      if (orderBy === 'published_at_asc') {
+        list.sort((a, b) => (a.original_published_at || '').localeCompare(b.original_published_at || ''));
+      } else {
+        list.sort((a, b) => (b.original_published_at || '').localeCompare(a.original_published_at || ''));
+      }
+
+      return list.slice(offset, offset + limit);
+    }
+  }
+
+  static async updateMasterReelStatus(
+    shortcode: string,
+    updates: Partial<MasterReel>
+  ): Promise<boolean> {
+    const d1 = getD1Database();
+    const nowIso = new Date().toISOString();
+    if (d1) {
+      const clauses: string[] = [];
+      const values: any[] = [];
+      for (const [key, val] of Object.entries(updates)) {
+        if (key === 'shortcode') continue;
+        clauses.push(`${key} = ?`);
+        if (typeof val === 'boolean') {
+          values.push(val ? 1 : 0);
+        } else {
+          values.push(val === undefined ? null : val);
+        }
+      }
+      clauses.push('updated_at = ?');
+      values.push(nowIso);
+      values.push(shortcode);
+
+      const query = `UPDATE master_reels SET ${clauses.join(', ')} WHERE shortcode = ?`;
+      await d1.prepare(query).bind(...values).run();
+      return true;
+    } else {
+      const idx = store.masterReels.findIndex((r) => r.shortcode === shortcode);
+      if (idx === -1) return false;
+      store.masterReels[idx] = {
+        ...store.masterReels[idx],
+        ...updates,
+        updated_at: nowIso,
+      };
+      return true;
+    }
+  }
+
+  // --- Historical Backfill Cursor ---
+
+  static async getHistoricalBackfillCursor(sourceId: string): Promise<HistoricalBackfillCursor | null> {
+    const d1 = getD1Database();
+    if (d1) {
+      const res = await d1.prepare('SELECT * FROM historical_backfill_cursor WHERE source_id = ?').bind(sourceId).first<any>();
+      if (!res) return null;
+      return {
+        source_id: res.source_id,
+        cursor_position: res.cursor_position,
+        last_scraped_timestamp: res.last_scraped_timestamp,
+        oldest_timestamp_reached: res.oldest_timestamp_reached,
+        status: res.status,
+        batch_size: res.batch_size,
+        total_discovered_count: res.total_discovered_count,
+        total_archived_count: res.total_archived_count,
+        current_batch_count: res.current_batch_count,
+        max_cost_limit_usd: res.max_cost_limit_usd,
+        accumulated_cost_usd: res.accumulated_cost_usd,
+        last_error: res.last_error,
+        last_run_at: res.last_run_at,
+        created_at: res.created_at,
+        updated_at: res.updated_at,
+      };
+    } else {
+      const found = store.historicalBackfillCursors.get(sourceId);
+      return found ? { ...found } : null;
+    }
+  }
+
+  static async saveHistoricalBackfillCursor(cursor: HistoricalBackfillCursor): Promise<boolean> {
+    const d1 = getD1Database();
+    if (d1) {
+      const stmt = d1.prepare(`
+        INSERT INTO historical_backfill_cursor (
+          source_id, cursor_position, last_scraped_timestamp, oldest_timestamp_reached,
+          status, batch_size, total_discovered_count, total_archived_count,
+          current_batch_count, max_cost_limit_usd, accumulated_cost_usd,
+          last_error, last_run_at, created_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT(source_id) DO UPDATE SET
+          cursor_position = excluded.cursor_position,
+          last_scraped_timestamp = excluded.last_scraped_timestamp,
+          oldest_timestamp_reached = excluded.oldest_timestamp_reached,
+          status = excluded.status,
+          batch_size = excluded.batch_size,
+          total_discovered_count = excluded.total_discovered_count,
+          total_archived_count = excluded.total_archived_count,
+          current_batch_count = excluded.current_batch_count,
+          max_cost_limit_usd = excluded.max_cost_limit_usd,
+          accumulated_cost_usd = excluded.accumulated_cost_usd,
+          last_error = excluded.last_error,
+          last_run_at = excluded.last_run_at,
+          updated_at = excluded.updated_at
+      `);
+      await stmt
+        .bind(
+          cursor.source_id,
+          cursor.cursor_position || null,
+          cursor.last_scraped_timestamp || null,
+          cursor.oldest_timestamp_reached || null,
+          cursor.status,
+          cursor.batch_size,
+          cursor.total_discovered_count,
+          cursor.total_archived_count,
+          cursor.current_batch_count,
+          cursor.max_cost_limit_usd,
+          cursor.accumulated_cost_usd,
+          cursor.last_error || null,
+          cursor.last_run_at || null,
+          cursor.created_at,
+          cursor.updated_at
+        )
+        .run();
+      return true;
+    } else {
+      store.historicalBackfillCursors.set(cursor.source_id, { ...cursor });
+      return true;
+    }
+  }
+
+  // --- Apify Webhook Events ---
+
+  static async recordApifyWebhookEvent(event: ApifyWebhookEvent): Promise<boolean> {
+    const d1 = getD1Database();
+    if (d1) {
+      const stmt = d1.prepare(`
+        INSERT OR IGNORE INTO apify_webhook_events (
+          id, event_id, apify_account_id, event_type, run_id, actor_id, dataset_id,
+          payload_json, processing_status, reels_discovered_count, error_details,
+          received_at, processed_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      `);
+      await stmt
+        .bind(
+          event.id,
+          event.event_id || null,
+          event.apify_account_id || null,
+          event.event_type,
+          event.run_id || null,
+          event.actor_id || null,
+          event.dataset_id || null,
+          event.payload_json || null,
+          event.processing_status,
+          event.reels_discovered_count || 0,
+          event.error_details || null,
+          event.received_at,
+          event.processed_at || null
+        )
+        .run();
+      return true;
+    } else {
+      if (event.event_id && store.apifyWebhookEvents.some((e) => e.event_id === event.event_id)) {
+        return false;
+      }
+      store.apifyWebhookEvents.push({ ...event });
+      return true;
+    }
+  }
+
+  static async getApifyWebhookEvent(eventId: string): Promise<ApifyWebhookEvent | null> {
+    const d1 = getD1Database();
+    if (d1) {
+      const res = await d1.prepare('SELECT * FROM apify_webhook_events WHERE event_id = ?').bind(eventId).first<any>();
+      if (!res) return null;
+      return {
+        id: res.id,
+        event_id: res.event_id,
+        apify_account_id: res.apify_account_id,
+        event_type: res.event_type,
+        run_id: res.run_id,
+        actor_id: res.actor_id,
+        dataset_id: res.dataset_id,
+        payload_json: res.payload_json,
+        processing_status: res.processing_status,
+        reels_discovered_count: res.reels_discovered_count,
+        error_details: res.error_details,
+        received_at: res.received_at,
+        processed_at: res.processed_at,
+      };
+    } else {
+      const found = store.apifyWebhookEvents.find((e) => e.event_id === eventId);
+      return found ? { ...found } : null;
+    }
+  }
+
+  static async updateApifyWebhookStatus(
+    idOrEventId: string,
+    status: 'PENDING' | 'PROCESSED' | 'FAILED' | 'IGNORED',
+    errorDetails?: string,
+    count?: number
+  ): Promise<boolean> {
+    const d1 = getD1Database();
+    const nowIso = new Date().toISOString();
+    if (d1) {
+      let query = 'UPDATE apify_webhook_events SET processing_status = ?, processed_at = ?';
+      const params: any[] = [status, nowIso];
+      if (errorDetails !== undefined) {
+        query += ', error_details = ?';
+        params.push(errorDetails);
+      }
+      if (count !== undefined) {
+        query += ', reels_discovered_count = ?';
+        params.push(count);
+      }
+      query += ' WHERE id = ? OR event_id = ?';
+      params.push(idOrEventId, idOrEventId);
+      await d1.prepare(query).bind(...params).run();
+      return true;
+    } else {
+      const evt = store.apifyWebhookEvents.find((e) => e.id === idOrEventId || e.event_id === idOrEventId);
+      if (!evt) return false;
+      evt.processing_status = status;
+      evt.processed_at = nowIso;
+      if (errorDetails !== undefined) evt.error_details = errorDetails;
+      if (count !== undefined) evt.reels_discovered_count = count;
+      return true;
+    }
+  }
+
+  // --- Apify Usage Records ---
+
+  static async recordApifyUsage(record: ApifyUsageRecord): Promise<boolean> {
+    const d1 = getD1Database();
+    if (d1) {
+      const stmt = d1.prepare(`
+        INSERT INTO apify_usage_records (
+          id, apify_account_id, run_id, actor_id, workflow_type,
+          charge_usd, dataset_items_count, duration_seconds, recorded_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+      `);
+      await stmt
+        .bind(
+          record.id,
+          record.apify_account_id,
+          record.run_id,
+          record.actor_id,
+          record.workflow_type,
+          record.charge_usd,
+          record.dataset_items_count,
+          record.duration_seconds || null,
+          record.recorded_at
+        )
+        .run();
+
+      // Atomically increment monthly usage on the account
+      await d1
+        .prepare('UPDATE apify_accounts SET current_month_usage_usd = current_month_usage_usd + ?, updated_at = datetime("now") WHERE id = ?')
+        .bind(record.charge_usd, record.apify_account_id)
+        .run();
+
+      return true;
+    } else {
+      store.apifyUsageRecords.push({ ...record });
+      const acc = store.apifyAccounts.find((a) => a.id === record.apify_account_id);
+      if (acc) {
+        acc.current_month_usage_usd += record.charge_usd;
+      }
+      return true;
+    }
+  }
+
+  static async getApifyAccountUsage(accountId: string): Promise<{ totalUsd: number; recordsCount: number }> {
+    const d1 = getD1Database();
+    if (d1) {
+      const res = await d1
+        .prepare('SELECT SUM(charge_usd) as totalUsd, COUNT(*) as count FROM apify_usage_records WHERE apify_account_id = ?')
+        .bind(accountId)
+        .first<any>();
+      return {
+        totalUsd: Number(res?.totalUsd || 0),
+        recordsCount: Number(res?.count || 0),
+      };
+    } else {
+      const matches = store.apifyUsageRecords.filter((r) => r.apify_account_id === accountId);
+      const totalUsd = matches.reduce((sum, r) => sum + r.charge_usd, 0);
+      return { totalUsd, recordsCount: matches.length };
+    }
+  }
+
+  // --- Old Videos Publishing Settings ---
+
+  static async getOldVideosPublishingSettings(): Promise<OldVideosPublishingSettings> {
+    const d1 = getD1Database();
+    if (d1) {
+      const res = await d1.prepare('SELECT * FROM old_videos_publishing_settings WHERE id = "default"').first<any>();
+      if (res) {
+        return {
+          id: res.id,
+          is_historical_publishing_enabled: Boolean(res.is_historical_publishing_enabled),
+          is_historical_archiving_enabled: Boolean(res.is_historical_archiving_enabled),
+          publishing_strategy: res.publishing_strategy as any,
+          max_historical_per_day: res.max_historical_per_day,
+          date_range_start: res.date_range_start,
+          date_range_end: res.date_range_end,
+          mix_ratio_historical: res.mix_ratio_historical,
+          mix_ratio_new: res.mix_ratio_new,
+          scheduled_activation_time: res.scheduled_activation_time,
+          created_at: res.created_at,
+          updated_at: res.updated_at,
+        };
+      }
+    }
+    return { ...store.oldVideosPublishingSettings };
+  }
+
+  static async updateOldVideosPublishingSettings(updates: Partial<OldVideosPublishingSettings>): Promise<boolean> {
+    const d1 = getD1Database();
+    const nowIso = new Date().toISOString();
+    if (d1) {
+      const clauses: string[] = [];
+      const values: any[] = [];
+      for (const [key, val] of Object.entries(updates)) {
+        if (key === 'id') continue;
+        clauses.push(`${key} = ?`);
+        if (typeof val === 'boolean') {
+          values.push(val ? 1 : 0);
+        } else {
+          values.push(val === undefined ? null : val);
+        }
+      }
+      clauses.push('updated_at = ?');
+      values.push(nowIso);
+
+      const query = `UPDATE old_videos_publishing_settings SET ${clauses.join(', ')} WHERE id = "default"`;
+      await d1.prepare(query).bind(...values).run();
+      return true;
+    } else {
+      store.oldVideosPublishingSettings = {
+        ...store.oldVideosPublishingSettings,
+        ...updates,
+        updated_at: nowIso,
+      };
+      return true;
+    }
   }
 }
 

@@ -57,7 +57,8 @@
     "test:drive-scheduler": "tsx tests/drive-shorts-scheduler.test.ts",
     "test:simulation": "tsx tests/drive-to-youtube-e2e-simulation.test.ts",
     "test:ai-investigation": "tsx tests/ai-video-analysis-investigation.test.ts",
-    "test:gemini-e2e": "tsx tests/gemini-video-ai-e2e.test.ts"
+    "test:gemini-e2e": "tsx tests/gemini-video-ai-e2e.test.ts",
+    "test:apify-master": "tsx tests/master-apify-pipeline.test.ts"
   },
   "dependencies": {
     "lucide-react": "^1.70.0",

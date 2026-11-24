@@ -602,3 +602,214 @@ export interface DriveUploadRecord {
   receipt_signature?: string | null;
 }
 
+// ============================================================================
+// Apify Multi-Account & Master Reel Architecture Types (Phase 14)
+// ============================================================================
+
+export type ApifyConnectionStatus =
+  | 'CONNECTED'
+  | 'INVALID'
+  | 'DISCONNECTED'
+  | 'RATE_LIMITED'
+  | 'ERROR';
+
+export interface ApifyAccount {
+  id: string;
+  account_name: string;
+  user_id?: string | null;
+  username?: string | null;
+  encrypted_api_token: string;
+  plan_type: string;
+  monthly_budget_usd: number;
+  current_month_usage_usd: number;
+  is_default: boolean;
+  is_active: boolean;
+  connection_status: ApifyConnectionStatus;
+  last_validated_at?: string | null;
+  last_successful_run_at?: string | null;
+  last_error?: string | null;
+  actor_permissions_json?: string;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface ApifyAccountPublicDto {
+  id: string;
+  account_name: string;
+  user_id?: string | null;
+  username?: string | null;
+  token_preview: string; // e.g. apify_api_••••abcd
+  plan_type: string;
+  monthly_budget_usd: number;
+  current_month_usage_usd: number;
+  is_default: boolean;
+  is_active: boolean;
+  connection_status: ApifyConnectionStatus;
+  last_validated_at?: string | null;
+  last_successful_run_at?: string | null;
+  last_error?: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface InstagramSource {
+  id: string;
+  profile_url: string;
+  username: string;
+  display_name?: string | null;
+  avatar_url?: string | null;
+  assigned_apify_account_id?: string | null;
+  scraper_actor_id: string;
+  scraper_task_id?: string | null;
+  monitoring_frequency_hours: number;
+  max_batch_size: number;
+  is_monitoring_enabled: boolean;
+  is_backfill_enabled: boolean;
+  total_reels_discovered: number;
+  last_monitored_at?: string | null;
+  last_error?: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+export type ReelDiscoveryWorkflow =
+  | 'NEW_REEL_MONITOR'
+  | 'HISTORICAL_BACKFILL'
+  | 'MANUAL_SUBMISSION';
+
+export type ReelAcquisitionStatus =
+  | 'PENDING'
+  | 'STREAMING'
+  | 'ARCHIVED'
+  | 'URL_EXPIRED'
+  | 'FAILED'
+  | 'SKIPPED';
+
+export type MasterReelPublishingStatus =
+  | 'PENDING'
+  | 'QUEUED'
+  | 'PROCESSING'
+  | 'PUBLISHED'
+  | 'FAILED'
+  | 'BLOCKED';
+
+export interface MasterReel {
+  id: string;
+  shortcode: string;
+  media_id?: string | null;
+  source_id?: string | null;
+  source_username: string;
+  canonical_url: string;
+  video_url?: string | null;
+  thumbnail_url?: string | null;
+  caption?: string | null;
+  duration_seconds?: number | null;
+  original_published_at?: string | null;
+  views_count?: number;
+  likes_count?: number;
+  comments_count?: number;
+  discovery_workflow: ReelDiscoveryWorkflow;
+  apify_account_id?: string | null;
+  apify_run_id?: string | null;
+  apify_dataset_id?: string | null;
+  acquisition_status: ReelAcquisitionStatus;
+  drive_file_id?: string | null;
+  drive_file_url?: string | null;
+  drive_folder_id?: string | null;
+  publishing_status: MasterReelPublishingStatus;
+  youtube_video_id?: string | null;
+  youtube_video_url?: string | null;
+  youtube_privacy_status?: string;
+  rights_confirmed: boolean;
+  retry_count: number;
+  max_retries: number;
+  lease_token?: string | null;
+  lease_expires_at?: number | null;
+  last_error?: string | null;
+  archived_at?: string | null;
+  published_at?: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface HistoricalBackfillCursor {
+  source_id: string;
+  cursor_position?: string | null;
+  last_scraped_timestamp?: string | null;
+  oldest_timestamp_reached?: string | null;
+  status: 'IDLE' | 'RUNNING' | 'PAUSED' | 'COMPLETED' | 'FAILED';
+  batch_size: number;
+  total_discovered_count: number;
+  total_archived_count: number;
+  current_batch_count: number;
+  max_cost_limit_usd: number;
+  accumulated_cost_usd: number;
+  last_error?: string | null;
+  last_run_at?: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface ApifyWebhookEvent {
+  id: string;
+  event_id?: string | null;
+  apify_account_id?: string | null;
+  event_type: string;
+  run_id?: string | null;
+  actor_id?: string | null;
+  dataset_id?: string | null;
+  payload_json?: string | null;
+  processing_status: 'PENDING' | 'PROCESSED' | 'FAILED' | 'IGNORED';
+  reels_discovered_count: number;
+  error_details?: string | null;
+  received_at: string;
+  processed_at?: string | null;
+}
+
+export interface ApifyUsageRecord {
+  id: string;
+  apify_account_id: string;
+  run_id: string;
+  actor_id: string;
+  workflow_type: 'NEW_REEL_MONITOR' | 'HISTORICAL_BACKFILL' | 'EXPIRED_URL_RECOVERY' | 'TEST';
+  charge_usd: number;
+  dataset_items_count: number;
+  duration_seconds?: number | null;
+  recorded_at: string;
+}
+
+export type OldVideosPublishingStrategy =
+  | 'OLDEST_FIRST'
+  | 'NEWEST_FIRST'
+  | 'MIXED_RATIO';
+
+export interface OldVideosPublishingSettings {
+  id: string;
+  is_historical_publishing_enabled: boolean;
+  is_historical_archiving_enabled: boolean;
+  publishing_strategy: OldVideosPublishingStrategy;
+  max_historical_per_day: number;
+  date_range_start?: string | null;
+  date_range_end?: string | null;
+  mix_ratio_historical: number;
+  mix_ratio_new: number;
+  scheduled_activation_time?: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface OldVideosDashboardSummary {
+  discoveredCount: number;
+  archivePendingCount: number;
+  archivedCount: number;
+  readyToPublishCount: number;
+  publishingCount: number;
+  publishedCount: number;
+  failedCount: number;
+  blockedCount: number;
+  remainingBacklogCount: number;
+  settings: OldVideosPublishingSettings;
+}
+
+
+
