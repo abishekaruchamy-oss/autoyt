@@ -4,6 +4,7 @@
 **File Path:** `docs/reports/AUTOSHORTS_PRODUCTION_RELEASE_READINESS.md`  
 **Repository:** `abishekaruchamy-oss/autoyt`  
 **Target Branch:** `staging/autoshorts-release-candidate`  
+**Git Commit SHA:** `ddc2d8af71a61d36db8727e726198c5d923d25cb`  
 **Target Production Worker:** `autoshorts` (Cloudflare Account: `c06a57f039a7cb0e9e20016f3d1a3234`)  
 **Target Production D1:** `autoshorts-db` (UUID: `9a677418-27cc-46dd-bb6a-e988f8170975`)  
 **Current Production Deployment:** `2262d1d9-35f3-4513-8a9e-9436d88fc090`  
