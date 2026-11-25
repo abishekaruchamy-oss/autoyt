@@ -88,7 +88,17 @@ export async function POST(request: NextRequest) {
       slots = generatePublishingSlots(dailyTarget, 12, minInterval);
     }
 
-    // Validate slots
+    // Validate slots count and schedule rules
+    if (slots.length !== dailyTarget) {
+      return NextResponse.json(
+        {
+          success: false,
+          error: `Number of publishing slots (${slots.length}) must match daily target (${dailyTarget}).`,
+        },
+        { status: 400, headers: NO_STORE_HEADERS }
+      );
+    }
+
     const validation = validatePublishingSchedule(slots, minInterval);
     if (!validation.valid) {
       return NextResponse.json(
@@ -99,13 +109,29 @@ export async function POST(request: NextRequest) {
 
     const weeklyTarget =
       typeof body.weekly_target === 'number' && body.weekly_target > 0
-        ? body.weekly_target
+        ? Math.round(body.weekly_target)
         : dailyTarget * 7;
+
+    if (weeklyTarget < dailyTarget) {
+      return NextResponse.json(
+        { success: false, error: 'Weekly target must be greater than or equal to daily target.' },
+        { status: 400, headers: NO_STORE_HEADERS }
+      );
+    }
 
     const timezone =
       typeof body.timezone === 'string' && body.timezone.trim()
         ? body.timezone.trim()
         : current.timezone;
+
+    try {
+      Intl.DateTimeFormat(undefined, { timeZone: timezone });
+    } catch {
+      return NextResponse.json(
+        { success: false, error: `Invalid IANA timezone: "${timezone}".` },
+        { status: 400, headers: NO_STORE_HEADERS }
+      );
+    }
 
     const isEnabled =
       typeof body.is_enabled === 'boolean' ? body.is_enabled : current.is_enabled;

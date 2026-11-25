@@ -22,7 +22,6 @@ import { fetchJsonWithTimeout } from '@/lib/apiClient';
 import {
   OldVideosDashboardSummary,
   OldVideosPublishingSettings,
-  MasterReel,
   HistoricalBackfillCursor,
   InstagramSource,
 } from '@/types';
@@ -32,16 +31,14 @@ function OldVideosContent() {
   const [sources, setSources] = useState<InstagramSource[]>([]);
   const [selectedSourceId, setSelectedSourceId] = useState<string>('');
   const [cursor, setCursor] = useState<HistoricalBackfillCursor | null>(null);
-  const [reels, setReels] = useState<MasterReel[]>([]);
   const [loading, setLoading] = useState(true);
-  const [reelsLoading, setReelsLoading] = useState(false);
   const [actionLoading, setActionLoading] = useState<string | null>(null);
   const [statusMessage, setStatusMessage] = useState<{ type: 'success' | 'error'; text: string } | null>(null);
 
   // Editable Form Settings
   const [isPublishingEnabled, setIsPublishingEnabled] = useState(false);
   const [strategy, setStrategy] = useState<'OLDEST_FIRST' | 'NEWEST_FIRST' | 'MIXED_RATIO'>('OLDEST_FIRST');
-  const [maxPerDay, setMaxPerDay] = useState(3);
+  const [maxPerDay, setMaxPerDay] = useState(2);
   const [dateStart, setDateStart] = useState('');
   const [dateEnd, setDateEnd] = useState('');
   const [filterStatus, setFilterStatus] = useState<string>('ALL');
@@ -50,8 +47,12 @@ function OldVideosContent() {
     try {
       setLoading(true);
       const [sumRes, srcRes] = await Promise.all([
-        fetchJsonWithTimeout<{ success: boolean; summary?: OldVideosDashboardSummary }>('/api/old-videos/summary'),
-        fetchJsonWithTimeout<{ success: boolean; sources?: InstagramSource[] }>('/api/sources/instagram'),
+        fetchJsonWithTimeout<{ success: boolean; summary?: OldVideosDashboardSummary; error?: string }>(
+          '/api/old-videos/summary'
+        ),
+        fetchJsonWithTimeout<{ success: boolean; sources?: InstagramSource[]; error?: string }>(
+          '/api/sources/instagram'
+        ),
       ]);
 
       if (sumRes.ok && sumRes.data?.summary) {
@@ -62,6 +63,11 @@ function OldVideosContent() {
         setMaxPerDay(s.max_historical_per_day);
         setDateStart(s.date_range_start || '');
         setDateEnd(s.date_range_end || '');
+      } else {
+        setStatusMessage({
+          type: 'error',
+          text: sumRes.error || sumRes.data?.error || 'Failed to load Old Videos summary.',
+        });
       }
 
       if (srcRes.ok && srcRes.data?.sources && srcRes.data.sources.length > 0) {
@@ -69,7 +75,17 @@ function OldVideosContent() {
         if (!selectedSourceId) {
           setSelectedSourceId(srcRes.data.sources[0].id);
         }
+      } else if (!srcRes.ok) {
+        setStatusMessage({
+          type: 'error',
+          text: srcRes.error || srcRes.data?.error || 'Failed to load Instagram sources.',
+        });
       }
+    } catch (err: any) {
+      setStatusMessage({
+        type: 'error',
+        text: err?.message || 'Failed to load Old Videos dashboard.',
+      });
     } finally {
       setLoading(false);
     }
@@ -88,20 +104,6 @@ function OldVideosContent() {
       // ignore
     }
   }, []);
-
-  const fetchReels = useCallback(async () => {
-    try {
-      setReelsLoading(true);
-      // Fetch recent master reels
-      const res = await fetchJsonWithTimeout<{ success: boolean; reels?: MasterReel[] }>(
-        '/api/old-videos/summary'
-      );
-      // Fallback: list from existing endpoint or mock
-      const mockReels = summary?.discoveredCount ? [] : [];
-    } finally {
-      setReelsLoading(false);
-    }
-  }, [summary]);
 
   useEffect(() => {
     fetchData();

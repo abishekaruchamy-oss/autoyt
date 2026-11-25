@@ -289,6 +289,30 @@ export class SequentialSchedulerService {
       };
     }
 
+    // Enforce global publishing schedule pause and daily/weekly quota limits on live ticks
+    if (!options?.mock) {
+      const schedule = await Repository.getPublishingScheduleSettings();
+      if (!schedule.is_enabled) {
+        return {
+          success: false,
+          status: 'PAUSED',
+          batch,
+          message: 'Publishing schedule is currently paused (is_enabled = 0). Sequential batch execution halted.',
+        };
+      }
+      const nowContext = new Date(nowMs + 5.5 * 3600000).toISOString().slice(0, 10);
+      const quota = await Repository.getDailyPublishingQuota(nowContext);
+      const publishedToday = quota?.successful_uploads_count || 0;
+      if (publishedToday >= schedule.daily_target) {
+        return {
+          success: false,
+          status: 'PAUSED',
+          batch,
+          message: `Daily publishing target reached (${publishedToday}/${schedule.daily_target}). Holding batch until next day.`,
+        };
+      }
+    }
+
     // 3. Acquire single-worker execution lock
     const lock = await Repository.acquireAutomationBatchLock(batch.batch_id, this.LOCK_DURATION_MS);
     if (!lock.acquired || !lock.token) {

@@ -710,25 +710,25 @@ export default function BackfillDashboardPage() {
               </p>
             </div>
 
-            {/* 2. Today's Uploads (Limit: 5) */}
+            {/* 2. Today's Uploads */}
             <div className="bg-gray-900/60 border border-gray-800 rounded-xl p-5">
               <div className="flex items-center justify-between text-gray-400 text-xs mb-2">
                 <span>TODAY&apos;S UPLOADS</span>
                 <Calendar className="w-4 h-4 text-emerald-400" />
               </div>
               <div className="text-2xl font-bold text-white">
-                {usage?.upload_count || 0} / {usage?.max_daily_limit || 5}
+                {usage?.upload_count || 0} / {usage?.max_daily_limit || 2}
               </div>
               <div className="text-xs text-gray-400 mt-3 flex items-center justify-between">
-                <span>Daily Limit: 5/day</span>
+                <span>Daily Limit: {usage?.max_daily_limit || 2}/day</span>
                 <span
                   className={
-                    (usage?.upload_count || 0) >= (usage?.max_daily_limit || 5)
+                    (usage?.upload_count || 0) >= (usage?.max_daily_limit || 2)
                       ? 'text-amber-400 font-semibold'
                       : 'text-emerald-400 font-semibold'
                   }
                 >
-                  {(usage?.upload_count || 0) >= (usage?.max_daily_limit || 5)
+                  {(usage?.upload_count || 0) >= (usage?.max_daily_limit || 2)
                     ? 'Limit Reached'
                     : 'Slots Open'}
                 </span>

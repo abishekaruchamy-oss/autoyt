@@ -1,4 +1,6 @@
 import { NextRequest, NextResponse } from 'next/server';
+import { requireAdminApi } from '@/lib/auth';
+import { NO_STORE_HEADERS, sanitizeErrorMessage } from '@/lib/security';
 import { OldVideosManagerService } from '@/server/services/oldVideosManagerService';
 
 export const runtime = 'nodejs';
@@ -8,6 +10,9 @@ export const runtime = 'nodejs';
  * Manually or automatically dispatches the next eligible video to the shared publishing pipeline.
  */
 export async function POST(req: NextRequest) {
+  const authError = requireAdminApi(req);
+  if (authError) return authError;
+
   try {
     let body: any = {};
     try {
@@ -21,11 +26,14 @@ export async function POST(req: NextRequest) {
       mockVideoId: body.mockVideoId,
     });
 
-    return NextResponse.json(result, { status: result.success ? 200 : 400 });
-  } catch (err: any) {
+    return NextResponse.json(result, {
+      status: result.success ? 200 : 400,
+      headers: NO_STORE_HEADERS,
+    });
+  } catch (err: unknown) {
     return NextResponse.json(
-      { success: false, error: err.message || 'Publishing dispatch failed' },
-      { status: 500 }
+      { success: false, error: sanitizeErrorMessage(err, 'Publishing dispatch failed') },
+      { status: 500, headers: NO_STORE_HEADERS }
     );
   }
 }

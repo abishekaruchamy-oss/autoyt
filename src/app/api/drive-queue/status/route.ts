@@ -1,4 +1,6 @@
-import { NextResponse } from 'next/server';
+import { NextRequest, NextResponse } from 'next/server';
+import { requireAdminApi } from '@/lib/auth';
+import { NO_STORE_HEADERS, sanitizeErrorMessage } from '@/lib/security';
 import { DriveShortsSchedulerService } from '@/server/queue/DriveShortsSchedulerService';
 import { DriveFifoQueueService } from '@/server/queue/DriveFifoQueueService';
 import { Repository } from '@/server/db/repository';
@@ -6,7 +8,10 @@ import { Repository } from '@/server/db/repository';
 export const runtime = 'nodejs';
 export const dynamic = 'force-dynamic';
 
-export async function GET() {
+export async function GET(req: NextRequest) {
+  const authError = requireAdminApi(req);
+  if (authError) return authError;
+
   try {
     const nowMs = Date.now();
     const schedulerStatus = await DriveShortsSchedulerService.getSchedulerStatus(nowMs);
@@ -33,21 +38,24 @@ export async function GET() {
 
     const recentUploads = await Repository.getDriveUploadRecords(schedulerStatus.istDate);
 
-    return NextResponse.json({
-      success: true,
-      scheduler: schedulerStatus,
-      queueStats,
-      queue: queueWithMetadata,
-      recentUploads,
-    });
-  } catch (error: any) {
+    return NextResponse.json(
+      {
+        success: true,
+        scheduler: schedulerStatus,
+        queueStats,
+        queue: queueWithMetadata,
+        recentUploads,
+      },
+      { headers: NO_STORE_HEADERS }
+    );
+  } catch (error: unknown) {
     console.error('[API /api/drive-queue/status] Error:', error);
     return NextResponse.json(
       {
         success: false,
-        error: error.message || 'Failed to retrieve Drive Shorts queue status',
+        error: sanitizeErrorMessage(error, 'Failed to retrieve Drive Shorts queue status'),
       },
-      { status: 500 }
+      { status: 500, headers: NO_STORE_HEADERS }
     );
   }
 }

@@ -171,6 +171,7 @@ export class DriveFifoQueueService {
     privacyStatus?: 'private' | 'unlisted' | 'public';
     istDate: string;
     slotTimeIst?: string;
+    publishedAtIso?: string;
   }): Promise<{ success: boolean; quota: DailyPublishingQuota }> {
     const {
       driveFileId,
@@ -180,6 +181,7 @@ export class DriveFifoQueueService {
       privacyStatus = 'private',
       istDate,
       slotTimeIst,
+      publishedAtIso,
     } = params;
 
     // 1. Release lease and mark PUBLISHED
@@ -201,12 +203,14 @@ export class DriveFifoQueueService {
       privacy_status: privacyStatus,
       ist_date: istDate,
       slot_time_ist: slotTimeIst || null,
-      published_at: new Date().toISOString(),
+      published_at: publishedAtIso || new Date().toISOString(),
     };
     await Repository.recordDriveUpload(uploadRecord);
 
-    // 3. Atomically increment daily publishing quota
-    const quota = await Repository.incrementDailyPublishingQuota(istDate, 5);
+    // 3. Atomically increment daily publishing quota respecting configured daily_target
+    const scheduleSettings = await Repository.getPublishingScheduleSettings();
+    const dailyLimit = Math.max(1, scheduleSettings.daily_target || 2);
+    const quota = await Repository.incrementDailyPublishingQuota(istDate, dailyLimit);
 
     return {
       success: true,

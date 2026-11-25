@@ -125,6 +125,8 @@ async function runOldVideosManagerTests() {
 
   // 7. End-to-End Publication Handoff to Shared Pipeline
   console.log('\n[Test 7] Publishing Execution Handoff:');
+  // Enable global publishing schedule explicitly (paused by default after security hardening)
+  await Repository.updatePublishingScheduleSettings({ is_enabled: true });
   // Mock DriveShortsPipeline.publishVideo
   const originalPublishVideo = DriveShortsPipeline.publishVideo;
   DriveShortsPipeline.publishVideo = async (queueItem: any) => ({

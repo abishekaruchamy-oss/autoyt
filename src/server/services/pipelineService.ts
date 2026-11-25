@@ -129,6 +129,22 @@ export class PipelineService {
       };
     }
 
+    const schedule = await Repository.getPublishingScheduleSettings();
+    if (!schedule.is_enabled && !options?.sandbox) {
+      return {
+        success: false,
+        skipped: true,
+        reason: 'Publishing schedule is currently paused (is_enabled = 0).',
+        readiness,
+        profilesChecked: 0,
+        reelsDetected: 0,
+        jobsProcessed: 0,
+        jobsSucceeded: 0,
+        jobsFailed: 0,
+        details: ['Sync skipped: Publishing schedule is paused.'],
+      };
+    }
+
     // 2. Concurrency Lock
     const lockAcquired = await Repository.acquireAutomationLock();
     if (!lockAcquired) {
@@ -542,6 +558,21 @@ export class PipelineService {
         }
       }
 
+      // Prevent blind re-upload if job is held for reconciliation without a resumable session URI
+      if (
+        (job.status === 'AMBIGUOUS_UPLOAD' || (job.status as string) === 'RECONCILIATION_REQUIRED') &&
+        !currentSessionUri
+      ) {
+        await Repository.updateUploadJob(jobId, {
+          status: 'AMBIGUOUS_UPLOAD',
+          error_details:
+            'Reconciliation required: no YouTube resumable session URI is available to verify upload completion. Refusing blind re-upload.',
+        });
+        throw new Error(
+          'Upload is held in AMBIGUOUS_UPLOAD (RECONCILIATION_REQUIRED) without a session URI; refusing blind re-upload.'
+        );
+      }
+
       if (currentSessionUri) {
         try {
           let totalBytes = 0;
@@ -566,6 +597,22 @@ export class PipelineService {
               });
 
               await Repository.recordReel(job.reel_id, job.instagram_account_id, job.original_reel_url);
+              const shortcode = job.shortcode || job.reel_id.replace(/^reel_/, '');
+              try {
+                await GlobalDuplicatePreventionService.recordSuccessfulPublication({
+                  shortcode,
+                  youtubeVideoId: resumableStatus.videoId,
+                  youtubeVideoUrl:
+                    resumableStatus.videoUrl ||
+                    `https://youtube.com/shorts/${resumableStatus.videoId}`,
+                  driveFileId: job.drive_file_id || undefined,
+                  jobId: job.id,
+                });
+              } catch (regErr) {
+                if (!(regErr instanceof Error && regErr.message.includes('no such table'))) {
+                  throw regErr;
+                }
+              }
               await Repository.logActivity(
                 'YOUTUBE_UPLOAD',
                 `Reconciled and published YouTube Short: "${resumableStatus.videoId}" (no re-upload required)`,
@@ -577,6 +624,15 @@ export class PipelineService {
           }
         } catch (reconcileErr) {
           console.warn(`[Retry] Resumable reconciliation check failed:`, reconcileErr);
+          if (job.status === 'AMBIGUOUS_UPLOAD' || (job.status as string) === 'RECONCILIATION_REQUIRED') {
+            await Repository.updateUploadJob(jobId, {
+              status: 'AMBIGUOUS_UPLOAD',
+              error_details: `Reconciliation check failed: ${
+                reconcileErr instanceof Error ? reconcileErr.message : String(reconcileErr)
+              }`,
+            });
+            throw reconcileErr;
+          }
         }
       }
 
@@ -895,6 +951,37 @@ export class PipelineService {
         const activeJob = await Repository.getUploadJobByShortcode(shortcode);
         if (activeJob) return activeJob;
       }
+
+      if (globalDup.status === 'RECONCILIATION_REQUIRED') {
+        const existingJob = await Repository.getUploadJobByShortcode(shortcode);
+        if (existingJob) {
+          if (existingJob.youtube_video_id) {
+            return existingJob;
+          }
+          const updated =
+            existingJob.status === 'AMBIGUOUS_UPLOAD'
+              ? existingJob
+              : await Repository.updateUploadJob(existingJob.id, {
+                  status: 'AMBIGUOUS_UPLOAD',
+                  error_details: `RECONCILIATION_REQUIRED: ${globalDup.message}`,
+                });
+          return updated || existingJob;
+        }
+
+        return {
+          id: `recon_${shortcode}`,
+          reel_id: `reel_${shortcode}`,
+          shortcode,
+          account_username: 'creator',
+          original_reel_url: canonicalUrl || `https://www.instagram.com/reel/${shortcode}/`,
+          caption: payload.captionOverride || `Reel #${shortcode}`,
+          status: 'AMBIGUOUS_UPLOAD',
+          target_platform: 'YOUTUBE_SHORTS',
+          error_details: `RECONCILIATION_REQUIRED: ${globalDup.message}`,
+          created_at: new Date().toISOString(),
+          updated_at: new Date().toISOString(),
+        } as unknown as UploadJob;
+      }
     }
 
     const existing = await Repository.getUploadJobByShortcode(shortcode);
@@ -1170,13 +1257,46 @@ export class PipelineService {
       }
 
       const todayUploads = await Repository.getTodayCompletedUploadsCount();
-      if (todayUploads >= automation.max_uploads_per_day) {
+      const effectiveDailyLimit = Math.min(
+        automation.max_uploads_per_day || 2,
+        schedule.daily_target || 2
+      );
+      if (todayUploads >= effectiveDailyLimit) {
         const cappedJob = await Repository.updateUploadJob(job.id, {
           status: 'MEDIA_AVAILABLE',
-          error_details: `Daily upload limit reached (${todayUploads}/${automation.max_uploads_per_day} today). Media resolved and queued without exceeding daily cap.`,
+          error_details: `Daily upload limit reached (${todayUploads}/${effectiveDailyLimit} today). Media resolved and queued without exceeding daily cap.`,
         });
         return cappedJob!;
       }
+    }
+
+    // Acquire atomic registry lock before entering Drive -> YouTube upload path
+    const claim = await GlobalDuplicatePreventionService.claimOrRegisterReelAtomic({
+      inputUrl: canonicalUrl || payload.reelUrl,
+      source: 'MANUAL_SUBMISSION',
+      jobId: job.id,
+      driveFileId: payload.driveFileId,
+    });
+
+    if (!claim.claimed) {
+      if (claim.status === 'DUPLICATE_ALREADY_PUBLISHED' && claim.youtubeVideoId) {
+        const completed = await Repository.updateUploadJob(job.id, {
+          status: 'COMPLETED',
+          youtube_video_id: claim.youtubeVideoId,
+          youtube_video_url: claim.youtubeVideoUrl || `https://youtube.com/shorts/${claim.youtubeVideoId}`,
+          error_details: null,
+        });
+        return completed || job;
+      }
+      if (claim.status === 'RECONCILIATION_REQUIRED') {
+        const recon = await Repository.updateUploadJob(job.id, {
+          status: 'AMBIGUOUS_UPLOAD',
+          error_details: `RECONCILIATION_REQUIRED: ${claim.error || 'Upload locked pending reconciliation.'}`,
+        });
+        return recon || job;
+      }
+      const existingActive = await Repository.getUploadJobByShortcode(shortcode);
+      return existingActive || job;
     }
 
     try {
@@ -1346,6 +1466,13 @@ export class PipelineService {
 
       if (status === 'AMBIGUOUS_UPLOAD') {
         await GlobalDuplicatePreventionService.markReconciliationRequired(shortcode, errMsg, job.id);
+      } else {
+        await Repository.upsertUploadRegistry({
+          shortcode,
+          reel_id: `reel_${shortcode}`,
+          publishing_status: 'FAILED',
+          job_id: job.id,
+        });
       }
 
       await Repository.logActivity(

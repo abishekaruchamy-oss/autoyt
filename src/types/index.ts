@@ -180,7 +180,8 @@ export type ActivityEventType =
   | 'UPLOAD_FAILED'
   | 'JOB_RETRIED'
   | 'TOKEN_EXPIRING'
-  | 'SETTINGS_UPDATED';
+  | 'SETTINGS_UPDATED'
+  | 'PIPELINE_PAUSED';
 
 export interface ActivityLog {
   id: string;

@@ -1,4 +1,6 @@
 import { NextRequest, NextResponse } from 'next/server';
+import { requireAdminApi } from '@/lib/auth';
+import { NO_STORE_HEADERS, sanitizeErrorMessage } from '@/lib/security';
 import { NewReelMonitorService } from '@/server/services/newReelMonitorService';
 
 export const runtime = 'nodejs';
@@ -11,6 +13,9 @@ export async function POST(
   req: NextRequest,
   { params }: { params: Promise<{ id: string }> }
 ) {
+  const authError = requireAdminApi(req);
+  if (authError) return authError;
+
   try {
     const { id } = await params;
     const url = new URL(req.url);
@@ -21,21 +26,24 @@ export async function POST(
     });
 
     if (result.success) {
-      return NextResponse.json({
-        success: true,
-        message: `Scrape run initiated successfully (Run ID: ${result.runId}).`,
-        runId: result.runId,
-      });
+      return NextResponse.json(
+        {
+          success: true,
+          message: `Scrape run initiated successfully (Run ID: ${result.runId}).`,
+          runId: result.runId,
+        },
+        { headers: NO_STORE_HEADERS }
+      );
     } else {
       return NextResponse.json(
-        { success: false, error: result.error || 'Failed to trigger run' },
-        { status: 400 }
+        { success: false, error: sanitizeErrorMessage(result.error, 'Failed to trigger run') },
+        { status: 400, headers: NO_STORE_HEADERS }
       );
     }
-  } catch (err: any) {
+  } catch (err: unknown) {
     return NextResponse.json(
-      { success: false, error: err.message || 'Trigger error' },
-      { status: 500 }
+      { success: false, error: sanitizeErrorMessage(err, 'Trigger error') },
+      { status: 500, headers: NO_STORE_HEADERS }
     );
   }
 }

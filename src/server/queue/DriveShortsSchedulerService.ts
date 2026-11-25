@@ -1,21 +1,18 @@
 /**
  * DriveShortsSchedulerService.ts
- * AutoShorts IST 5-Slot Daily Shorts Publishing Scheduler
+ * AutoShorts Configurable Daily Shorts Publishing Scheduler (Default: 2 Shorts/Day IST)
  *
  * Core Architecture & Invariants:
- * 1. IST Calendar Day Enforcement: Strictly uses Indian Standard Time (Asia/Kolkata, UTC+5:30)
- *    for all daily quota boundaries and slot calculations. Quota resets at 00:00 IST (18:30 UTC).
- * 2. 5 Evenly Distributed Daily Slots:
- *    - Slot 1: 08:00 IST (02:30 UTC)
- *    - Slot 2: 11:00 IST (05:30 UTC)
- *    - Slot 3: 14:00 IST (08:30 UTC)
- *    - Slot 4: 17:00 IST (11:30 UTC)
- *    - Slot 5: 20:00 IST (14:30 UTC)
- * 3. Daily Publishing Cap: Maximum 5 successful YouTube Shorts per IST calendar day.
- * 4. Self-Healing & Catch-Up Resiliency: If worker executions are delayed, the scheduler
- *    identifies unsatisfied elapsed slots and catches up without skipping videos or exceeding 5/day.
- * 5. Strict FIFO Queue Dispatch: Oldest Drive video creation time processed first, secondary sort on file ID.
- * 6. Single-Worker Concurrency Lock: Prevents overlapping worker ticks from duplicate executions.
+ * 1. Timezone Calendar Day Enforcement: Uses configured IANA timezone (default: Asia/Kolkata, UTC+5:30)
+ *    for all daily quota boundaries and slot calculations. Quota resets at 00:00 local time.
+ * 2. Default 2 Approved Daily Slots:
+ *    - Slot 1: 12:00 IST (06:30 UTC)
+ *    - Slot 2: 18:30 IST (13:00 UTC)
+ * 3. Daily & Weekly Publishing Caps: Maximum `daily_target` (default 2) per day and `weekly_target` (default 14) per 7-day window.
+ * 4. Minimum Interval Enforcement: Runtime check ensures >= `min_interval_hours` (default 6.0h) between successful publications.
+ * 5. Self-Healing & Catch-Up Resiliency: If worker executions are delayed, the scheduler
+ *    identifies unsatisfied elapsed slots and catches up strictly within daily/weekly/interval limits.
+ * 6. Strict FIFO Queue Dispatch & Single-Worker Concurrency Lock: Oldest Drive video creation time first, locked atomically.
  */
 
 import { Repository } from '../db/repository';
@@ -55,17 +52,23 @@ export function generatePublishingSlots(
   minIntervalHours: number = 6.0
 ): string[] {
   if (count <= 0) return [];
-  if (count === 1) return ['12:00'];
-  if (count === 2) return ['12:00', '18:30'];
+  if (count === 1) return [`${String(Math.min(23, Math.max(0, startHour))).padStart(2, '0')}:00`];
+  if (count === 2 && startHour === 12 && minIntervalHours <= 6.5) {
+    return ['12:00', '18:30'];
+  }
+
+  const minStepMin = Math.max(15, Math.ceil(minIntervalHours * 60));
+  const startMin = Math.max(0, Math.min(22 * 60, startHour === 12 ? 9 * 60 : startHour * 60));
+  const maxEndMin = 23 * 60 + 45;
+  const maxSpan = maxEndMin - startMin;
+  const maxCountForInterval = Math.floor(maxSpan / minStepMin) + 1;
+  const effectiveCount = Math.min(count, Math.max(1, maxCountForInterval));
+  const naturalStep = Math.floor((21 * 60 - 9 * 60) / Math.max(1, effectiveCount - 1));
+  const step = Math.max(minStepMin, Math.min(naturalStep, Math.floor(maxSpan / Math.max(1, effectiveCount - 1))));
 
   const slots: string[] = [];
-  const startMin = 9 * 60; // 09:00
-  const endMin = 21 * 60; // 21:00
-  const span = endMin - startMin;
-  const step = Math.floor(span / (count - 1));
-
-  for (let i = 0; i < count; i++) {
-    const totalMin = startMin + i * step;
+  for (let i = 0; i < effectiveCount; i++) {
+    const totalMin = Math.min(maxEndMin, startMin + i * step);
     const h = Math.floor(totalMin / 60);
     const m = totalMin % 60;
     slots.push(`${String(h).padStart(2, '0')}:${String(m).padStart(2, '0')}`);
@@ -132,6 +135,8 @@ export interface SlotEvaluationResult {
     | 'SLOT_DUE'
     | 'WAITING_FOR_NEXT_SLOT'
     | 'DAILY_CAP_REACHED'
+    | 'WEEKLY_CAP_REACHED'
+    | 'MIN_INTERVAL_NOT_ELAPSED'
     | 'BEFORE_FIRST_SLOT'
     | 'PAUSED';
   currentDueSlot: PublishingSlot | null;
@@ -155,7 +160,15 @@ export interface SchedulerTickOptions {
 }
 
 export interface SchedulerTickResult {
-  status: 'PUBLISHED' | 'IDLE' | 'QUEUE_EMPTY' | 'DAILY_CAP_REACHED' | 'LOCKED' | 'FAILED';
+  status:
+    | 'PUBLISHED'
+    | 'IDLE'
+    | 'QUEUE_EMPTY'
+    | 'DAILY_CAP_REACHED'
+    | 'WEEKLY_CAP_REACHED'
+    | 'MIN_INTERVAL_NOT_ELAPSED'
+    | 'LOCKED'
+    | 'FAILED';
   message: string;
   istDate: string;
   istTime: string;
@@ -441,7 +454,7 @@ export class DriveShortsSchedulerService {
       };
     }
 
-    // 2. Evaluate slot due
+    // 2. Evaluate slot due + runtime weekly & interval caps
     const slotEval = this.evaluateSlotDue(nowMs, publishedToday, config);
 
     // Hard Daily Cap Check: Under NO circumstances can any parameter (including forceSlot) exceed the daily limit
@@ -457,7 +470,23 @@ export class DriveShortsSchedulerService {
       };
     }
 
-    if (!slotEval.isDue && !options.forceSlot) {
+    // Hard Weekly Cap Check: Prevent exceeding weekly_target over trailing 7 days
+    const weeklyTarget = Math.max(1, config.weekly_target || config.daily_target * 7 || 14);
+    const publishedThisWeek = await Repository.getWeeklyPublishingCount(ctx.istDate);
+    if (publishedThisWeek >= weeklyTarget) {
+      return {
+        status: 'WEEKLY_CAP_REACHED',
+        message: `Weekly publishing target of ${weeklyTarget} videos reached (${publishedThisWeek}/${weeklyTarget}). Holding queue until weekly quota opens.`,
+        istDate: ctx.istDate,
+        istTime: ctx.istTime,
+        publishedToday,
+        maxLimit: config.daily_target,
+        nextSlot: slotEval.nextSlotTime,
+      };
+    }
+
+    // Strict Slot Window Check: forceSlot cannot bypass approved publishing slots
+    if (!slotEval.isDue) {
       return {
         status: 'IDLE',
         message: `No publishing slot due at ${ctx.istTime} (${publishedToday}/${config.daily_target} published today). Reason: ${slotEval.reason}. Next slot: ${slotEval.nextSlotTime}.`,
@@ -467,6 +496,29 @@ export class DriveShortsSchedulerService {
         maxLimit: config.daily_target,
         nextSlot: slotEval.nextSlotTime,
       };
+    }
+
+    // Minimum Interval Runtime Enforcement (default: 6.0 hours between publications)
+    const minIntervalHours = Number(config.min_interval_hours || 0);
+    if (minIntervalHours > 0) {
+      const lastPublishedIso = await Repository.getLastDriveUploadTimestamp();
+      if (lastPublishedIso) {
+        const lastMs = new Date(lastPublishedIso).getTime();
+        const elapsedMs = nowMs - lastMs;
+        const requiredMs = minIntervalHours * 60 * 60 * 1000;
+        if (!Number.isNaN(lastMs) && elapsedMs >= 0 && elapsedMs < requiredMs) {
+          const remainingMins = Math.ceil((requiredMs - elapsedMs) / 60000);
+          return {
+            status: 'MIN_INTERVAL_NOT_ELAPSED',
+            message: `Minimum interval (${minIntervalHours}h) not elapsed since last upload. ${remainingMins} minute(s) remaining.`,
+            istDate: ctx.istDate,
+            istTime: ctx.istTime,
+            publishedToday,
+            maxLimit: config.daily_target,
+            nextSlot: slotEval.nextSlotTime,
+          };
+        }
+      }
     }
 
     const assignedSlot = slotEval.currentDueSlot || (config.slots && config.slots.length > 0 ? config.slots[Math.min(publishedToday, config.slots.length - 1)] : '12:00');
@@ -527,6 +579,7 @@ export class DriveShortsSchedulerService {
         geminiApiKey: options.geminiApiKey,
         istDate: ctx.istDate,
         slotTimeIst: assignedSlot,
+        publishedAtIso: new Date(nowMs).toISOString(),
         mock: options.mock,
         mockVideoId: options.mockVideoId,
         fetchFn: options.fetchFn,
@@ -548,15 +601,16 @@ export class DriveShortsSchedulerService {
 
       // Record in Global Duplicate Prevention Registry
       if (publishRes.youtubeVideoId) {
-        const shortcodeMatch = nextVideo.drive_filename.match(/([A-Za-z0-9_-]{9,25})/);
-        if (shortcodeMatch) {
-          await GlobalDuplicatePreventionService.recordSuccessfulPublication({
-            shortcode: shortcodeMatch[1],
-            youtubeVideoId: publishRes.youtubeVideoId,
-            youtubeVideoUrl: publishRes.youtubeVideoUrl || `https://youtube.com/shorts/${publishRes.youtubeVideoId}`,
-            driveFileId: nextVideo.drive_file_id,
-          });
-        }
+        const shortcode = GlobalDuplicatePreventionService.extractShortcodeFromDriveFilename(
+          nextVideo.drive_filename,
+          nextVideo.drive_file_id
+        );
+        await GlobalDuplicatePreventionService.recordSuccessfulPublication({
+          shortcode,
+          youtubeVideoId: publishRes.youtubeVideoId,
+          youtubeVideoUrl: publishRes.youtubeVideoUrl || `https://youtube.com/shorts/${publishRes.youtubeVideoId}`,
+          driveFileId: nextVideo.drive_file_id,
+        });
       }
 
       const nextSlotCalc =

@@ -18,6 +18,7 @@
  */
 
 import http from 'node:http';
+import net from 'node:net';
 import assert from 'node:assert';
 import path from 'node:path';
 import fs from 'node:fs';
@@ -28,21 +29,39 @@ import { createSqliteD1Adapter } from '../src/server/db/d1Client';
 import { SequentialSchedulerService } from '../src/server/queue/SequentialSchedulerService';
 import { isDriveConnected, isYouTubeConnected } from '../src/server/services/googleAuthService';
 
-const READINESS_PORT = 9188;
 const READINESS_TOKEN = 'staging_readiness_secret_token_2026';
-const EXTRACTOR_URL = `http://127.0.0.1:${READINESS_PORT}`;
+
+async function allocateFreePort(): Promise<number> {
+  return await new Promise((resolve, reject) => {
+    const srv = net.createServer();
+    srv.unref();
+    srv.on('error', reject);
+    srv.listen(0, '127.0.0.1', () => {
+      const addr = srv.address();
+      if (!addr || typeof addr === 'string') {
+        srv.close(() => reject(new Error('Failed to allocate ephemeral port')));
+        return;
+      }
+      const port = addr.port;
+      srv.close(() => resolve(port));
+    });
+  });
+}
 
 console.log('================================================================');
 console.log('AUTOSHORTS — STAGING INTEGRATION READINESS TEST SUITE');
 console.log('================================================================\n');
 
 async function runStagingReadinessSuite() {
-  // 1. Boot local extractor instance
+  const readinessPort = await allocateFreePort();
+  const EXTRACTOR_URL = `http://127.0.0.1:${readinessPort}`;
+
+  // 1. Boot local extractor instance on dynamically allocated free port
   const serverPath = path.resolve('services/instagram-extractor/src/server.mjs');
   const serverProc = spawn(process.execPath, [serverPath], {
     env: {
       ...process.env,
-      PORT: String(READINESS_PORT),
+      PORT: String(readinessPort),
       MEDIA_RESOLVER_TOKEN: READINESS_TOKEN,
       NODE_ENV: 'test',
     },
@@ -50,14 +69,21 @@ async function runStagingReadinessSuite() {
   });
 
   await new Promise<void>((resolve, reject) => {
+    const timer = setTimeout(() => resolve(), 6000);
     serverProc.stdout.on('data', (d) => {
-      if (d.toString().includes('listening on port')) resolve();
+      if (d.toString().toLowerCase().includes('listening on port')) {
+        clearTimeout(timer);
+        resolve();
+      }
     });
     serverProc.stderr.on('data', (d) => {
-      // ignore debug logs
+      const msg = d.toString().trim();
+      if (msg) console.error('[Extractor stderr]', msg);
     });
-    serverProc.on('error', reject);
-    setTimeout(() => resolve(), 3000);
+    serverProc.on('error', (err) => {
+      clearTimeout(timer);
+      reject(err);
+    });
   });
 
   try {

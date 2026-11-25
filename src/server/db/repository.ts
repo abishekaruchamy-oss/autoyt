@@ -915,7 +915,7 @@ export class Repository {
         last_successful_check: row.last_successful_check,
         is_running: isPassive ? false : Boolean(row.is_running),
         lock_acquired_at: row.lock_acquired_at,
-        max_uploads_per_day: Number(row.max_uploads_per_day || 5),
+        max_uploads_per_day: Number(row.max_uploads_per_day || 2),
         default_visibility: row.default_visibility || 'public',
         drive_folder_id: row.drive_folder_id || 'root',
         drive_folder_name: row.drive_folder_name || 'Instagram Reels Backup',
@@ -4349,18 +4349,31 @@ export class Repository {
           .run();
         return (res.meta?.changes ?? 0) > 0;
       } else {
+        const isReconcileHold = Boolean(
+          errorDetails && errorDetails.startsWith('RECONCILIATION_REQUIRED:')
+        );
         const res = await d1
           .prepare(`
             UPDATE drive_video_queue
             SET retry_count = retry_count + 1,
-                queue_status = CASE WHEN retry_count + 1 >= max_retries THEN 'FAILED' ELSE 'PENDING' END,
+                queue_status = CASE
+                  WHEN ? = 1 THEN 'FAILED'
+                  WHEN retry_count + 1 >= max_retries THEN 'FAILED'
+                  ELSE 'PENDING'
+                END,
                 lease_token = NULL,
                 lease_expires_at = NULL,
                 error_details = ?,
                 updated_at = ?
             WHERE drive_file_id = ? AND lease_token = ?
           `)
-          .bind(errorDetails || 'Unknown processing error', nowIso, driveFileId, leaseToken)
+          .bind(
+            isReconcileHold ? 1 : 0,
+            errorDetails || 'Unknown processing error',
+            nowIso,
+            driveFileId,
+            leaseToken
+          )
           .run();
         return (res.meta?.changes ?? 0) > 0;
       }
@@ -4375,8 +4388,12 @@ export class Repository {
         item.completed_at = nowIso;
         item.updated_at = nowIso;
       } else {
+        const isReconcileHold = Boolean(
+          errorDetails && errorDetails.startsWith('RECONCILIATION_REQUIRED:')
+        );
         item.retry_count += 1;
-        item.queue_status = item.retry_count >= item.max_retries ? 'FAILED' : 'PENDING';
+        item.queue_status =
+          isReconcileHold || item.retry_count >= item.max_retries ? 'FAILED' : 'PENDING';
         item.lease_token = null;
         item.lease_expires_at = null;
         item.error_details = errorDetails || 'Unknown processing error';
@@ -4388,12 +4405,24 @@ export class Repository {
 
   /**
    * Resets failed drive queue items back to PENDING so they can be re-attempted.
+   * Items locked in RECONCILIATION_REQUIRED hold are intentionally excluded from blind retry.
    */
   static async retryFailedDriveQueueItem(driveFileId?: string): Promise<{ success: boolean; message: string; retriedCount: number }> {
     const nowIso = new Date().toISOString();
     const d1 = getD1Database();
     if (d1) {
       if (driveFileId) {
+        const existing = await d1
+          .prepare(`SELECT queue_status, error_details FROM drive_video_queue WHERE drive_file_id = ?`)
+          .bind(driveFileId)
+          .first<{ queue_status: string; error_details: string | null }>();
+        if (existing?.error_details?.startsWith('RECONCILIATION_REQUIRED:')) {
+          return {
+            success: false,
+            message: `Item ${driveFileId} requires reconciliation before retry (${existing.error_details}).`,
+            retriedCount: 0,
+          };
+        }
         const res = await d1
           .prepare(`
             UPDATE drive_video_queue
@@ -4403,7 +4432,9 @@ export class Repository {
                 lease_expires_at = NULL,
                 error_details = NULL,
                 updated_at = ?
-            WHERE drive_file_id = ? AND queue_status = 'FAILED'
+            WHERE drive_file_id = ?
+              AND queue_status = 'FAILED'
+              AND (error_details IS NULL OR error_details NOT LIKE 'RECONCILIATION_REQUIRED:%')
           `)
           .bind(nowIso, driveFileId)
           .run();
@@ -4424,6 +4455,7 @@ export class Repository {
                 error_details = NULL,
                 updated_at = ?
             WHERE queue_status = 'FAILED'
+              AND (error_details IS NULL OR error_details NOT LIKE 'RECONCILIATION_REQUIRED:%')
           `)
           .bind(nowIso)
           .run();
@@ -4435,9 +4467,23 @@ export class Repository {
         };
       }
     } else {
+      if (driveFileId) {
+        const target = store.driveVideoQueue.find((i) => i.drive_file_id === driveFileId);
+        if (target?.error_details?.startsWith('RECONCILIATION_REQUIRED:')) {
+          return {
+            success: false,
+            message: `Item ${driveFileId} requires reconciliation before retry (${target.error_details}).`,
+            retriedCount: 0,
+          };
+        }
+      }
       let count = 0;
       for (const item of store.driveVideoQueue) {
-        if (item.queue_status === 'FAILED' && (!driveFileId || item.drive_file_id === driveFileId)) {
+        if (
+          item.queue_status === 'FAILED' &&
+          !item.error_details?.startsWith('RECONCILIATION_REQUIRED:') &&
+          (!driveFileId || item.drive_file_id === driveFileId)
+        ) {
           item.queue_status = 'PENDING';
           item.retry_count = 0;
           item.lease_token = null;
@@ -4448,8 +4494,8 @@ export class Repository {
         }
       }
       return {
-        success: true,
-        message: `Reset ${count} failed items to PENDING`,
+        success: driveFileId ? count > 0 : true,
+        message: driveFileId && count === 0 ? `Item ${driveFileId} not found in FAILED state` : `Reset ${count} failed items to PENDING`,
         retriedCount: count,
       };
     }
@@ -4672,6 +4718,143 @@ export class Repository {
   }
 
   /**
+   * Atomically attempts to claim an upload_registry entry for PROCESSING.
+   * Prevents concurrent claim races: inserts with ON CONFLICT DO NOTHING, and only
+   * reclaims an existing row if its publishing_status is strictly 'FAILED'.
+   * Never reclaims PUBLISHED, PROCESSING, or RECONCILIATION_REQUIRED rows.
+   */
+  static async tryClaimUploadRegistry(
+    record: Partial<UploadRegistryRecord> & { shortcode: string; reel_id: string }
+  ): Promise<{ claimed: boolean; record: UploadRegistryRecord }> {
+    const nowIso = new Date().toISOString();
+    const candidate: UploadRegistryRecord = {
+      id: record.id || `reg_${crypto.randomUUID()}`,
+      shortcode: record.shortcode,
+      reel_id: record.reel_id,
+      instagram_media_id: record.instagram_media_id ?? null,
+      drive_file_id: record.drive_file_id ?? null,
+      youtube_video_id: null,
+      youtube_video_url: null,
+      target_youtube_channel: record.target_youtube_channel ?? null,
+      acquisition_source: record.acquisition_source ?? 'MANUAL_URL',
+      publishing_status: 'PROCESSING',
+      job_id: record.job_id ?? null,
+      upload_timestamp: null,
+      created_at: nowIso,
+      updated_at: nowIso,
+    };
+
+    const mapRow = (row: any): UploadRegistryRecord => ({
+      id: row.id,
+      shortcode: row.shortcode,
+      reel_id: row.reel_id,
+      instagram_media_id: row.instagram_media_id,
+      drive_file_id: row.drive_file_id,
+      youtube_video_id: row.youtube_video_id,
+      youtube_video_url: row.youtube_video_url,
+      target_youtube_channel: row.target_youtube_channel,
+      acquisition_source: row.acquisition_source,
+      publishing_status: row.publishing_status,
+      job_id: row.job_id,
+      upload_timestamp: row.upload_timestamp,
+      created_at: row.created_at,
+      updated_at: row.updated_at,
+    });
+
+    const d1 = getD1Database();
+    if (d1) {
+      const inserted = await d1
+        .prepare(`
+          INSERT INTO upload_registry (
+            id, shortcode, reel_id, instagram_media_id, drive_file_id,
+            youtube_video_id, youtube_video_url, target_youtube_channel,
+            acquisition_source, publishing_status, job_id, upload_timestamp,
+            created_at, updated_at
+          ) VALUES (?, ?, ?, ?, ?, NULL, NULL, ?, ?, 'PROCESSING', ?, NULL, ?, ?)
+          ON CONFLICT(shortcode) DO NOTHING
+          RETURNING *
+        `)
+        .bind(
+          candidate.id,
+          candidate.shortcode,
+          candidate.reel_id,
+          candidate.instagram_media_id,
+          candidate.drive_file_id,
+          candidate.target_youtube_channel,
+          candidate.acquisition_source,
+          candidate.job_id,
+          nowIso,
+          nowIso
+        )
+        .first<any>();
+
+      if (inserted) {
+        const mapped = mapRow(inserted);
+        store.uploadRegistry.set(mapped.shortcode, { ...mapped });
+        return { claimed: true, record: mapped };
+      }
+
+      // Only atomic reclaim from explicit FAILED state (never PUBLISHED, PROCESSING, or RECONCILIATION_REQUIRED)
+      const reclaimed = await d1
+        .prepare(`
+          UPDATE upload_registry
+          SET publishing_status = 'PROCESSING',
+              instagram_media_id = COALESCE(?, instagram_media_id),
+              drive_file_id = COALESCE(?, drive_file_id),
+              acquisition_source = ?,
+              job_id = COALESCE(?, job_id),
+              target_youtube_channel = COALESCE(?, target_youtube_channel),
+              updated_at = ?
+          WHERE shortcode = ? AND publishing_status = 'FAILED'
+          RETURNING *
+        `)
+        .bind(
+          candidate.instagram_media_id,
+          candidate.drive_file_id,
+          candidate.acquisition_source,
+          candidate.job_id,
+          candidate.target_youtube_channel,
+          nowIso,
+          candidate.shortcode
+        )
+        .first<any>();
+
+      if (reclaimed) {
+        const mapped = mapRow(reclaimed);
+        store.uploadRegistry.set(mapped.shortcode, { ...mapped });
+        return { claimed: true, record: mapped };
+      }
+
+      const existing = await this.getUploadRegistryByShortcode(candidate.shortcode);
+      return { claimed: false, record: existing || candidate };
+    }
+
+    // Synchronous atomic check-and-set in in-memory fallback store
+    const existing = store.uploadRegistry.get(candidate.shortcode);
+    if (!existing) {
+      store.uploadRegistry.set(candidate.shortcode, { ...candidate });
+      return { claimed: true, record: { ...candidate } };
+    }
+
+    if (existing.publishing_status === 'FAILED') {
+      const updated: UploadRegistryRecord = {
+        ...existing,
+        publishing_status: 'PROCESSING',
+        instagram_media_id: candidate.instagram_media_id ?? existing.instagram_media_id,
+        drive_file_id: candidate.drive_file_id ?? existing.drive_file_id,
+        acquisition_source: candidate.acquisition_source,
+        job_id: candidate.job_id ?? existing.job_id,
+        target_youtube_channel: candidate.target_youtube_channel ?? existing.target_youtube_channel,
+        updated_at: nowIso,
+      };
+      store.uploadRegistry.set(candidate.shortcode, updated);
+      return { claimed: true, record: { ...updated } };
+    }
+
+    return { claimed: false, record: { ...existing } };
+  }
+
+  /**
    * Retrieves the daily publishing quota record for a given IST date string (YYYY-MM-DD).
    */
   static async getDailyPublishingQuota(istDate: string): Promise<DailyPublishingQuota | null> {
@@ -4685,7 +4868,7 @@ export class Repository {
       return {
         ist_date: res.ist_date,
         successful_uploads_count: Number(res.successful_uploads_count || 0),
-        max_limit: Number(res.max_limit || 5),
+        max_limit: Number(res.max_limit || 2),
         updated_at: res.updated_at,
       };
     } else {
@@ -4699,7 +4882,7 @@ export class Repository {
    */
   static async incrementDailyPublishingQuota(
     istDate: string,
-    maxLimit: number = 5
+    maxLimit: number = 2
   ): Promise<DailyPublishingQuota> {
     const nowIso = new Date().toISOString();
     const d1 = getD1Database();
@@ -4710,7 +4893,8 @@ export class Repository {
           INSERT INTO daily_publishing_quota (ist_date, successful_uploads_count, max_limit, updated_at)
           VALUES (?, 1, ?, ?)
           ON CONFLICT(ist_date) DO UPDATE SET
-            successful_uploads_count = MIN(max_limit, successful_uploads_count + 1),
+            max_limit = excluded.max_limit,
+            successful_uploads_count = MIN(excluded.max_limit, successful_uploads_count + 1),
             updated_at = excluded.updated_at
           RETURNING *
         `)
@@ -4725,6 +4909,7 @@ export class Repository {
     } else {
       const current = store.dailyPublishingQuota.get(istDate);
       if (current) {
+        current.max_limit = maxLimit;
         current.successful_uploads_count = Math.min(maxLimit, current.successful_uploads_count + 1);
         current.updated_at = nowIso;
         return { ...current };
@@ -4889,6 +5074,56 @@ export class Repository {
    */
   static async getDriveUploadRecordsByDate(istDate: string): Promise<DriveUploadRecord[]> {
     return this.getDriveUploadRecords(istDate);
+  }
+
+  /**
+   * Computes total confirmed publications across the trailing 7-day calendar window ending on `istDate`.
+   */
+  static async getWeeklyPublishingCount(istDate: string): Promise<number> {
+    const [year, month, day] = istDate.split('-').map(Number);
+    const endUtc = Date.UTC(year, (month || 1) - 1, day || 1);
+    const startUtc = endUtc - 6 * 24 * 60 * 60 * 1000;
+    const startDate = new Date(startUtc).toISOString().slice(0, 10);
+
+    const d1 = getD1Database();
+    if (d1) {
+      const res = await d1
+        .prepare(
+          `SELECT COALESCE(SUM(successful_uploads_count), 0) AS total
+           FROM daily_publishing_quota
+           WHERE ist_date >= ? AND ist_date <= ?`
+        )
+        .bind(startDate, istDate)
+        .first<{ total: number }>();
+      return Number(res?.total || 0);
+    }
+
+    let total = 0;
+    for (const [dateKey, quota] of store.dailyPublishingQuota.entries()) {
+      if (dateKey >= startDate && dateKey <= istDate) {
+        total += Number(quota.successful_uploads_count || 0);
+      }
+    }
+    return total;
+  }
+
+  /**
+   * Returns the ISO timestamp of the most recent Drive publication, if any.
+   */
+  static async getLastDriveUploadTimestamp(): Promise<string | null> {
+    const d1 = getD1Database();
+    if (d1) {
+      const res = await d1
+        .prepare(`SELECT published_at FROM drive_upload_records ORDER BY published_at DESC LIMIT 1`)
+        .first<{ published_at: string }>();
+      return res?.published_at || null;
+    }
+
+    if (store.driveUploadRecords.length === 0) return null;
+    const sorted = [...store.driveUploadRecords].sort(
+      (a, b) => new Date(b.published_at).getTime() - new Date(a.published_at).getTime()
+    );
+    return sorted[0]?.published_at || null;
   }
 
   // ============================================================================

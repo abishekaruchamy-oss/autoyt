@@ -67,17 +67,26 @@ export function PublishingSchedulePanel() {
     try {
       setLoading(true);
       const res = await authFetch('/api/publishing/settings');
-      const data = (await res.json()) as any;
-      if (data.success && data.settings) {
+      const data = (await res.json().catch(() => ({}))) as any;
+      if (res.ok && data.success && data.settings) {
         setSettings(data.settings);
         setSummary(data.summary);
         setDailyTarget(data.settings.daily_target);
         setTimezone(data.settings.timezone);
         setMinInterval(data.settings.min_interval_hours);
         setSlots(data.settings.slots);
+      } else {
+        setFeedback({
+          type: 'error',
+          message: data?.error || `Failed to load publishing settings (HTTP ${res.status}).`,
+        });
       }
     } catch (err: any) {
       console.error('Failed to load publishing settings:', err);
+      setFeedback({
+        type: 'error',
+        message: err?.message || 'Network error while loading publishing settings.',
+      });
     } finally {
       setLoading(false);
     }
@@ -88,20 +97,43 @@ export function PublishingSchedulePanel() {
   }, []);
 
   const handleAutoGenerateSlots = () => {
-    if (dailyTarget === 1) {
+    setFeedback(null);
+    if (dailyTarget <= 1) {
       setSlots(['12:00']);
       return;
     }
-    if (dailyTarget === 2) {
+    if (dailyTarget === 2 && minInterval <= 6.5) {
       setSlots(['12:00', '18:30']);
       return;
     }
+    const minStepMin = Math.max(15, Math.ceil((minInterval || 0) * 60));
     const startMin = 9 * 60; // 09:00
-    const endMin = 21 * 60; // 21:00
-    const step = Math.floor((endMin - startMin) / (dailyTarget - 1));
+    const endMin = 23 * 60 + 45; // 23:45 max bound when min interval requires wide spacing
+    const preferredSpan = 21 * 60 - startMin;
+    const maxSpan = endMin - startMin;
+    const neededMin = (dailyTarget - 1) * minStepMin;
+
+    if (neededMin > 23 * 60 + 45) {
+      setFeedback({
+        type: 'error',
+        message: `Cannot fit ${dailyTarget} slots per day with a ${minInterval}h minimum interval.`,
+      });
+      return;
+    }
+
+    const effectiveStart = neededMin > maxSpan ? 0 : startMin;
+    const availableSpan = neededMin > maxSpan ? 23 * 60 + 45 : neededMin > preferredSpan ? maxSpan : preferredSpan;
+    const step = Math.max(minStepMin, Math.floor(availableSpan / (dailyTarget - 1)));
     const newSlots: string[] = [];
     for (let i = 0; i < dailyTarget; i++) {
-      const totalMin = startMin + i * step;
+      const totalMin = effectiveStart + i * step;
+      if (totalMin >= 24 * 60) {
+        setFeedback({
+          type: 'error',
+          message: `Cannot fit ${dailyTarget} slots per day with a ${minInterval}h minimum interval.`,
+        });
+        return;
+      }
       const h = Math.floor(totalMin / 60);
       const m = totalMin % 60;
       newSlots.push(`${String(h).padStart(2, '0')}:${String(m).padStart(2, '0')}`);
@@ -292,7 +324,7 @@ export function PublishingSchedulePanel() {
               <span className="text-xs font-normal text-zinc-400">/ {summary.daily_target}</span>
             </div>
             <span className="text-[10px] text-zinc-500 mt-0.5 block">
-              {summary.daily_target - summary.published_today} slots remaining
+              {Math.max(0, summary.daily_target - summary.published_today)} slots remaining
             </span>
           </div>
 

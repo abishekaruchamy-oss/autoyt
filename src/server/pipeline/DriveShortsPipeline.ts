@@ -29,6 +29,7 @@ import {
 } from '../services/googleAuthService';
 import { TopicMetadataService } from '../metadata/TopicMetadataService';
 import { DriveFifoQueueService } from '../queue/DriveFifoQueueService';
+import { GlobalDuplicatePreventionService } from '../services/globalDuplicatePreventionService';
 import { signUploadReceipt } from '../backfill/uploadProvenance';
 
 export interface PublishVideoOptions {
@@ -37,6 +38,9 @@ export interface PublishVideoOptions {
   geminiApiKey?: string;
   istDate?: string;
   slotTimeIst?: string;
+  publishedAtIso?: string;
+  sessionUri?: string;
+  onSessionInitiated?: (uri: string) => Promise<void>;
   mock?: boolean;
   mockVideoId?: string;
   fetchFn?: typeof fetch;
@@ -55,6 +59,8 @@ export interface PublishVideoResult {
   description?: string;
   hashtags?: string[];
   quota?: DailyPublishingQuota;
+  reconciliationRequired?: boolean;
+  sessionUri?: string;
   error?: string;
   cachedMetadataUsed?: boolean;
 }
@@ -67,7 +73,7 @@ export class DriveShortsPipeline {
    * 3. Streams video from Google Drive to YouTube Resumable Upload (in RAM, 0 disk bytes).
    * 4. Enforces privacyStatus: 'private' in staging.
    * 5. Atomically increments IST daily quota and records upload receipt upon verified YouTube video ID.
-   * 6. Marks queue item PUBLISHED or manages failure/retries.
+   * 6. Marks queue item PUBLISHED or holds ambiguous uploads in RECONCILIATION_REQUIRED.
    */
   static async publishVideo(
     queueItem: DriveQueueItem,
@@ -77,10 +83,45 @@ export class DriveShortsPipeline {
       mock = false,
       mockVideoId,
       fetchFn = fetch,
-      enforcePrivate = true,
+      enforcePrivate = false,
       istDate = new Date(Date.now() + 5.5 * 3600000).toISOString().slice(0, 10),
       slotTimeIst,
+      publishedAtIso,
     } = options;
+
+    if (queueItem.error_details?.startsWith('RECONCILIATION_REQUIRED:')) {
+      return {
+        success: false,
+        driveFileId: queueItem.drive_file_id,
+        reconciliationRequired: true,
+        error: `Upload blocked pending reconciliation (${queueItem.error_details})`,
+      };
+    }
+
+    const derivedShortcode = GlobalDuplicatePreventionService.extractShortcodeFromDriveFilename(
+      queueItem.drive_filename,
+      queueItem.drive_file_id
+    );
+    const dupCheck = await GlobalDuplicatePreventionService.checkGlobalDuplicate(derivedShortcode);
+    if (dupCheck.isDuplicate) {
+      if (dupCheck.status === 'RECONCILIATION_REQUIRED') {
+        return {
+          success: false,
+          driveFileId: queueItem.drive_file_id,
+          reconciliationRequired: true,
+          error: dupCheck.message,
+        };
+      }
+      if (dupCheck.status === 'DUPLICATE_ALREADY_PUBLISHED' && dupCheck.youtubeVideoId) {
+        return {
+          success: false,
+          driveFileId: queueItem.drive_file_id,
+          youtubeVideoId: dupCheck.youtubeVideoId,
+          youtubeVideoUrl: dupCheck.youtubeVideoUrl || undefined,
+          error: dupCheck.message,
+        };
+      }
+    }
 
     let leaseToken = options.leaseToken || queueItem.lease_token;
     if (!leaseToken) {
@@ -195,16 +236,21 @@ export class DriveShortsPipeline {
         };
       }
 
-      // 3. Determine Privacy Status (Enforce 'private' in staging)
+      // 3. Determine Privacy Status (Enforce 'private' in staging, otherwise honor default_visibility)
+      const automation = await Repository.getAutomationSettings();
+      const configuredVisibility = automation.default_visibility || 'public';
       const isStaging =
         process.env.ENVIRONMENT === 'staging' ||
         process.env.PASSIVE_STAGING_MODE === 'true' ||
         enforcePrivate;
 
-      const privacyStatus: 'private' | 'unlisted' | 'public' = isStaging ? 'private' : 'public';
+      const privacyStatus: 'private' | 'unlisted' | 'public' = isStaging
+        ? 'private'
+        : configuredVisibility;
 
       // 4. Cloud-Native Streaming to YouTube
       let uploadResult: YouTubeUploadResult;
+      let activeSessionUri: string | undefined = options.sessionUri;
 
       if (mock) {
         const vid = mockVideoId || `mock-yt-${queueItem.drive_file_id.slice(0, 10)}`;
@@ -213,7 +259,7 @@ export class DriveShortsPipeline {
           videoUrl: `https://youtube.com/shorts/${vid}`,
           title: metadata.title,
           privacyStatus,
-          publishedAt: new Date().toISOString(),
+          publishedAt: publishedAtIso || new Date().toISOString(),
         };
       } else {
         const sourceVideoUrl = `https://www.googleapis.com/drive/v3/files/${queueItem.drive_file_id}?alt=media`;
@@ -233,12 +279,21 @@ export class DriveShortsPipeline {
           youtubeToken!,
           {
             sourceHeaders,
+            sessionUri: options.sessionUri,
+            onSessionInitiated: async (uri) => {
+              activeSessionUri = uri;
+              if (options.onSessionInitiated) {
+                await options.onSessionInitiated(uri);
+              }
+            },
           }
         );
       }
 
       if (!uploadResult.videoId) {
-        throw new Error('YouTube upload completed without returning a valid video ID');
+        const missingIdErr: any = new Error('YouTube upload completed without returning a valid video ID');
+        missingIdErr.sessionUri = activeSessionUri || uploadResult.sessionUri;
+        throw missingIdErr;
       }
 
       // 5. Record Publication Receipt and Increment IST Quota
@@ -250,6 +305,7 @@ export class DriveShortsPipeline {
         privacyStatus,
         istDate,
         slotTimeIst,
+        publishedAtIso,
       });
 
       return {
@@ -263,23 +319,50 @@ export class DriveShortsPipeline {
         description: metadata.description,
         hashtags: metadata.hashtags,
         quota: pubResult.quota,
+        sessionUri: uploadResult.sessionUri || activeSessionUri,
         cachedMetadataUsed,
       };
     } catch (err: any) {
-      console.error(`[DriveShortsPipeline] Publishing failed for ${queueItem.drive_file_id}:`, err.message);
+      const errMsg = err?.message || 'Unknown publishing error';
+      const interruptedSessionUri: string | undefined = err?.sessionUri;
+      console.error(`[DriveShortsPipeline] Publishing failed for ${queueItem.drive_file_id}:`, errMsg);
 
-      // Release lease and record failure
+      if (interruptedSessionUri) {
+        const holdReason = `RECONCILIATION_REQUIRED: Interrupted/ambiguous YouTube upload (${errMsg})`;
+        await GlobalDuplicatePreventionService.markReconciliationRequired(
+          derivedShortcode,
+          holdReason,
+          undefined,
+          queueItem.drive_file_id
+        );
+        await DriveFifoQueueService.releaseVideoLease(
+          queueItem.drive_file_id,
+          leaseToken,
+          false,
+          holdReason
+        );
+
+        return {
+          success: false,
+          driveFileId: queueItem.drive_file_id,
+          reconciliationRequired: true,
+          sessionUri: interruptedSessionUri,
+          error: holdReason,
+        };
+      }
+
+      // Non-ambiguous failure: Release lease and record normal failure
       await DriveFifoQueueService.releaseVideoLease(
         queueItem.drive_file_id,
         leaseToken,
         false,
-        err.message || 'Unknown publishing error'
+        errMsg
       );
 
       return {
         success: false,
         driveFileId: queueItem.drive_file_id,
-        error: err.message,
+        error: errMsg,
       };
     }
   }

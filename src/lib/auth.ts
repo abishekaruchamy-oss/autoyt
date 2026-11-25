@@ -762,3 +762,68 @@ export function requireSchedulerApi(
   );
 }
 
+/**
+ * Generates an HMAC-SHA256 signature binding an Apify webhook callback URL
+ * to a specific (sourceId, accountId) pair so unauthenticated attackers cannot forge runs.
+ */
+export function signApifyWebhookToken(sourceId: string, accountId: string): string | null {
+  const key =
+    (process.env.APIFY_WEBHOOK_SECRET || process.env.N8N_WEBHOOK_SECRET || '').trim() ||
+    getSessionSigningKey();
+  if (!key) return null;
+
+  return toBase64Url(
+    crypto.createHmac('sha256', key).update(`apify-webhook:${sourceId}:${accountId}`).digest()
+  );
+}
+
+/**
+ * Verifies Apify webhook callbacks via:
+ * 1. HMAC signature (`?sig=...` or `x-apify-webhook-signature`) scoped to sourceId/accountId
+ * 2. Shared webhook secret header/query (`x-apify-webhook-secret` / `?token=`)
+ * 3. `requireWebhookOrAdminApi` (`Authorization: Bearer N8N_WEBHOOK_SECRET` or Admin session)
+ * Fails closed otherwise.
+ */
+export function requireApifyWebhookOrAdminApi(
+  request: Request,
+  sourceId?: string,
+  accountId?: string
+): NextResponse | null {
+  const url = new URL(request.url);
+  const providedSig =
+    url.searchParams.get('sig')?.trim() ||
+    request.headers.get('x-apify-webhook-signature')?.trim();
+
+  if (providedSig && sourceId && accountId) {
+    const expectedSig = signApifyWebhookToken(sourceId, accountId);
+    if (expectedSig && constantTimeEqual(providedSig, expectedSig)) {
+      return null;
+    }
+    return NextResponse.json(
+      { success: false, error: 'Invalid Apify webhook signature.' },
+      { status: 401, headers: NO_STORE_HEADERS }
+    );
+  }
+
+  const providedSecret =
+    request.headers.get('x-apify-webhook-secret')?.trim() ||
+    url.searchParams.get('token')?.trim();
+  const configuredSecret = (
+    process.env.APIFY_WEBHOOK_SECRET ||
+    process.env.N8N_WEBHOOK_SECRET ||
+    ''
+  ).trim();
+
+  if (providedSecret) {
+    if (configuredSecret && constantTimeEqual(providedSecret, configuredSecret)) {
+      return null;
+    }
+    return NextResponse.json(
+      { success: false, error: 'Invalid Apify webhook token.' },
+      { status: 401, headers: NO_STORE_HEADERS }
+    );
+  }
+
+  return requireWebhookOrAdminApi(request);
+}
+

@@ -1,8 +1,10 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { randomUUID } from 'node:crypto';
+import { requireAdminApi } from '@/lib/auth';
+import { NO_STORE_HEADERS, sanitizeErrorMessage } from '@/lib/security';
 import { Repository } from '@/server/db/repository';
 import { ApifyService } from '@/server/services/apifyService';
-import { encryptToken, decryptToken, maskToken } from '@/lib/crypto';
+import { encryptToken, decryptToken } from '@/lib/crypto';
 import { ApifyAccount, ApifyAccountPublicDto } from '@/types';
 
 export const runtime = 'nodejs';
@@ -11,7 +13,10 @@ export const runtime = 'nodejs';
  * GET /api/integrations/apify/accounts
  * Lists all connected Apify accounts with masked token previews.
  */
-export async function GET() {
+export async function GET(req: NextRequest) {
+  const authError = requireAdminApi(req);
+  if (authError) return authError;
+
   try {
     const accounts = await Repository.listApifyAccounts();
 
@@ -21,7 +26,7 @@ export async function GET() {
         const plain = decryptToken(acc.encrypted_api_token);
         preview = ApifyService.maskApifyToken(plain);
       } catch {
-        preview = ApifyService.maskApifyToken(acc.encrypted_api_token);
+        preview = '••••••••';
       }
 
       return {
@@ -44,11 +49,11 @@ export async function GET() {
       };
     });
 
-    return NextResponse.json({ success: true, accounts: dtos });
-  } catch (err: any) {
+    return NextResponse.json({ success: true, accounts: dtos }, { headers: NO_STORE_HEADERS });
+  } catch (err: unknown) {
     return NextResponse.json(
-      { success: false, error: err.message || 'Failed to list Apify accounts' },
-      { status: 500 }
+      { success: false, error: sanitizeErrorMessage(err, 'Failed to list Apify accounts') },
+      { status: 500, headers: NO_STORE_HEADERS }
     );
   }
 }
@@ -58,6 +63,9 @@ export async function GET() {
  * Connects, validates, encrypts, and registers a new Apify account.
  */
 export async function POST(req: NextRequest) {
+  const authError = requireAdminApi(req);
+  if (authError) return authError;
+
   try {
     const body: any = await req.json();
     const { accountName, apiToken, monthlyBudgetUsd = 5.0, isDefault = false } = body;
@@ -65,7 +73,7 @@ export async function POST(req: NextRequest) {
     if (!apiToken || typeof apiToken !== 'string' || apiToken.trim().length === 0) {
       return NextResponse.json(
         { success: false, error: 'Apify API token is required.' },
-        { status: 400 }
+        { status: 400, headers: NO_STORE_HEADERS }
       );
     }
 
@@ -78,9 +86,9 @@ export async function POST(req: NextRequest) {
       return NextResponse.json(
         {
           success: false,
-          error: `Apify validation failed: ${validation.error || 'Invalid token'}`,
+          error: `Apify validation failed: ${sanitizeErrorMessage(validation.error, 'Invalid token')}`,
         },
-        { status: 400 }
+        { status: 400, headers: NO_STORE_HEADERS }
       );
     }
 
@@ -151,15 +159,18 @@ export async function POST(req: NextRequest) {
       updated_at: nowIso,
     };
 
-    return NextResponse.json({
-      success: true,
-      message: `Apify account @${validation.user.username} connected successfully.`,
-      account: dto,
-    });
-  } catch (err: any) {
     return NextResponse.json(
-      { success: false, error: err.message || 'Failed to connect Apify account' },
-      { status: 500 }
+      {
+        success: true,
+        message: `Apify account @${validation.user.username} connected successfully.`,
+        account: dto,
+      },
+      { headers: NO_STORE_HEADERS }
+    );
+  } catch (err: unknown) {
+    return NextResponse.json(
+      { success: false, error: sanitizeErrorMessage(err, 'Failed to connect Apify account') },
+      { status: 500, headers: NO_STORE_HEADERS }
     );
   }
 }

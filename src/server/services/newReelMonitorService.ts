@@ -11,6 +11,7 @@
  */
 
 import { randomUUID } from 'node:crypto';
+import { signApifyWebhookToken } from '@/lib/auth';
 import { Repository } from '../db/repository';
 import { ApifyService, ApifyDatasetItem } from './apifyService';
 import { decryptToken } from '@/lib/crypto';
@@ -98,7 +99,9 @@ export class NewReelMonitorService {
     let webhookUrl: string | undefined;
     if (options.webhookBaseUrl) {
       const cleanBase = options.webhookBaseUrl.replace(/\/$/, '');
-      webhookUrl = `${cleanBase}/api/webhooks/apify?sourceId=${encodeURIComponent(source.id)}&accountId=${encodeURIComponent(apifyAccount.id)}`;
+      const sig = signApifyWebhookToken(source.id, apifyAccount.id);
+      const sigQuery = sig ? `&sig=${encodeURIComponent(sig)}` : '';
+      webhookUrl = `${cleanBase}/api/webhooks/apify?sourceId=${encodeURIComponent(source.id)}&accountId=${encodeURIComponent(apifyAccount.id)}${sigQuery}`;
     }
 
     try {

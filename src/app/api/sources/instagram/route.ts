@@ -1,4 +1,6 @@
 import { NextRequest, NextResponse } from 'next/server';
+import { requireAdminApi } from '@/lib/auth';
+import { NO_STORE_HEADERS, sanitizeErrorMessage } from '@/lib/security';
 import { InstagramSourceService } from '@/server/services/instagramSourceService';
 
 export const runtime = 'nodejs';
@@ -7,14 +9,17 @@ export const runtime = 'nodejs';
  * GET /api/sources/instagram
  * Lists all configured Instagram sources.
  */
-export async function GET() {
+export async function GET(req: NextRequest) {
+  const authError = requireAdminApi(req);
+  if (authError) return authError;
+
   try {
     const sources = await InstagramSourceService.listSources();
-    return NextResponse.json({ success: true, sources });
-  } catch (err: any) {
+    return NextResponse.json({ success: true, sources }, { headers: NO_STORE_HEADERS });
+  } catch (err: unknown) {
     return NextResponse.json(
-      { success: false, error: err.message || 'Failed to list Instagram sources' },
-      { status: 500 }
+      { success: false, error: sanitizeErrorMessage(err, 'Failed to list Instagram sources') },
+      { status: 500, headers: NO_STORE_HEADERS }
     );
   }
 }
@@ -24,6 +29,9 @@ export async function GET() {
  * Configures a new monitored Instagram profile source.
  */
 export async function POST(req: NextRequest) {
+  const authError = requireAdminApi(req);
+  if (authError) return authError;
+
   try {
     const body: any = await req.json();
     const {
@@ -38,7 +46,7 @@ export async function POST(req: NextRequest) {
     if (!profileUrlOrUsername) {
       return NextResponse.json(
         { success: false, error: 'profileUrlOrUsername is required' },
-        { status: 400 }
+        { status: 400, headers: NO_STORE_HEADERS }
       );
     }
 
@@ -51,15 +59,18 @@ export async function POST(req: NextRequest) {
       maxBatchSize: Number(maxBatchSize) || 100,
     });
 
-    return NextResponse.json({
-      success: true,
-      message: `Source @${source.username} configured successfully.`,
-      source,
-    });
-  } catch (err: any) {
     return NextResponse.json(
-      { success: false, error: err.message || 'Failed to create source' },
-      { status: 400 }
+      {
+        success: true,
+        message: `Source @${source.username} configured successfully.`,
+        source,
+      },
+      { headers: NO_STORE_HEADERS }
+    );
+  } catch (err: unknown) {
+    return NextResponse.json(
+      { success: false, error: sanitizeErrorMessage(err, 'Failed to create source') },
+      { status: 400, headers: NO_STORE_HEADERS }
     );
   }
 }

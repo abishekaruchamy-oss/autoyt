@@ -1,10 +1,15 @@
 import { NextRequest, NextResponse } from 'next/server';
+import { requireAdminApi } from '@/lib/auth';
+import { NO_STORE_HEADERS, sanitizeErrorMessage } from '@/lib/security';
 import { DriveShortsSchedulerService } from '@/server/queue/DriveShortsSchedulerService';
 
 export const runtime = 'nodejs';
 export const dynamic = 'force-dynamic';
 
 export async function POST(req: NextRequest) {
+  const authError = requireAdminApi(req);
+  if (authError) return authError;
+
   try {
     const body = (await req.json().catch(() => ({}))) as { forceSlot?: boolean; mock?: boolean };
     const forceSlot = Boolean(body.forceSlot);
@@ -16,15 +21,18 @@ export async function POST(req: NextRequest) {
       skipDriveSync: false,
     });
 
-    return NextResponse.json({
-      success: true,
-      result,
-    });
-  } catch (error: any) {
+    return NextResponse.json(
+      {
+        success: true,
+        result,
+      },
+      { headers: NO_STORE_HEADERS }
+    );
+  } catch (error: unknown) {
     console.error('[API /api/drive-queue/tick] Error:', error);
     return NextResponse.json(
-      { success: false, error: error.message || 'Failed to execute Drive Shorts scheduler tick' },
-      { status: 500 }
+      { success: false, error: sanitizeErrorMessage(error, 'Failed to execute Drive Shorts scheduler tick') },
+      { status: 500, headers: NO_STORE_HEADERS }
     );
   }
 }

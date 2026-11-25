@@ -349,40 +349,41 @@ export class GlobalDuplicatePreventionService {
         };
       }
 
-      // Atomically register/claim with D1 UNIQUE constraint
-      try {
-        const record = await Repository.upsertUploadRegistry({
-          shortcode,
-          reel_id: reelId,
-          instagram_media_id: params.mediaId || null,
-          drive_file_id: params.driveFileId || null,
-          acquisition_source: params.source,
-          publishing_status: 'PROCESSING',
-          job_id: params.jobId || null,
-          target_youtube_channel: params.targetChannel || null,
-        });
+      // Atomically register/claim with database-backed compare-and-set
+      const claimRes = await Repository.tryClaimUploadRegistry({
+        shortcode,
+        reel_id: reelId,
+        instagram_media_id: params.mediaId || null,
+        drive_file_id: params.driveFileId || null,
+        acquisition_source: params.source,
+        publishing_status: 'PROCESSING',
+        job_id: params.jobId || null,
+        target_youtube_channel: params.targetChannel || null,
+      });
 
-        return {
-          success: true,
-          claimed: true,
-          status: 'PROCESSING',
-          shortcode,
-          canonicalUrl,
-          record,
-        };
-      } catch (err: any) {
-        // Concurrency race: Another worker committed the record between pre-flight and claim
-        const current = await Repository.getUploadRegistryByShortcode(shortcode);
-        if (current?.publishing_status === 'PUBLISHED') {
+      if (!claimRes.claimed) {
+        const existing = claimRes.record;
+        if (existing.publishing_status === 'PUBLISHED') {
           return {
             success: false,
             claimed: false,
             status: 'DUPLICATE_ALREADY_PUBLISHED',
             shortcode,
             canonicalUrl,
-            youtubeVideoId: current.youtube_video_id,
-            youtubeVideoUrl: current.youtube_video_url,
-            error: `Concurrent race detected: Reel #${shortcode} was already published by another worker.`,
+            youtubeVideoId: existing.youtube_video_id,
+            youtubeVideoUrl: existing.youtube_video_url,
+            error: `Concurrent race detected: Reel #${shortcode} was already published (${existing.youtube_video_id}).`,
+          };
+        }
+
+        if (existing.publishing_status === 'RECONCILIATION_REQUIRED') {
+          return {
+            success: false,
+            claimed: false,
+            status: 'RECONCILIATION_REQUIRED',
+            shortcode,
+            canonicalUrl,
+            error: `Upload blocked: Reel #${shortcode} requires reconciliation after an interrupted/ambiguous upload.`,
           };
         }
 
@@ -395,6 +396,15 @@ export class GlobalDuplicatePreventionService {
           error: `Concurrent race detected: Reel #${shortcode} is currently being processed by another worker.`,
         };
       }
+
+      return {
+        success: true,
+        claimed: true,
+        status: 'PROCESSING',
+        shortcode,
+        canonicalUrl,
+        record: claimRes.record,
+      };
     } finally {
       this.claimingLocks.delete(shortcode);
     }
@@ -442,13 +452,45 @@ export class GlobalDuplicatePreventionService {
   }
 
   /**
+   * Deterministically extracts the Instagram Reel shortcode from an archived Drive filename
+   * (e.g. `reel_Df22NkrBxal_user.mp4`, `user_C8xQ9yKm3Z0.mp4`, `clip_CInterrupt99.mp4`),
+   * falling back cleanly to `drv_<driveFileId>` only when no valid shortcode token exists.
+   */
+  static extractShortcodeFromDriveFilename(
+    driveFilename: string,
+    driveFileId: string
+  ): string {
+    const stem = (driveFilename || '').replace(/\.[^/.]+$/, '').trim();
+    const reelPrefixed = stem.match(/^reel_([A-Za-z0-9_-]{6,25})(?:_.*)?$/);
+    if (reelPrefixed?.[1]) {
+      return reelPrefixed[1];
+    }
+
+    const parts = stem.split('_').filter(Boolean);
+    for (let i = parts.length - 1; i >= 0; i--) {
+      const part = parts[i];
+      if (/^[A-Za-z0-9-]{8,25}$/.test(part) && !/^\d+$/.test(part)) {
+        return part;
+      }
+    }
+
+    const fallbackMatch = stem.match(/([A-Za-z0-9-]{9,25})/);
+    if (fallbackMatch?.[1] && !/^\d+$/.test(fallbackMatch[1])) {
+      return fallbackMatch[1];
+    }
+
+    return `drv_${driveFileId}`;
+  }
+
+  /**
    * Transitions an interrupted upload into RECONCILIATION_REQUIRED state.
    * Guarantees that videos.insert is never blindly repeated.
    */
   static async markReconciliationRequired(
     shortcode: string,
     reason: string,
-    jobId?: string
+    jobId?: string,
+    driveFileId?: string
   ): Promise<void> {
     const norm = this.normalizeReel(shortcode);
     const safeShortcode = norm.isValid ? norm.shortcode : shortcode;
@@ -456,6 +498,7 @@ export class GlobalDuplicatePreventionService {
     await Repository.upsertUploadRegistry({
       shortcode: safeShortcode,
       reel_id: `reel_${safeShortcode}`,
+      drive_file_id: driveFileId || null,
       publishing_status: 'RECONCILIATION_REQUIRED',
       job_id: jobId || null,
     });

@@ -1,4 +1,6 @@
 import { NextRequest, NextResponse } from 'next/server';
+import { requireAdminApi } from '@/lib/auth';
+import { NO_STORE_HEADERS, sanitizeErrorMessage } from '@/lib/security';
 import { Repository } from '@/server/db/repository';
 import { ApifyMediaStreamingService } from '@/server/services/apifyMediaStreamingService';
 
@@ -12,13 +14,16 @@ export async function POST(
   req: NextRequest,
   { params }: { params: Promise<{ shortcode: string }> }
 ) {
+  const authError = requireAdminApi(req);
+  if (authError) return authError;
+
   try {
     const { shortcode } = await params;
     const reel = await Repository.getMasterReelByShortcode(shortcode);
     if (!reel) {
       return NextResponse.json(
         { success: false, error: 'Reel not found.' },
-        { status: 404 }
+        { status: 404, headers: NO_STORE_HEADERS }
       );
     }
 
@@ -31,16 +36,19 @@ export async function POST(
     if (!source || !account) {
       return NextResponse.json(
         { success: false, error: 'Source or Apify account not configured for this Reel.' },
-        { status: 400 }
+        { status: 400, headers: NO_STORE_HEADERS }
       );
     }
 
     const result = await ApifyMediaStreamingService.recoverFreshCdnUrl(shortcode, source, account);
-    return NextResponse.json(result, { status: result.success ? 200 : 400 });
-  } catch (err: any) {
+    return NextResponse.json(result, {
+      status: result.success ? 200 : 400,
+      headers: NO_STORE_HEADERS,
+    });
+  } catch (err: unknown) {
     return NextResponse.json(
-      { success: false, error: err.message || 'Recovery failed' },
-      { status: 500 }
+      { success: false, error: sanitizeErrorMessage(err, 'Recovery failed') },
+      { status: 500, headers: NO_STORE_HEADERS }
     );
   }
 }

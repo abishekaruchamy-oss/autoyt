@@ -184,7 +184,7 @@ export default function DashboardPage() {
           onNotice={setNotice}
         />
 
-        {/* 3b. Google Drive -> YouTube Shorts FIFO 5-Slot Scheduler */}
+        {/* 3b. Google Drive -> YouTube Shorts FIFO Daily Scheduler */}
         <DriveQueueOverview />
 
         {/* 3c. Bulk Reel Queue Section */}

@@ -1,4 +1,6 @@
 import { NextRequest, NextResponse } from 'next/server';
+import { requireAdminApi } from '@/lib/auth';
+import { NO_STORE_HEADERS, sanitizeErrorMessage } from '@/lib/security';
 import { Repository } from '@/server/db/repository';
 import { InstagramSourceService } from '@/server/services/instagramSourceService';
 
@@ -12,6 +14,9 @@ export async function PATCH(
   req: NextRequest,
   { params }: { params: Promise<{ id: string }> }
 ) {
+  const authError = requireAdminApi(req);
+  if (authError) return authError;
+
   try {
     const { id } = await params;
     const body: any = await req.json();
@@ -19,7 +24,7 @@ export async function PATCH(
     if (!source) {
       return NextResponse.json(
         { success: false, error: 'Instagram source not found.' },
-        { status: 404 }
+        { status: 404, headers: NO_STORE_HEADERS }
       );
     }
 
@@ -41,14 +46,17 @@ export async function PATCH(
     }
 
     await InstagramSourceService.updateSource(id, updates);
-    return NextResponse.json({
-      success: true,
-      message: 'Source settings updated successfully.',
-    });
-  } catch (err: any) {
     return NextResponse.json(
-      { success: false, error: err.message || 'Failed to update source' },
-      { status: 500 }
+      {
+        success: true,
+        message: 'Source settings updated successfully.',
+      },
+      { headers: NO_STORE_HEADERS }
+    );
+  } catch (err: unknown) {
+    return NextResponse.json(
+      { success: false, error: sanitizeErrorMessage(err, 'Failed to update source') },
+      { status: 500, headers: NO_STORE_HEADERS }
     );
   }
 }
@@ -61,25 +69,31 @@ export async function DELETE(
   req: NextRequest,
   { params }: { params: Promise<{ id: string }> }
 ) {
+  const authError = requireAdminApi(req);
+  if (authError) return authError;
+
   try {
     const { id } = await params;
     const source = await Repository.getInstagramSource(id);
     if (!source) {
       return NextResponse.json(
         { success: false, error: 'Instagram source not found.' },
-        { status: 404 }
+        { status: 404, headers: NO_STORE_HEADERS }
       );
     }
 
     await InstagramSourceService.deleteSource(id);
-    return NextResponse.json({
-      success: true,
-      message: `Source @${source.username} deleted.`,
-    });
-  } catch (err: any) {
     return NextResponse.json(
-      { success: false, error: err.message || 'Failed to delete source' },
-      { status: 500 }
+      {
+        success: true,
+        message: `Source @${source.username} deleted.`,
+      },
+      { headers: NO_STORE_HEADERS }
+    );
+  } catch (err: unknown) {
+    return NextResponse.json(
+      { success: false, error: sanitizeErrorMessage(err, 'Failed to delete source') },
+      { status: 500, headers: NO_STORE_HEADERS }
     );
   }
 }

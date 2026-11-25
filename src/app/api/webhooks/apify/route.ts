@@ -1,4 +1,6 @@
 import { NextRequest, NextResponse } from 'next/server';
+import { requireApifyWebhookOrAdminApi } from '@/lib/auth';
+import { NO_STORE_HEADERS, sanitizeErrorMessage } from '@/lib/security';
 import { NewReelMonitorService } from '@/server/services/newReelMonitorService';
 
 export const runtime = 'nodejs';
@@ -9,18 +11,21 @@ export const runtime = 'nodejs';
  * Idempotently ingests discovered Reels into master_reels.
  */
 export async function POST(req: NextRequest) {
-  try {
-    const url = new URL(req.url);
-    const sourceId = url.searchParams.get('sourceId') || undefined;
-    const accountId = url.searchParams.get('accountId') || undefined;
+  const url = new URL(req.url);
+  const sourceId = url.searchParams.get('sourceId') || undefined;
+  const accountId = url.searchParams.get('accountId') || undefined;
 
+  const authError = requireApifyWebhookOrAdminApi(req, sourceId, accountId);
+  if (authError) return authError;
+
+  try {
     let payload: any = {};
     try {
       payload = await req.json();
     } catch {
       return NextResponse.json(
         { success: false, error: 'Invalid JSON webhook payload' },
-        { status: 400 }
+        { status: 400, headers: NO_STORE_HEADERS }
       );
     }
 
@@ -29,11 +34,14 @@ export async function POST(req: NextRequest) {
       accountId,
     });
 
-    return NextResponse.json(outcome, { status: outcome.success ? 200 : 400 });
-  } catch (err: any) {
+    return NextResponse.json(outcome, {
+      status: outcome.success ? 200 : 400,
+      headers: NO_STORE_HEADERS,
+    });
+  } catch (err: unknown) {
     return NextResponse.json(
-      { success: false, error: err.message || 'Webhook processing failed' },
-      { status: 500 }
+      { success: false, error: sanitizeErrorMessage(err, 'Webhook processing failed') },
+      { status: 500, headers: NO_STORE_HEADERS }
     );
   }
 }

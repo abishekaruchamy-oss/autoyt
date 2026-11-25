@@ -125,7 +125,7 @@ export function DriveQueueOverview() {
         {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ forceSlot: true }),
+          body: JSON.stringify({}),
         }
       );
       if (res.ok && res.data?.success) {
@@ -160,7 +160,14 @@ export function DriveQueueOverview() {
       );
       if (res.ok && res.data?.success) {
         await fetchStatus();
+      } else {
+        setMessage({
+          type: 'error',
+          text: res.error || res.data?.error || 'Failed to retry queue item.',
+        });
       }
+    } catch (err: any) {
+      setMessage({ type: 'error', text: err.message || 'Failed to retry queue item.' });
     } finally {
       setRetryingId(null);
     }
@@ -180,7 +187,9 @@ export function DriveQueueOverview() {
   const queue = data?.queue || [];
   const recentUploads = data?.recentUploads || [];
   const publishedCount = scheduler?.publishedToday ?? 0;
-  const maxLimit = scheduler?.maxLimit ?? 5;
+  const maxLimit = Math.max(1, scheduler?.maxLimit ?? 2);
+  const remainingSlots = Math.max(0, maxLimit - publishedCount);
+  const slotCount = scheduler?.slots?.length || maxLimit;
   const progressPercent = Math.min(100, Math.round((publishedCount / maxLimit) * 100));
 
   return (
@@ -283,7 +292,7 @@ export function DriveQueueOverview() {
               />
             </div>
             <div className="flex items-center justify-between text-[11px] text-zinc-500">
-              <span>{maxLimit - publishedCount} slots remaining today</span>
+              <span>{remainingSlots} slots remaining today</span>
               <span
                 className={`font-semibold ${
                   publishedCount >= maxLimit ? 'text-amber-400' : 'text-emerald-400'
@@ -335,10 +344,10 @@ export function DriveQueueOverview() {
           </div>
         </div>
 
-        {/* 5 Daily Slots Timeline Grid */}
+        {/* Daily Slots Timeline Grid */}
         <div className="mt-6">
           <div className="text-xs font-semibold text-zinc-400 uppercase tracking-wider mb-3">
-            Today’s 5 Distributed IST Slots
+            Today’s {slotCount} Distributed IST Slots
           </div>
           <div className="grid grid-cols-2 sm:grid-cols-5 gap-2.5">
             {scheduler?.slots?.map((slotItem, index) => {

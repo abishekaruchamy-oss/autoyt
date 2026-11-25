@@ -687,66 +687,74 @@ export default {
       env.ENABLE_DRIVE_SHORTS_SCHEDULER === 'true' ||
       process.env.ENABLE_DRIVE_SHORTS_SCHEDULER === 'true';
 
-    // Staging and Passive Guard: Do not execute general background polling or publishing in staging
-    if (isStagingPassive) {
-      if (enableDriveShortsScheduler) {
-        console.log(`[Cloudflare Cron] Dedicated Drive Shorts Scheduler trigger executing at ${new Date(event.scheduledTime).toISOString()}...`);
-        ctx.waitUntil(
-          (async () => {
-            try {
-              const driveResult = await DriveShortsSchedulerService.processSchedulerTick();
-              console.log(
-                `[Cloudflare Cron] Drive Shorts Scheduler tick: ${driveResult.status} (${driveResult.message})`
-              );
-            } catch (err) {
-              console.error(
-                '[Cloudflare Cron] Drive Shorts Scheduler execution failed:',
-                (err as Error).message
-              );
-            }
-          })()
-        );
-        return;
-      }
-
-      if (enableStagingScheduler) {
-        console.log(`[Cloudflare Cron] Dedicated staging sequential scheduler trigger executing at ${new Date(event.scheduledTime).toISOString()}...`);
-        ctx.waitUntil(
-          (async () => {
-            try {
-              // Strictly executes sequential scheduler for due batches; general polling and backfill remain disabled
-              const schedulerResult = await SequentialSchedulerService.processBatchTick();
-              console.log(
-                `[Cloudflare Cron] Dedicated staging scheduler tick: ${schedulerResult.status} (${schedulerResult.message})`
-              );
-            } catch (err) {
-              console.error(
-                '[Cloudflare Cron] Dedicated staging scheduler execution failed:',
-                (err as Error).message
-              );
-            }
-          })()
-        );
-        return;
-      }
-
-      console.log(`[Cloudflare Cron] Scheduled polling is DISABLED in staging/passive mode. No action taken.`);
-      return;
-    }
-
     ctx.waitUntil(
       (async () => {
         try {
-          console.log(`[Cloudflare Cron] Executing scheduled profile check at ${new Date(event.scheduledTime).toISOString()}...`);
-          const result = await PipelineService.runSync({ force: false });
-          console.log(`[Cloudflare Cron] Check complete. Profiles: ${result.profilesChecked}, Detected: ${result.reelsDetected}`);
+          const nowMs = event.scheduledTime || Date.now();
+          const cronExpr = event.cron || '';
+          const schedule = await Repository.getPublishingScheduleSettings();
 
-          const schedulerResult = await SequentialSchedulerService.processBatchTick();
-          console.log(`[Cloudflare Cron] Sequential scheduler tick: ${schedulerResult.status} (${schedulerResult.message})`);
+          // Hard global pause boundary across every scheduled trigger
+          if (!schedule.is_enabled) {
+            console.log(
+              `[Cloudflare Cron] Publishing schedule is PAUSED (is_enabled=0). Skipping cron "${cronExpr}" without publishing.`
+            );
+            return;
+          }
 
+          const ctxTime = DriveShortsSchedulerService.getTimeContext(nowMs, schedule.timezone);
+          const quota = await Repository.getDailyPublishingQuota(ctxTime.istDate);
+          const publishedToday = quota?.successful_uploads_count || 0;
+          const slotEval = DriveShortsSchedulerService.evaluateSlotDue(nowMs, publishedToday, schedule);
+
+          // Ensure high-frequency */30 * * * * trigger CANNOT execute uploads outside approved slots
+          if (!slotEval.isDue) {
+            console.log(
+              `[Cloudflare Cron] Cron "${cronExpr}" outside approved slot at ${ctxTime.istTime} (${schedule.timezone}) [reason: ${slotEval.reason}, published=${publishedToday}/${schedule.daily_target}]. No upload triggered.`
+            );
+            return;
+          }
+
+          if (isStagingPassive) {
+            if (enableDriveShortsScheduler) {
+              const driveResult = await DriveShortsSchedulerService.processSchedulerTick({ nowMs });
+              console.log(
+                `[Cloudflare Cron] Staging Drive Shorts tick (${cronExpr}): ${driveResult.status} (${driveResult.message})`
+              );
+              return;
+            }
+
+            if (enableStagingScheduler && cronExpr !== '*/30 * * * *') {
+              const schedulerResult = await SequentialSchedulerService.processBatchTick(undefined, { nowMs });
+              console.log(
+                `[Cloudflare Cron] Staging sequential tick (${cronExpr}): ${schedulerResult.status} (${schedulerResult.message})`
+              );
+              return;
+            }
+
+            console.log(`[Cloudflare Cron] Staging passive mode active; skipping cron "${cronExpr}".`);
+            return;
+          }
+
+          // Production scheduled execution: only publish inside due approved slots
           if (enableDriveShortsScheduler) {
-            const driveResult = await DriveShortsSchedulerService.processSchedulerTick();
-            console.log(`[Cloudflare Cron] Drive Shorts scheduler tick: ${driveResult.status} (${driveResult.message})`);
+            const driveResult = await DriveShortsSchedulerService.processSchedulerTick({ nowMs });
+            console.log(
+              `[Cloudflare Cron] Drive Shorts scheduler tick (${cronExpr}): ${driveResult.status} (${driveResult.message})`
+            );
+          }
+
+          // Restrict legacy batch/profile sync publishing strictly to dedicated slot triggers (never */30 * * * *)
+          if (cronExpr !== '*/30 * * * *') {
+            const result = await PipelineService.runSync({ force: false });
+            console.log(
+              `[Cloudflare Cron] Slot profile check (${cronExpr}): Profiles: ${result.profilesChecked}, Detected: ${result.reelsDetected}`
+            );
+
+            const schedulerResult = await SequentialSchedulerService.processBatchTick(undefined, { nowMs });
+            console.log(
+              `[Cloudflare Cron] Sequential scheduler tick (${cronExpr}): ${schedulerResult.status} (${schedulerResult.message})`
+            );
           }
 
           if (env.ENABLE_APIFY_MONITOR_CRON === 'true' || process.env.ENABLE_APIFY_MONITOR_CRON === 'true') {

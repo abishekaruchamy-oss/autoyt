@@ -12,6 +12,7 @@
 
 import { Repository } from '../db/repository';
 import { DriveShortsPipeline, PublishVideoResult } from '../pipeline/DriveShortsPipeline';
+import { DriveShortsSchedulerService } from '../queue/DriveShortsSchedulerService';
 import { getValidDriveAccessToken, getValidYouTubeAccessToken } from './googleAuthService';
 import { GlobalDuplicatePreventionService } from './globalDuplicatePreventionService';
 import {
@@ -168,13 +169,60 @@ export class OldVideosManagerService {
     mock?: boolean;
     mockVideoId?: string;
     fetchFn?: typeof fetch;
+    nowMs?: number;
   } = {}): Promise<{ success: boolean; shortcode?: string; youtubeVideoId?: string; error?: string }> {
+    const nowMs = options.nowMs ?? Date.now();
+    const schedule = await Repository.getPublishingScheduleSettings();
+
+    // Hard server-side pause and quota enforcement across historical queue too
+    if (!schedule.is_enabled) {
+      return {
+        success: false,
+        error: 'Publishing schedule is currently paused (is_enabled = 0). Old videos publishing blocked.',
+      };
+    }
+
+    const ctxTime = DriveShortsSchedulerService.getTimeContext(nowMs, schedule.timezone);
+    const quota = await Repository.getDailyPublishingQuota(ctxTime.istDate);
+    const publishedToday = quota?.successful_uploads_count || 0;
+    if (publishedToday >= schedule.daily_target) {
+      return {
+        success: false,
+        error: `Daily publishing limit reached (${publishedToday}/${schedule.daily_target}). Old videos publishing held until next day.`,
+      };
+    }
+
+    const weeklyTarget = Math.max(1, schedule.weekly_target || schedule.daily_target * 7 || 14);
+    const publishedWeek = await Repository.getWeeklyPublishingCount(ctxTime.istDate);
+    if (publishedWeek >= weeklyTarget) {
+      return {
+        success: false,
+        error: `Weekly publishing limit reached (${publishedWeek}/${weeklyTarget}). Old videos publishing held.`,
+      };
+    }
+
+    const minIntervalHours = Number(schedule.min_interval_hours || 0);
+    if (minIntervalHours > 0) {
+      const lastIso = await Repository.getLastDriveUploadTimestamp();
+      if (lastIso) {
+        const lastMs = new Date(lastIso).getTime();
+        const elapsedMs = nowMs - lastMs;
+        const requiredMs = minIntervalHours * 3600000;
+        if (!Number.isNaN(lastMs) && elapsedMs >= 0 && elapsedMs < requiredMs) {
+          return {
+            success: false,
+            error: `Minimum publishing interval (${minIntervalHours}h) has not elapsed since last upload.`,
+          };
+        }
+      }
+    }
+
     const candidate = await this.selectNextPublishingCandidate();
     if (!candidate || !candidate.drive_file_id) {
       return { success: false, error: 'No eligible archived video ready for publication.' };
     }
 
-    // Pre-flight duplicate check against Global Upload Registry
+    // Pre-flight duplicate & reconciliation check against Global Upload Registry
     const dupCheck = await GlobalDuplicatePreventionService.checkGlobalDuplicate(candidate.shortcode);
     if (dupCheck.isDuplicate && dupCheck.status === 'DUPLICATE_ALREADY_PUBLISHED' && dupCheck.youtubeVideoId) {
       await Repository.updateMasterReelStatus(candidate.shortcode, {
@@ -187,6 +235,32 @@ export class OldVideosManagerService {
         success: true,
         shortcode: candidate.shortcode,
         youtubeVideoId: dupCheck.youtubeVideoId,
+      };
+    }
+
+    if (dupCheck.isDuplicate && dupCheck.status === 'RECONCILIATION_REQUIRED') {
+      await Repository.updateMasterReelStatus(candidate.shortcode, {
+        publishing_status: 'BLOCKED',
+        last_error: dupCheck.message,
+      });
+      return {
+        success: false,
+        shortcode: candidate.shortcode,
+        error: dupCheck.message,
+      };
+    }
+
+    const claim = await GlobalDuplicatePreventionService.claimOrRegisterReelAtomic({
+      inputUrl: `https://www.instagram.com/reel/${candidate.shortcode}/`,
+      source: 'HISTORICAL_BACKFILL',
+      driveFileId: candidate.drive_file_id,
+    });
+    if (!claim.claimed) {
+      return {
+        success: false,
+        shortcode: candidate.shortcode,
+        youtubeVideoId: claim.youtubeVideoId || undefined,
+        error: claim.error || `Upload blocked by duplicate/reconciliation lock (${claim.status}).`,
       };
     }
 
@@ -218,6 +292,8 @@ export class OldVideosManagerService {
         mock: options.mock,
         mockVideoId: options.mockVideoId,
         fetchFn: options.fetchFn,
+        istDate: ctxTime.istDate,
+        publishedAtIso: new Date(nowMs).toISOString(),
       });
 
       if (publishResult.success && publishResult.youtubeVideoId) {
@@ -244,10 +320,18 @@ export class OldVideosManagerService {
         };
       } else {
         await Repository.updateMasterReelStatus(candidate.shortcode, {
-          publishing_status: 'FAILED',
+          publishing_status: publishResult.reconciliationRequired ? 'BLOCKED' : 'FAILED',
           last_error: publishResult.error || 'YouTube publishing failed',
           retry_count: (candidate.retry_count || 0) + 1,
         });
+
+        if (!publishResult.reconciliationRequired) {
+          await Repository.upsertUploadRegistry({
+            shortcode: candidate.shortcode,
+            reel_id: `reel_${candidate.shortcode}`,
+            publishing_status: 'FAILED',
+          });
+        }
 
         return {
           success: false,
