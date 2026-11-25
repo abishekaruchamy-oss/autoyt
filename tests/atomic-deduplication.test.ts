@@ -196,7 +196,17 @@ async function runDeduplicationTests() {
   // Test 5: Atomic Batch Registration via registerDiscoveredReel
   // -------------------------------------------------------------
   console.log('\n[Test 5] Testing atomic batch registration (registerDiscoveredReel)...');
-  const batchProfile = await Repository.addMonitoredProfile('https://instagram.com/batch_creator');
+  const batchProfile = {
+    id: 'prof-batch_creator',
+    username: 'batch_creator',
+    profile_url: 'https://instagram.com/batch_creator',
+    status: 'ACTIVE',
+    is_active_source: 1,
+  } as any;
+  rawDb.prepare(`
+    INSERT INTO monitored_profiles (id, profile_url, username, status, is_active_source)
+    VALUES ('prof-batch_creator', 'https://instagram.com/batch_creator', 'batch_creator', 'ACTIVE', 1)
+  `).run();
   const batchReelId = 'reel_atomic_batch_discovery_42';
 
   const discoveredJob = await Repository.registerDiscoveredReel(

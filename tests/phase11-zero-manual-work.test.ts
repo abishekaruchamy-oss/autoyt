@@ -205,6 +205,7 @@ async function runTests() {
     delete process.env.PASSIVE_STAGING_MODE;
     Repository.resetDemo();
     await Repository.updateAutomationSettings({ default_visibility: 'public' });
+    await Repository.updatePublishingScheduleSettings({ is_enabled: true });
     await Repository.saveRightsDeclaration({
       operatorIdentity: 'operator-admin',
       policyVersion: '1.0.0',

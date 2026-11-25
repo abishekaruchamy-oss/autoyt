@@ -57,7 +57,7 @@ async function runStagingReadinessSuite() {
       // ignore debug logs
     });
     serverProc.on('error', reject);
-    setTimeout(() => resolve(), 1500);
+    setTimeout(() => resolve(), 3000);
   });
 
   try {

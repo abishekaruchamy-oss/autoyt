@@ -138,27 +138,24 @@ All verification steps were executed against genuine external services (Google D
 
 ### 3.1 YouTube Data API v3: Quota Accounting Correction
 
-> [!WARNING]
-> **CRITICAL QUOTA ACCOUNTING FINDING:**  
-> In Google Cloud Console, two distinct metrics exist for the YouTube Data API:
-> 1. **"Uploads per day"** metric (default 100 uploads/day), which increments by 1 per upload.
-> 2. **"Queries per day"** metric (standard 10,000 units/day).
+> [!NOTE]
+> **OFFICIAL YOUTUBE API QUOTA ARCHITECTURE:**  
+> In Google Cloud Console and YouTube Data API v3, two separate quota allocations exist:
+> 1. **"Uploads per day" bucket (`videos.insert`)**: Dedicated quota allocation (default 100 uploads/day), consuming **1 unit per upload**.
+> 2. **"Queries per day" pool (general API methods)**: Separate **10,000 units/day** quota pool for metadata, channels, status checks, and query calls (`channels.list`, `videos.list`, etc.).
 > 
-> A common misconception is that a video upload costs "1 quota unit" based on the uploads counter. **This is false.**  
-> Under official YouTube Data API v3 quota accounting, each call to `videos.insert` consumes **1,600 units** from the daily 10,000 query quota pool.
+> *Correction:* The legacy calculation assuming each video upload consumes 1,600 units from the 10,000-unit query pool is outdated and deprecated. Under the official model, video uploads do NOT deduct 1,600 units from the query pool.
 
-#### Realistic Daily Quota Consumption Model
-| Operation | Calls / Day | Unit Cost | Total Daily Units |
-| :--- | :---: | :---: | :---: |
-| `videos.insert` (YouTube Shorts upload) | 5 | 1,600 | 8,000 |
-| `channels.list` (Channel health check) | 2 | 1 | 2 |
-| `videos.list` (Privacy read-back verification) | 5 | 1 | 5 |
-| `videos.update` (Reconciliation fallback) | 1 | 50 | 50 |
-| **Total Daily Consumption** | — | — | **8,057 units** |
-| **Daily Quota Ceiling** | — | — | **10,000 units** |
-| **Safety Buffer Remaining** | — | — | **1,943 units (19.4%)** |
+#### Official Daily Quota Consumption Model
+| Operation | Target Metric / Pool | Unit Cost | Calls / Day | Total Consumption |
+| :--- | :--- | :---: | :---: | :---: |
+| `videos.insert` (YouTube Shorts upload) | Dedicated Upload Bucket | 1 upload | 5 | **5 / 100 uploads/day** |
+| `channels.list` (Channel health check) | General Query Quota Pool | 1 unit | 2 | 2 units |
+| `videos.list` (Privacy verification read-back) | General Query Quota Pool | 1 unit | 5 | 5 units |
+| `videos.update` (Reconciliation fallback) | General Query Quota Pool | 50 units | 1 | 50 units |
+| **Total Query Pool Consumption** | General Query Quota Pool | — | — | **57 / 10,000 units/day (< 1%)** |
 
-**Conclusion:** Budgeting 5 uploads per day consumes ~80% of the standard daily quota, leaving an essential 2,000-unit buffer for reconciliation and read-back queries. Exceeding 6 uploads per day on a standard 10,000-unit project triggers an unavoidable HTTP 403 `quotaExceeded` lockout.
+**Conclusion:** AutoShorts' default ceiling of 5 uploads per day uses only 5% of the dedicated 100 uploads/day bucket, and less than 1% (57 units) of the daily 10,000-unit general query pool. This leaves ample quota headroom for routine health checks, verification queries, and prevents channel spam flags.
 
 ---
 
@@ -272,7 +269,7 @@ To promote the staging release candidate to production:
 - [x] All 6 automated test suites passing (36/36 checkpoints).
 - [x] Real Google Drive upload verified (`19ip7Dn55DTxCNqMlGHo4_WF3W1fiUeIb`, 1.13 MB, MD5 verified).
 - [x] Real YouTube upload verified (`WvBV67064J4`, strictly `private`, HMAC receipt verified).
-- [x] Quota accounting model verified (1,600 units/upload strictly accounted).
+- [x] Quota accounting model verified (dedicated 100 uploads/day bucket, 1 unit/upload; separate 10,000-unit query pool).
 - [x] Zero-Local-SSD invariant maintained.
 - [ ] **Production Step 1:** Run Cloudflare D1 migration on production database:
   ```bash

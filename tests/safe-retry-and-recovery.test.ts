@@ -29,6 +29,9 @@ async function runRecoveryTests() {
   const schemaPath = path.join(__dirname, '..', 'db', 'd1-schema.sql');
   const schemaSql = fs.readFileSync(schemaPath, 'utf8');
 
+  // Enable schedule in test store so PipelineService.retryJob is allowed to execute retry logic
+  await Repository.updatePublishingScheduleSettings({ is_enabled: true });
+
   function createFreshD1() {
     const rawDb = new DatabaseSync(':memory:');
     rawDb.exec(schemaSql);
