@@ -27,37 +27,34 @@ async function runSchedulerAudit() {
 
   Repository.resetDemo();
 
-  // 1. Default 5 Shorts/day at 08:00, 11:00, 14:00, 17:00, 20:00 Asia/Kolkata (Paused by default)
-  console.log('▶ [Check 1] Verifying Default Settings (5 Shorts/day, 5 IST slots, Asia/Kolkata, Paused)...');
+  // 1. Default 2 Shorts/day at 12:00 & 18:30 Asia/Kolkata (Paused by default)
+  console.log('▶ [Check 1] Verifying Default Settings (2 Shorts/day, 12:00 & 18:30 IST, Paused)...');
   const defaults = await Repository.getPublishingScheduleSettings();
-  assert.strictEqual(defaults.daily_target, 5, 'Default daily_target must be 5');
+  assert.strictEqual(defaults.daily_target, 2, 'Default daily_target must be 2');
   assert.strictEqual(defaults.timezone, 'Asia/Kolkata', 'Default timezone must be Asia/Kolkata');
   assert.deepStrictEqual(
     defaults.slots,
-    ['08:00', '11:00', '14:00', '17:00', '20:00'],
-    'Default slots must be [08:00, 11:00, 14:00, 17:00, 20:00]'
+    ['12:00', '18:30'],
+    'Default slots must be [12:00, 18:30]'
   );
-  assert.strictEqual(defaults.min_interval_hours, 3.0, 'Default min_interval_hours must be 3.0');
-  assert.strictEqual(defaults.weekly_target, 35, 'Default weekly_target must be 35');
+  assert.strictEqual(defaults.min_interval_hours, 6.0, 'Default min_interval_hours must be 6.0');
+  assert.strictEqual(defaults.weekly_target, 14, 'Default weekly_target must be 14');
   assert.strictEqual(defaults.is_enabled, false, 'Publishing schedule must be PAUSED by default');
-  console.log('  ✓ Check 1 Passed: Exact 5-slot default baseline confirmed.');
+  console.log('  ✓ Check 1 Passed: Exact 2-slot default baseline confirmed.');
 
   // 2. Configurable Daily Targets & UTC Correspondence
   console.log('▶ [Check 2] Testing Dynamic Slot Scaling & UTC Correspondence...');
-  const target5Slots = generatePublishingSlots(5, 8, 3.0);
+  const target2Slots = generatePublishingSlots(2, 12, 6.0);
   assert.deepStrictEqual(
-    target5Slots,
-    ['08:00', '11:00', '14:00', '17:00', '20:00'],
-    'Must generate exactly 5 slots from 08:00 to 20:00'
+    target2Slots,
+    ['12:00', '18:30'],
+    'Must generate exactly 2 slots: 12:00 and 18:30'
   );
 
-  // Verify corresponding UTC times for 5 IST slots (UTC = IST - 5:30)
+  // Verify corresponding UTC times for 2 IST slots (UTC = IST - 5:30)
   const utcExpected = [
-    { ist: '08:00', utc: '02:30' },
-    { ist: '11:00', utc: '05:30' },
-    { ist: '14:00', utc: '08:30' },
-    { ist: '17:00', utc: '11:30' },
-    { ist: '20:00', utc: '14:30' },
+    { ist: '12:00', utc: '06:30' },
+    { ist: '18:30', utc: '13:00' },
   ];
   for (const item of utcExpected) {
     const [h, m] = item.ist.split(':').map(Number);
@@ -67,76 +64,68 @@ async function runSchedulerAudit() {
     const computedUtc = `${String(utcH).padStart(2, '0')}:${String(utcM).padStart(2, '0')}`;
     assert.strictEqual(computedUtc, item.utc, `IST ${item.ist} must correspond to UTC ${item.utc}`);
   }
-  console.log('  ✓ Check 2 Passed: 5 IST slots strictly map to 02:30, 05:30, 08:30, 11:30, 14:30 UTC.');
+  console.log('  ✓ Check 2 Passed: 2 IST slots strictly map to 06:30 and 13:00 UTC.');
 
   // 3. Validation: Invalid Time Formats & Minimum Intervals
   console.log('▶ [Check 3] Testing Validation of Invalid Formats & Minimum Intervals...');
   // Invalid format test
-  const invalidFormat = validatePublishingSchedule(['25:00', '12:00'], 3.0);
+  const invalidFormat = validatePublishingSchedule(['25:00', '12:00'], 6.0);
   assert.strictEqual(invalidFormat.valid, false, '25:00 must be rejected');
   assert.strictEqual(invalidFormat.error?.includes('Invalid time format'), true);
 
   // Non-chronological order test
-  const nonChronological = validatePublishingSchedule(['18:00', '12:00'], 3.0);
+  const nonChronological = validatePublishingSchedule(['18:30', '12:00'], 6.0);
   assert.strictEqual(nonChronological.valid, false, 'Non-chronological order must be rejected');
   assert.strictEqual(nonChronological.error?.includes('ascending chronological order'), true);
 
-  // Interval violation (< 3.0h)
-  const intervalViolation = validatePublishingSchedule(['08:00', '10:00'], 3.0);
-  assert.strictEqual(intervalViolation.valid, false, '2h interval must be rejected when minimum is 3h');
+  // Interval violation (< 6.0h)
+  const intervalViolation = validatePublishingSchedule(['12:00', '15:00'], 6.0);
+  assert.strictEqual(intervalViolation.valid, false, '3h interval must be rejected when minimum is 6h');
   assert.strictEqual(intervalViolation.error?.includes('is less than minimum interval'), true);
 
-  // Valid 5-slot check
-  const valid5 = validatePublishingSchedule(['08:00', '11:00', '14:00', '17:00', '20:00'], 3.0);
-  assert.strictEqual(valid5.valid, true, '5 standard slots must be completely valid');
+  // Valid 2-slot check
+  const valid2 = validatePublishingSchedule(['12:00', '18:30'], 6.0);
+  assert.strictEqual(valid2.valid, true, '2 standard slots (6.5h interval) must be completely valid');
   console.log('  ✓ Check 3 Passed: Strict input validation blocks malformed, non-chronological, and tight slots.');
 
-  // 4. Daily Limits Enforcement Across Queues & Hard 5/Day Cap
-  console.log('▶ [Check 4] Testing Daily Limits Enforcement Across Queues (Max 5/Day)...');
-  // 11:30 IST is 06:00 UTC
-  const testDateMs = new Date('2026-06-15T06:00:00.000Z').getTime(); // 11:30 IST
+  // 4. Daily Limits Enforcement Across Queues & Hard 2/Day Cap
+  console.log('▶ [Check 4] Testing Daily Limits Enforcement Across Queues (Max 2/Day)...');
+  // 12:05 IST is 06:35 UTC
+  const testDateMs = new Date('2026-06-15T06:35:00.000Z').getTime(); // 12:05 IST
   const activeConfig = { ...defaults, is_enabled: true };
 
-  // Published today = 0 -> SLOT_DUE for slot 08:00
+  // Published today = 0 -> SLOT_DUE for slot 12:00
   const dueEval = DriveShortsSchedulerService.evaluateSlotDue(testDateMs, 0, activeConfig);
-  assert.strictEqual(dueEval.isDue, true, 'At 11:30 with 0 published today, slot 08:00 must be due');
-  assert.strictEqual(dueEval.currentDueSlot, '08:00');
+  assert.strictEqual(dueEval.isDue, true, 'At 12:05 with 0 published today, slot 12:00 must be due');
+  assert.strictEqual(dueEval.currentDueSlot, '12:00');
 
-  // Published today = 1 -> SLOT_DUE for slot 11:00
-  const dueEval2 = DriveShortsSchedulerService.evaluateSlotDue(testDateMs, 1, activeConfig);
-  assert.strictEqual(dueEval2.isDue, true, 'At 11:30 with 1 published today, slot 11:00 must be due');
-  assert.strictEqual(dueEval2.currentDueSlot, '11:00');
-
-  // Published today = 2 -> WAITING_FOR_NEXT_SLOT (next is 14:00)
-  const waitEval = DriveShortsSchedulerService.evaluateSlotDue(testDateMs, 2, activeConfig);
+  // Published today = 1 -> WAITING_FOR_NEXT_SLOT (18:30)
+  const waitEval = DriveShortsSchedulerService.evaluateSlotDue(testDateMs, 1, activeConfig);
   assert.strictEqual(waitEval.isDue, false);
   assert.strictEqual(waitEval.reason, 'WAITING_FOR_NEXT_SLOT');
 
-  // Published today = 5 (daily_target) -> DAILY_CAP_REACHED
-  const capEval = DriveShortsSchedulerService.evaluateSlotDue(testDateMs, 5, activeConfig);
+  // Published today = 2 (daily_target) -> DAILY_CAP_REACHED
+  const capEval = DriveShortsSchedulerService.evaluateSlotDue(testDateMs, 2, activeConfig);
   assert.strictEqual(capEval.isDue, false, 'When daily_target is reached, scheduler must block');
   assert.strictEqual(capEval.reason, 'DAILY_CAP_REACHED');
 
   // Verify processSchedulerTick blocks even when forceSlot is passed if cap reached
-  await Repository.incrementDailyPublishingQuota('2026-06-15', 5);
-  await Repository.incrementDailyPublishingQuota('2026-06-15', 5);
-  await Repository.incrementDailyPublishingQuota('2026-06-15', 5);
-  await Repository.incrementDailyPublishingQuota('2026-06-15', 5);
-  await Repository.incrementDailyPublishingQuota('2026-06-15', 5);
-  const quotaAfter5 = await Repository.getDailyPublishingQuota('2026-06-15');
-  assert.strictEqual(quotaAfter5?.successful_uploads_count, 5, 'Quota must cap at 5');
+  await Repository.incrementDailyPublishingQuota('2026-06-15', 2);
+  await Repository.incrementDailyPublishingQuota('2026-06-15', 2);
+  const quotaAfter2 = await Repository.getDailyPublishingQuota('2026-06-15');
+  assert.strictEqual(quotaAfter2?.successful_uploads_count, 2, 'Quota must cap at 2');
 
-  // Attempt 6th increment -> must stay at 5
-  const quotaAfter6th = await Repository.incrementDailyPublishingQuota('2026-06-15', 5);
-  assert.strictEqual(quotaAfter6th.successful_uploads_count, 5, '6th upload attempt must be capped at 5');
+  // Attempt 3rd increment -> must stay at 2
+  const quotaAfter3rd = await Repository.incrementDailyPublishingQuota('2026-06-15', 2);
+  assert.strictEqual(quotaAfter3rd.successful_uploads_count, 2, '3rd upload attempt must be capped at 2');
 
   const tickAtCap = await DriveShortsSchedulerService.processSchedulerTick({
     nowMs: testDateMs,
     forceSlot: true,
   });
-  // Since activeConfig in store is paused by default, it reports PAUSED
+  // Since activeConfig in store is paused by default, it reports IDLE
   assert.strictEqual(tickAtCap.status, 'IDLE');
-  console.log('  ✓ Check 4 Passed: Daily limit hard cap (5 Shorts/day) strictly enforced. No 6th upload possible.');
+  console.log('  ✓ Check 4 Passed: Daily limit hard cap (2 Shorts/day) strictly enforced. No 3rd upload possible.');
 
   // 5. Pause and Resume Lifecycle
   console.log('▶ [Check 5] Testing Pause and Resume Lifecycle...');

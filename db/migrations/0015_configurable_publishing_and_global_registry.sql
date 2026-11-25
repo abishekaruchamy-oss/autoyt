@@ -6,11 +6,11 @@
 CREATE TABLE IF NOT EXISTS publishing_schedule_settings (
     id TEXT PRIMARY KEY DEFAULT 'default',
     is_enabled INTEGER NOT NULL DEFAULT 0,
-    daily_target INTEGER NOT NULL DEFAULT 5,
+    daily_target INTEGER NOT NULL DEFAULT 2,
     timezone TEXT NOT NULL DEFAULT 'Asia/Kolkata',
-    slots_json TEXT NOT NULL DEFAULT '["08:00","11:00","14:00","17:00","20:00"]',
-    min_interval_hours REAL NOT NULL DEFAULT 3.0,
-    weekly_target INTEGER NOT NULL DEFAULT 35,
+    slots_json TEXT NOT NULL DEFAULT '["12:00","18:30"]',
+    min_interval_hours REAL NOT NULL DEFAULT 6.0,
+    weekly_target INTEGER NOT NULL DEFAULT 14,
     apply_to_historical INTEGER NOT NULL DEFAULT 1,
     apply_to_new INTEGER NOT NULL DEFAULT 1,
     created_at TEXT NOT NULL DEFAULT (datetime('now')),
@@ -18,12 +18,12 @@ CREATE TABLE IF NOT EXISTS publishing_schedule_settings (
 );
 
 -- Seed default publishing settings matching master directive:
--- 5 Shorts/day, slots: 08:00, 11:00, 14:00, 17:00, 20:00 IST (02:30, 05:30, 08:30, 11:30, 14:30 UTC),
--- timezone: Asia/Kolkata, min interval: 3h, weekly target: 35, paused: is_enabled = 0
+-- 2 Shorts/day, slots: 12:00 PM IST and 6:30 PM IST (06:30 and 13:00 UTC),
+-- timezone: Asia/Kolkata, min interval: 6.0h, weekly target: 14, paused: is_enabled = 0
 INSERT OR IGNORE INTO publishing_schedule_settings (
     id, is_enabled, daily_target, timezone, slots_json, min_interval_hours, weekly_target, apply_to_historical, apply_to_new
 ) VALUES (
-    'default', 0, 5, 'Asia/Kolkata', '["08:00","11:00","14:00","17:00","20:00"]', 3.0, 35, 1, 1
+    'default', 0, 2, 'Asia/Kolkata', '["12:00","18:30"]', 6.0, 14, 1, 1
 );
 
 -- 2. Master Persistent Upload Registry

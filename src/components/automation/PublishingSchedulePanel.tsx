@@ -58,16 +58,10 @@ export function PublishingSchedulePanel() {
   );
 
   // Form state
-  const [dailyTarget, setDailyTarget] = useState(5);
+  const [dailyTarget, setDailyTarget] = useState(2);
   const [timezone, setTimezone] = useState('Asia/Kolkata');
-  const [minInterval, setMinInterval] = useState(3.0);
-  const [slots, setSlots] = useState<string[]>([
-    '08:00',
-    '11:00',
-    '14:00',
-    '17:00',
-    '20:00',
-  ]);
+  const [minInterval, setMinInterval] = useState(6.0);
+  const [slots, setSlots] = useState<string[]>(['12:00', '18:30']);
 
   const loadData = async () => {
     try {
@@ -102,12 +96,8 @@ export function PublishingSchedulePanel() {
       setSlots(['12:00', '18:30']);
       return;
     }
-    if (dailyTarget === 5) {
-      setSlots(['08:00', '11:00', '14:00', '17:00', '20:00']);
-      return;
-    }
-    const startMin = 8 * 60; // 08:00
-    const endMin = 20 * 60; // 20:00
+    const startMin = 9 * 60; // 09:00
+    const endMin = 21 * 60; // 21:00
     const step = Math.floor((endMin - startMin) / (dailyTarget - 1));
     const newSlots: string[] = [];
     for (let i = 0; i < dailyTarget; i++) {

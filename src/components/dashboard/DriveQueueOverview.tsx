@@ -198,7 +198,7 @@ export function DriveQueueOverview() {
                 <h2 className="text-lg font-bold text-white flex items-center gap-2">
                   Google Drive → YouTube Shorts Automation
                   <span className="px-2 py-0.5 text-[10px] font-semibold tracking-wide uppercase rounded-full bg-cyan-950 text-cyan-300 border border-cyan-800">
-                    IST 5-Slot FIFO
+                    IST FIFO Scheduler
                   </span>
                 </h2>
                 <p className="text-xs text-zinc-400 mt-0.5">
@@ -301,7 +301,7 @@ export function DriveQueueOverview() {
               <span>Next Publishing Slot</span>
             </div>
             <div className="text-lg font-bold text-white mt-1">
-              {scheduler?.nextSlotTime || '08:00 IST'}
+              {scheduler?.nextSlotTime || '12:00 IST'}
             </div>
             <div className="text-[11px] text-zinc-500 mt-1">
               Current IST time: <span className="text-zinc-300 font-medium">{scheduler?.istTime || '--:--'}</span>

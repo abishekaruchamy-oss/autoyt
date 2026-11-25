@@ -85,7 +85,7 @@ export async function POST(request: NextRequest) {
     if (Array.isArray(body.slots) && body.slots.length > 0) {
       slots = body.slots;
     } else if (body.auto_generate_slots || body.daily_target !== undefined) {
-      slots = generatePublishingSlots(dailyTarget, 8, minInterval);
+      slots = generatePublishingSlots(dailyTarget, 12, minInterval);
     }
 
     // Validate slots

@@ -33,43 +33,34 @@ import {
 } from '@/types';
 
 export const PUBLISHING_SLOTS_IST = [
-  '08:00',
-  '11:00',
-  '14:00',
-  '17:00',
-  '20:00',
+  '12:00',
+  '18:30',
 ] as const;
 
-export const DEFAULT_PUBLISHING_SLOTS = [
-  '08:00',
-  '11:00',
-  '14:00',
-  '17:00',
-  '20:00',
-] as const;
-export const DEFAULT_DAILY_UPLOADS = 5;
-export const DEFAULT_WEEKLY_TARGET = 35;
+export const DEFAULT_PUBLISHING_SLOTS = ['12:00', '18:30'] as const;
+export const DEFAULT_DAILY_UPLOADS = 2;
+export const DEFAULT_WEEKLY_TARGET = 14;
+export const DEFAULT_MIN_INTERVAL_HOURS = 6.0;
 
 export type PublishingSlot = string;
 
-export const MAX_DAILY_UPLOADS = 5;
+export const MAX_DAILY_UPLOADS = 2;
 
 /**
  * Automatically generates evenly distributed publishing slots based on daily count and minimum interval.
  */
 export function generatePublishingSlots(
   count: number,
-  startHour: number = 8,
-  minIntervalHours: number = 3.0
+  startHour: number = 12,
+  minIntervalHours: number = 6.0
 ): string[] {
   if (count <= 0) return [];
   if (count === 1) return ['12:00'];
   if (count === 2) return ['12:00', '18:30'];
-  if (count === 5) return ['08:00', '11:00', '14:00', '17:00', '20:00'];
 
   const slots: string[] = [];
-  const startMin = startHour * 60; // default 08:00
-  const endMin = 20 * 60; // 20:00
+  const startMin = 9 * 60; // 09:00
+  const endMin = 21 * 60; // 21:00
   const span = endMin - startMin;
   const step = Math.floor(span / (count - 1));
 
@@ -87,7 +78,7 @@ export function generatePublishingSlots(
  */
 export function validatePublishingSchedule(
   slots: string[],
-  minIntervalHours: number = 3.0
+  minIntervalHours: number = 6.0
 ): { valid: boolean; error?: string } {
   if (!Array.isArray(slots) || slots.length === 0) {
     return { valid: false, error: 'At least one publishing slot is required.' };

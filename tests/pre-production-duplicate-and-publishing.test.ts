@@ -245,28 +245,28 @@ async function runMasterSuite() {
 
   console.log('\n--- SUITE 4: CONFIGURABLE PUBLISHING SCHEDULE & TIMEZONE LOGIC ---');
 
-  await test('Scenario 11: Publishing Schedule Default Configuration (5 Shorts/day, 5 IST slots, Asia/Kolkata)', async () => {
+  await test('Scenario 11: Publishing Schedule Default Configuration (2 Shorts/day, 12:00 & 18:30 IST, Asia/Kolkata)', async () => {
     const settings = await Repository.getPublishingScheduleSettings();
     assert.strictEqual(Boolean(settings.is_enabled), false, 'Schedule must be paused by default');
-    assert.strictEqual(settings.daily_target, 5);
+    assert.strictEqual(settings.daily_target, 2);
     assert.strictEqual(settings.timezone, 'Asia/Kolkata');
-    assert.strictEqual(settings.min_interval_hours, 3.0);
-    assert.strictEqual(settings.weekly_target, 35);
-    assert.deepStrictEqual(settings.slots, ['08:00', '11:00', '14:00', '17:00', '20:00']);
+    assert.strictEqual(settings.min_interval_hours, 6.0);
+    assert.strictEqual(settings.weekly_target, 14);
+    assert.deepStrictEqual(settings.slots, ['12:00', '18:30']);
   });
 
   await test('Scenario 12: Slot Auto-generation & Min-Interval Validation', () => {
-    // Generate 5 default slots from 08:00 to 20:00
-    const slots = generatePublishingSlots(5, 8, 3.0);
-    assert.strictEqual(slots.length, 5);
-    assert.deepStrictEqual(slots, ['08:00', '11:00', '14:00', '17:00', '20:00']);
+    // Generate 2 default slots at 12:00 and 18:30
+    const slots = generatePublishingSlots(2, 12, 6.0);
+    assert.strictEqual(slots.length, 2);
+    assert.deepStrictEqual(slots, ['12:00', '18:30']);
 
     // Validation passes for compliant slots
-    const valid = validatePublishingSchedule(slots, 3.0);
+    const valid = validatePublishingSchedule(slots, 6.0);
     assert.strictEqual(valid.valid, true);
 
-    // Validation fails if interval is violated (< 3.0h)
-    const invalid = validatePublishingSchedule(['08:00', '10:00'], 3.0);
+    // Validation fails if interval is violated (< 6.0h)
+    const invalid = validatePublishingSchedule(['12:00', '16:00'], 6.0);
     assert.strictEqual(invalid.valid, false);
     assert.strictEqual(invalid.error?.includes('is less than minimum interval'), true);
   });
@@ -281,7 +281,7 @@ async function runMasterSuite() {
     assert.strictEqual(timeCtx.istTime.startsWith('12:05'), true);
     assert.strictEqual(timeCtx.istDate, '2026-01-15');
 
-    // Due check when active and 0 published today -> slot 08:00 is due
+    // Due check when active and 0 published today -> slot 12:00 is due
     const config = { ...(await Repository.getPublishingScheduleSettings()), is_enabled: true };
     const evaluation = DriveShortsSchedulerService.evaluateSlotDue(
       dateAt1205IST.getTime(),
@@ -289,12 +289,12 @@ async function runMasterSuite() {
       config
     );
     assert.strictEqual(evaluation.isDue, true);
-    assert.strictEqual(evaluation.currentDueSlot, '08:00');
+    assert.strictEqual(evaluation.currentDueSlot, '12:00');
 
-    // When daily_target (5) is reached, scheduler blocks further publication
+    // When daily_target (2) is reached, scheduler blocks further publication
     const maxEvaluation = DriveShortsSchedulerService.evaluateSlotDue(
       dateAt1205IST.getTime(),
-      5,
+      2,
       config
     );
     assert.strictEqual(maxEvaluation.isDue, false);
