@@ -74,4 +74,8 @@ scripts/test-dispatch-gate.js
 cookies.txt
 *.cookies
 *.key
+backup*.sql
+backups/
+*.dump.sql
+
 

@@ -292,7 +292,11 @@ export function IntegrationsPanel({
                 <span className="text-zinc-400">Storage Quota:</span>
                 <span className="text-zinc-200 font-semibold">
                   {isDriveConnected
-                    ? `${integrations.google_drive.quota_used_gb} GB / ${integrations.google_drive.quota_total_gb} GB`
+                    ? `${integrations.google_drive.quota_used_gb} GB / ${
+                        integrations.google_drive.quota_total_gb >= 1024
+                          ? `${(integrations.google_drive.quota_total_gb / 1024).toFixed(0)} TB`
+                          : `${integrations.google_drive.quota_total_gb} GB`
+                      }`
                     : 'N/A'}
                 </span>
               </div>

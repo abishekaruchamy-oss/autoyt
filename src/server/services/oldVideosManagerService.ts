@@ -13,6 +13,7 @@
 import { Repository } from '../db/repository';
 import { DriveShortsPipeline, PublishVideoResult } from '../pipeline/DriveShortsPipeline';
 import { getValidDriveAccessToken, getValidYouTubeAccessToken } from './googleAuthService';
+import { GlobalDuplicatePreventionService } from './globalDuplicatePreventionService';
 import {
   OldVideosPublishingSettings,
   MasterReel,
@@ -173,6 +174,22 @@ export class OldVideosManagerService {
       return { success: false, error: 'No eligible archived video ready for publication.' };
     }
 
+    // Pre-flight duplicate check against Global Upload Registry
+    const dupCheck = await GlobalDuplicatePreventionService.checkGlobalDuplicate(candidate.shortcode);
+    if (dupCheck.isDuplicate && dupCheck.status === 'DUPLICATE_ALREADY_PUBLISHED' && dupCheck.youtubeVideoId) {
+      await Repository.updateMasterReelStatus(candidate.shortcode, {
+        publishing_status: 'PUBLISHED',
+        youtube_video_id: dupCheck.youtubeVideoId,
+        youtube_video_url: dupCheck.youtubeVideoUrl,
+        published_at: new Date().toISOString(),
+      });
+      return {
+        success: true,
+        shortcode: candidate.shortcode,
+        youtubeVideoId: dupCheck.youtubeVideoId,
+      };
+    }
+
     // Mark as PROCESSING
     await Repository.updateMasterReelStatus(candidate.shortcode, {
       publishing_status: 'PROCESSING',
@@ -210,6 +227,14 @@ export class OldVideosManagerService {
           youtube_video_url: publishResult.youtubeVideoUrl,
           published_at: new Date().toISOString(),
           last_error: null,
+        });
+
+        // Record in Global Master Upload Registry
+        await GlobalDuplicatePreventionService.recordSuccessfulPublication({
+          shortcode: candidate.shortcode,
+          youtubeVideoId: publishResult.youtubeVideoId,
+          youtubeVideoUrl: publishResult.youtubeVideoUrl || `https://youtube.com/shorts/${publishResult.youtubeVideoId}`,
+          driveFileId: candidate.drive_file_id,
         });
 
         return {

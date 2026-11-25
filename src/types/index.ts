@@ -811,5 +811,55 @@ export interface OldVideosDashboardSummary {
   settings: OldVideosPublishingSettings;
 }
 
+export interface PublishingScheduleSettings {
+  id: string;
+  is_enabled: boolean;
+  daily_target: number;
+  timezone: string;
+  slots: string[];
+  min_interval_hours: number;
+  weekly_target: number;
+  apply_to_historical: boolean;
+  apply_to_new: boolean;
+  created_at: string;
+  updated_at: string;
+}
+
+export type UploadRegistryPublishingStatus =
+  | 'PENDING'
+  | 'PROCESSING'
+  | 'PUBLISHED'
+  | 'FAILED'
+  | 'RECONCILIATION_REQUIRED'
+  | 'DUPLICATE_ALREADY_PUBLISHED'
+  | 'EXISTING_JOB_IN_PROGRESS'
+  | 'BLOCKED';
+
+export type UploadRegistryAcquisitionSource =
+  | 'APIFY_MONITOR'
+  | 'HISTORICAL_BACKFILL'
+  | 'MANUAL_SUBMISSION'
+  | 'MANUAL_URL'
+  | 'RETRY';
+
+export interface UploadRegistryRecord {
+  id: string;
+  shortcode: string;
+  instagram_media_id?: string | null;
+  reel_id: string;
+  content_fingerprint?: string | null;
+  drive_file_id?: string | null;
+  youtube_video_id?: string | null;
+  youtube_video_url?: string | null;
+  acquisition_source: UploadRegistryAcquisitionSource;
+  publishing_status: UploadRegistryPublishingStatus;
+  target_youtube_channel?: string | null;
+  job_id?: string | null;
+  upload_timestamp?: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+
 
 

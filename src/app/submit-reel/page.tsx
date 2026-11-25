@@ -44,8 +44,10 @@ export default function SubmitReelPage() {
   const [loadingRights, setLoadingRights] = useState<boolean>(true);
 
   const [submissionFeedback, setSubmissionFeedback] = useState<{
-    type: 'success' | 'error' | 'info';
+    type: 'success' | 'error' | 'info' | 'warning';
     message: string;
+    youtubeVideoId?: string | null;
+    youtubeVideoUrl?: string | null;
   } | null>(null);
 
   const [jobs, setJobs] = useState<UploadJob[]>([]);
@@ -165,7 +167,11 @@ export default function SubmitReelPage() {
     try {
       const res = await fetchJsonWithTimeout<{
         success: boolean;
+        duplicate?: boolean;
+        status?: string;
         message?: string;
+        youtube_video_id?: string;
+        youtube_video_url?: string;
         error?: string;
         job?: UploadJob;
       }>(
@@ -181,13 +187,24 @@ export default function SubmitReelPage() {
       );
 
       if (res.ok && res.data?.success) {
-        setSubmissionFeedback({
-          type: 'success',
-          message:
-            res.data.message ||
-            `Reel #${extractedShortcode} processed automatically. Status: ${res.data.job?.status ?? 'RECEIVED'}`,
-        });
-        setReelUrl('');
+        if (res.data.duplicate) {
+          setSubmissionFeedback({
+            type: 'warning',
+            message:
+              res.data.message ||
+              `Already Published: Reel #${extractedShortcode} has already been uploaded to YouTube. Duplicate upload prevented.`,
+            youtubeVideoId: res.data.youtube_video_id,
+            youtubeVideoUrl: res.data.youtube_video_url,
+          });
+        } else {
+          setSubmissionFeedback({
+            type: 'success',
+            message:
+              res.data.message ||
+              `Reel #${extractedShortcode} processed automatically. Status: ${res.data.job?.status ?? 'RECEIVED'}`,
+          });
+          setReelUrl('');
+        }
         await fetchJobs();
       } else {
         setSubmissionFeedback({
@@ -380,20 +397,37 @@ export default function SubmitReelPage() {
 
             {submissionFeedback && (
               <div
-                className={`p-3.5 rounded-xl border text-xs flex items-start gap-2.5 ${
+                className={`p-3.5 rounded-xl border text-xs flex flex-col gap-2 ${
                   submissionFeedback.type === 'success'
                     ? 'bg-emerald-500/10 border-emerald-500/20 text-emerald-300'
                     : submissionFeedback.type === 'error'
                     ? 'bg-rose-500/10 border-rose-500/20 text-rose-300'
+                    : submissionFeedback.type === 'warning'
+                    ? 'bg-amber-500/10 border-amber-500/20 text-amber-300'
                     : 'bg-blue-500/10 border-blue-500/20 text-blue-300'
                 }`}
               >
-                {submissionFeedback.type === 'success' ? (
-                  <CheckCircle2 className="w-4 h-4 shrink-0 mt-0.5" />
-                ) : (
-                  <AlertCircle className="w-4 h-4 shrink-0 mt-0.5" />
+                <div className="flex items-start gap-2.5">
+                  {submissionFeedback.type === 'success' ? (
+                    <CheckCircle2 className="w-4 h-4 shrink-0 mt-0.5" />
+                  ) : (
+                    <AlertCircle className="w-4 h-4 shrink-0 mt-0.5" />
+                  )}
+                  <span className="leading-relaxed">{submissionFeedback.message}</span>
+                </div>
+                {submissionFeedback.youtubeVideoUrl && (
+                  <div className="pl-6 pt-1">
+                    <a
+                      href={submissionFeedback.youtubeVideoUrl}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="inline-flex items-center gap-1.5 px-3 py-1.5 bg-amber-500/20 hover:bg-amber-500/30 text-amber-200 border border-amber-500/30 rounded-lg font-medium transition-colors"
+                    >
+                      <ExternalLink className="w-3.5 h-3.5" />
+                      <span>View Published YouTube Short ↗</span>
+                    </a>
+                  </div>
                 )}
-                <span className="leading-relaxed">{submissionFeedback.message}</span>
               </div>
             )}
 

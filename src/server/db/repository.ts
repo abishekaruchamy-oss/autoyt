@@ -53,6 +53,8 @@ import {
   OldVideosPublishingSettings,
   ReelAcquisitionStatus,
   MasterReelPublishingStatus,
+  PublishingScheduleSettings,
+  UploadRegistryRecord,
 } from '@/types';
 import {
   createInitialMonitoredProfiles,
@@ -145,6 +147,20 @@ class DataStore {
     created_at: new Date().toISOString(),
     updated_at: new Date().toISOString(),
   };
+  publishingScheduleSettings: PublishingScheduleSettings = {
+    id: 'default',
+    is_enabled: false,
+    daily_target: 5,
+    timezone: 'Asia/Kolkata',
+    slots: ['08:00', '11:00', '14:00', '17:00', '20:00'],
+    min_interval_hours: 3.0,
+    weekly_target: 35,
+    apply_to_historical: true,
+    apply_to_new: true,
+    created_at: new Date().toISOString(),
+    updated_at: new Date().toISOString(),
+  };
+  uploadRegistry: Map<string, UploadRegistryRecord> = new Map();
   memoryGlobalSlotMs: number = 0;
   memoryDispatchGate: {
     activeToken: string | null;
@@ -190,6 +206,20 @@ class DataStore {
       created_at: new Date().toISOString(),
       updated_at: new Date().toISOString(),
     };
+    this.publishingScheduleSettings = {
+      id: 'default',
+      is_enabled: false,
+      daily_target: 5,
+      timezone: 'Asia/Kolkata',
+      slots: ['08:00', '11:00', '14:00', '17:00', '20:00'],
+      min_interval_hours: 3.0,
+      weekly_target: 35,
+      apply_to_historical: true,
+      apply_to_new: true,
+      created_at: new Date().toISOString(),
+      updated_at: new Date().toISOString(),
+    };
+    this.uploadRegistry.clear();
     this.memoryGlobalSlotMs = 0;
     this.memoryDispatchGate = null;
   }
@@ -4357,6 +4387,291 @@ export class Repository {
   }
 
   /**
+   * Resets failed drive queue items back to PENDING so they can be re-attempted.
+   */
+  static async retryFailedDriveQueueItem(driveFileId?: string): Promise<{ success: boolean; message: string; retriedCount: number }> {
+    const nowIso = new Date().toISOString();
+    const d1 = getD1Database();
+    if (d1) {
+      if (driveFileId) {
+        const res = await d1
+          .prepare(`
+            UPDATE drive_video_queue
+            SET queue_status = 'PENDING',
+                retry_count = 0,
+                lease_token = NULL,
+                lease_expires_at = NULL,
+                error_details = NULL,
+                updated_at = ?
+            WHERE drive_file_id = ? AND queue_status = 'FAILED'
+          `)
+          .bind(nowIso, driveFileId)
+          .run();
+        const count = res.meta?.changes ?? 0;
+        return {
+          success: count > 0,
+          message: count > 0 ? `Reset item ${driveFileId} to PENDING` : `Item ${driveFileId} not found in FAILED state`,
+          retriedCount: count,
+        };
+      } else {
+        const res = await d1
+          .prepare(`
+            UPDATE drive_video_queue
+            SET queue_status = 'PENDING',
+                retry_count = 0,
+                lease_token = NULL,
+                lease_expires_at = NULL,
+                error_details = NULL,
+                updated_at = ?
+            WHERE queue_status = 'FAILED'
+          `)
+          .bind(nowIso)
+          .run();
+        const count = res.meta?.changes ?? 0;
+        return {
+          success: true,
+          message: `Reset ${count} failed items to PENDING`,
+          retriedCount: count,
+        };
+      }
+    } else {
+      let count = 0;
+      for (const item of store.driveVideoQueue) {
+        if (item.queue_status === 'FAILED' && (!driveFileId || item.drive_file_id === driveFileId)) {
+          item.queue_status = 'PENDING';
+          item.retry_count = 0;
+          item.lease_token = null;
+          item.lease_expires_at = null;
+          item.error_details = undefined;
+          item.updated_at = nowIso;
+          count++;
+        }
+      }
+      return {
+        success: true,
+        message: `Reset ${count} failed items to PENDING`,
+        retriedCount: count,
+      };
+    }
+  }
+
+  // ==========================================
+  // Configurable Publishing Schedule Settings
+  // ==========================================
+
+  static async getPublishingScheduleSettings(): Promise<PublishingScheduleSettings> {
+    const d1 = getD1Database();
+    if (d1) {
+      try {
+        const row = await d1
+          .prepare('SELECT * FROM publishing_schedule_settings WHERE id = ? LIMIT 1')
+          .bind('default')
+          .first<any>();
+        if (row) {
+          const rawSlots = row.slots_json || row.target_slots;
+          return {
+            id: row.id,
+            is_enabled: Boolean(row.is_enabled),
+            daily_target: Number(row.daily_target),
+            timezone: row.timezone,
+            slots: typeof rawSlots === 'string' ? JSON.parse(rawSlots) : (rawSlots || ['08:00', '11:00', '14:00', '17:00', '20:00']),
+            min_interval_hours: Number(row.min_interval_hours),
+            weekly_target: Number(row.weekly_target),
+            apply_to_historical: Boolean(row.apply_to_historical),
+            apply_to_new: Boolean(row.apply_to_new),
+            created_at: row.created_at,
+            updated_at: row.updated_at,
+          };
+        }
+      } catch {
+        // Table does not exist in legacy/in-memory test databases before migration 0015
+      }
+    }
+    return { ...store.publishingScheduleSettings };
+  }
+
+  static async updatePublishingScheduleSettings(
+    updates: Partial<PublishingScheduleSettings>
+  ): Promise<PublishingScheduleSettings> {
+    const current = await this.getPublishingScheduleSettings();
+    const updated: PublishingScheduleSettings = {
+      ...current,
+      ...updates,
+      updated_at: new Date().toISOString(),
+    };
+
+    const d1 = getD1Database();
+    if (d1) {
+      await d1
+        .prepare(`
+          INSERT INTO publishing_schedule_settings (
+            id, is_enabled, daily_target, timezone, slots_json, min_interval_hours,
+            weekly_target, apply_to_historical, apply_to_new, updated_at
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+          ON CONFLICT(id) DO UPDATE SET
+            is_enabled = excluded.is_enabled,
+            daily_target = excluded.daily_target,
+            timezone = excluded.timezone,
+            slots_json = excluded.slots_json,
+            min_interval_hours = excluded.min_interval_hours,
+            weekly_target = excluded.weekly_target,
+            apply_to_historical = excluded.apply_to_historical,
+            apply_to_new = excluded.apply_to_new,
+            updated_at = excluded.updated_at
+        `)
+        .bind(
+          'default',
+          updated.is_enabled ? 1 : 0,
+          updated.daily_target,
+          updated.timezone,
+          JSON.stringify(updated.slots),
+          updated.min_interval_hours,
+          updated.weekly_target,
+          updated.apply_to_historical ? 1 : 0,
+          updated.apply_to_new ? 1 : 0,
+          updated.updated_at
+        )
+        .run();
+    }
+
+    store.publishingScheduleSettings = { ...updated };
+    return updated;
+  }
+
+  // ==========================================
+  // Global Upload Registry (Duplicate Prevention)
+  // ==========================================
+
+  static async getUploadRegistryByShortcode(shortcode: string): Promise<UploadRegistryRecord | null> {
+    const clean = shortcode.trim();
+    const d1 = getD1Database();
+    if (d1) {
+      const row = await d1
+        .prepare('SELECT * FROM upload_registry WHERE shortcode = ? LIMIT 1')
+        .bind(clean)
+        .first<any>();
+      if (!row) return null;
+      return {
+        id: row.id,
+        shortcode: row.shortcode,
+        reel_id: row.reel_id,
+        instagram_media_id: row.instagram_media_id,
+        drive_file_id: row.drive_file_id,
+        youtube_video_id: row.youtube_video_id,
+        youtube_video_url: row.youtube_video_url,
+        target_youtube_channel: row.target_youtube_channel,
+        acquisition_source: row.acquisition_source,
+        publishing_status: row.publishing_status,
+        job_id: row.job_id,
+        upload_timestamp: row.upload_timestamp,
+        created_at: row.created_at,
+        updated_at: row.updated_at,
+      };
+    }
+    return store.uploadRegistry.get(clean) || null;
+  }
+
+  static async getUploadRegistryByReelId(reelId: string): Promise<UploadRegistryRecord | null> {
+    const clean = reelId.trim();
+    const d1 = getD1Database();
+    if (d1) {
+      const row = await d1
+        .prepare('SELECT * FROM upload_registry WHERE reel_id = ? LIMIT 1')
+        .bind(clean)
+        .first<any>();
+      if (!row) return null;
+      return {
+        id: row.id,
+        shortcode: row.shortcode,
+        reel_id: row.reel_id,
+        instagram_media_id: row.instagram_media_id,
+        drive_file_id: row.drive_file_id,
+        youtube_video_id: row.youtube_video_id,
+        youtube_video_url: row.youtube_video_url,
+        target_youtube_channel: row.target_youtube_channel,
+        acquisition_source: row.acquisition_source,
+        publishing_status: row.publishing_status,
+        job_id: row.job_id,
+        upload_timestamp: row.upload_timestamp,
+        created_at: row.created_at,
+        updated_at: row.updated_at,
+      };
+    }
+    for (const record of store.uploadRegistry.values()) {
+      if (record.reel_id === clean) return { ...record };
+    }
+    return null;
+  }
+
+  static async upsertUploadRegistry(
+    record: Partial<UploadRegistryRecord> & { shortcode: string; reel_id: string }
+  ): Promise<UploadRegistryRecord> {
+    const nowIso = new Date().toISOString();
+    const existing = await this.getUploadRegistryByShortcode(record.shortcode);
+    const updated: UploadRegistryRecord = {
+      id: existing?.id || record.id || `reg_${crypto.randomUUID()}`,
+      shortcode: record.shortcode,
+      reel_id: record.reel_id,
+      instagram_media_id: record.instagram_media_id ?? existing?.instagram_media_id ?? null,
+      drive_file_id: record.drive_file_id ?? existing?.drive_file_id ?? null,
+      youtube_video_id: record.youtube_video_id ?? existing?.youtube_video_id ?? null,
+      youtube_video_url: record.youtube_video_url ?? existing?.youtube_video_url ?? null,
+      target_youtube_channel: record.target_youtube_channel ?? existing?.target_youtube_channel ?? null,
+      acquisition_source: record.acquisition_source ?? existing?.acquisition_source ?? 'MANUAL_URL',
+      publishing_status: record.publishing_status ?? existing?.publishing_status ?? 'PROCESSING',
+      job_id: record.job_id ?? existing?.job_id ?? null,
+      upload_timestamp: record.upload_timestamp ?? existing?.upload_timestamp ?? null,
+      created_at: existing?.created_at || nowIso,
+      updated_at: nowIso,
+    };
+
+    const d1 = getD1Database();
+    if (d1) {
+      await d1
+        .prepare(`
+          INSERT INTO upload_registry (
+            id, shortcode, reel_id, instagram_media_id, drive_file_id,
+            youtube_video_id, youtube_video_url, target_youtube_channel,
+            acquisition_source, publishing_status, job_id, upload_timestamp,
+            created_at, updated_at
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+          ON CONFLICT(shortcode) DO UPDATE SET
+            reel_id = excluded.reel_id,
+            instagram_media_id = COALESCE(excluded.instagram_media_id, upload_registry.instagram_media_id),
+            drive_file_id = COALESCE(excluded.drive_file_id, upload_registry.drive_file_id),
+            youtube_video_id = COALESCE(excluded.youtube_video_id, upload_registry.youtube_video_id),
+            youtube_video_url = COALESCE(excluded.youtube_video_url, upload_registry.youtube_video_url),
+            target_youtube_channel = COALESCE(excluded.target_youtube_channel, upload_registry.target_youtube_channel),
+            acquisition_source = excluded.acquisition_source,
+            publishing_status = excluded.publishing_status,
+            job_id = COALESCE(excluded.job_id, upload_registry.job_id),
+            upload_timestamp = COALESCE(excluded.upload_timestamp, upload_registry.upload_timestamp),
+            updated_at = excluded.updated_at
+        `)
+        .bind(
+          updated.id,
+          updated.shortcode,
+          updated.reel_id,
+          updated.instagram_media_id,
+          updated.drive_file_id,
+          updated.youtube_video_id,
+          updated.youtube_video_url,
+          updated.target_youtube_channel,
+          updated.acquisition_source,
+          updated.publishing_status,
+          updated.job_id,
+          updated.upload_timestamp,
+          updated.created_at,
+          updated.updated_at
+        )
+        .run();
+    }
+
+    store.uploadRegistry.set(updated.shortcode, { ...updated });
+    return updated;
+  }
+
+  /**
    * Retrieves the daily publishing quota record for a given IST date string (YYYY-MM-DD).
    */
   static async getDailyPublishingQuota(istDate: string): Promise<DailyPublishingQuota | null> {
@@ -4395,7 +4710,7 @@ export class Repository {
           INSERT INTO daily_publishing_quota (ist_date, successful_uploads_count, max_limit, updated_at)
           VALUES (?, 1, ?, ?)
           ON CONFLICT(ist_date) DO UPDATE SET
-            successful_uploads_count = successful_uploads_count + 1,
+            successful_uploads_count = MIN(max_limit, successful_uploads_count + 1),
             updated_at = excluded.updated_at
           RETURNING *
         `)
@@ -4410,13 +4725,13 @@ export class Repository {
     } else {
       const current = store.dailyPublishingQuota.get(istDate);
       if (current) {
-        current.successful_uploads_count += 1;
+        current.successful_uploads_count = Math.min(maxLimit, current.successful_uploads_count + 1);
         current.updated_at = nowIso;
         return { ...current };
       } else {
         const created: DailyPublishingQuota = {
           ist_date: istDate,
-          successful_uploads_count: 1,
+          successful_uploads_count: Math.min(maxLimit, 1),
           max_limit: maxLimit,
           updated_at: nowIso,
         };

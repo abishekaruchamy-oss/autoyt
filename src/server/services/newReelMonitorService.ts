@@ -15,6 +15,7 @@ import { Repository } from '../db/repository';
 import { ApifyService, ApifyDatasetItem } from './apifyService';
 import { decryptToken } from '@/lib/crypto';
 import { MasterReel, InstagramSource, ApifyAccount } from '@/types';
+import { GlobalDuplicatePreventionService } from './globalDuplicatePreventionService';
 
 export interface NewReelDiscoveryResult {
   success: boolean;
@@ -154,7 +155,14 @@ export class NewReelMonitorService {
         continue;
       }
 
-      // 2. Check if already recorded in master_reels
+      // 2. Global deduplication check across upload_registry, master_reels, and upload_jobs
+      const globalDup = await GlobalDuplicatePreventionService.checkGlobalDuplicate(shortcode);
+      if (globalDup.isDuplicate) {
+        alreadyExistedCount++;
+        continue;
+      }
+
+      // 2b. Check if already recorded in master_reels
       const existing = await Repository.getMasterReelByShortcode(shortcode);
       if (existing) {
         alreadyExistedCount++;

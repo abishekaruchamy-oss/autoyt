@@ -381,16 +381,57 @@ Strict quality rules:
         },
       };
 
-      const aiRes = await fetchFn(generateUrl, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(payload),
-        signal: AbortSignal.timeout(45000),
-      });
+      let aiRes: Response | null = null;
+      let resolvedModel = model;
+      let lastErrText = '';
+      const modelsToTry = Array.from(new Set([model, 'gemini-2.5-flash', 'gemini-1.5-flash']));
 
-      if (!aiRes.ok) {
-        const err = await aiRes.text();
-        throw new Error(`Gemini generateContent failed (HTTP ${aiRes.status}): ${err}`);
+      for (const targetModel of modelsToTry) {
+        let attempts = 0;
+        const maxAttempts = 3;
+        let modelSuccess = false;
+
+        while (attempts < maxAttempts) {
+          attempts++;
+          try {
+            const generateUrl = `https://generativelanguage.googleapis.com/v1beta/models/${targetModel}:generateContent?key=${geminiApiKey}`;
+            const res = await fetchFn(generateUrl, {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify(payload),
+              signal: AbortSignal.timeout(45000),
+            });
+
+            if (res.ok) {
+              aiRes = res;
+              resolvedModel = targetModel;
+              modelSuccess = true;
+              break;
+            }
+
+            lastErrText = await res.text();
+            if ((res.status === 503 || res.status === 429) && attempts < maxAttempts) {
+              await new Promise((resolve) => setTimeout(resolve, attempts * 1500));
+              continue;
+            }
+            break; // Try next fallback model on fatal error
+          } catch (fetchErr: any) {
+            lastErrText = fetchErr.message;
+            if (attempts < maxAttempts) {
+              await new Promise((resolve) => setTimeout(resolve, attempts * 1500));
+              continue;
+            }
+            break;
+          }
+        }
+
+        if (modelSuccess && aiRes) {
+          break;
+        }
+      }
+
+      if (!aiRes || !aiRes.ok) {
+        throw new Error(`Gemini generateContent failed: ${lastErrText}`);
       }
 
       const aiData = (await aiRes.json()) as any;
@@ -404,7 +445,7 @@ Strict quality rules:
       }
 
       // 5. Parse and Validate Structured JSON Schema
-      const validated = VideoAiMetadataValidator.parseAndValidate(rawOutput, model);
+      const validated = VideoAiMetadataValidator.parseAndValidate(rawOutput, resolvedModel);
 
       // 6. Persist generated metadata in Cloudflare D1 before returning
       const d1Record: VideoAiMetadata = {
@@ -414,7 +455,7 @@ Strict quality rules:
         description: validated.description,
         hashtags_json: JSON.stringify(validated.hashtags),
         tags_json: JSON.stringify(validated.tags),
-        ai_model: model,
+        ai_model: resolvedModel,
         generation_status: 'COMPLETED',
         created_at: new Date().toISOString(),
         updated_at: new Date().toISOString(),

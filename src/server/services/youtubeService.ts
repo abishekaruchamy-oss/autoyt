@@ -97,7 +97,12 @@ export class YouTubeService {
   }
 
   /**
-   * Initiates a YouTube Resumable Upload session (YouTube Data API v3)
+   * Initiates a YouTube Resumable Upload session (YouTube Data API v3).
+   *
+   * Official Quota Model:
+   * - Video uploads (`videos.insert`) consume from a dedicated daily upload bucket (default 100 uploads/day, 1 unit per upload).
+   * - Other API methods (`channels.list`, `videos.list`, etc.) consume from a separate 10,000-unit daily query pool.
+   * - The legacy 1,600-unit upload calculation is deprecated and not applicable.
    */
   static async initiateResumableUpload(
     metadata: YouTubeUploadMetadata,

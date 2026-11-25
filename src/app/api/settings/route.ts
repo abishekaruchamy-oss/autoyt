@@ -2,6 +2,8 @@ import { NextRequest, NextResponse } from 'next/server';
 import { requireAdminApi } from '@/lib/auth';
 import { NO_STORE_HEADERS, sanitizeErrorMessage } from '@/lib/security';
 import { Repository } from '@/server/db/repository';
+import { getValidDriveAccessToken } from '@/server/services/googleAuthService';
+import { GoogleDriveService } from '@/server/services/googleDriveService';
 import { AutomationSettings, IntegrationName, IntegrationData } from '@/types';
 
 interface SettingsPayload {
@@ -20,6 +22,19 @@ export async function GET(request: NextRequest) {
       Repository.getAccounts(),
       Repository.evaluateExecutionReadiness(),
     ]);
+
+    if (integrations.google_drive.connected) {
+      try {
+        const driveToken = await getValidDriveAccessToken();
+        const quota = await GoogleDriveService.getStorageQuota(driveToken);
+        if (quota.available && quota.usedBytes !== null && quota.totalBytes !== null && quota.totalBytes > 0) {
+          integrations.google_drive.quota_used_gb = Number((quota.usedBytes / (1024 * 1024 * 1024)).toFixed(2));
+          integrations.google_drive.quota_total_gb = Number((quota.totalBytes / (1024 * 1024 * 1024)).toFixed(2));
+        }
+      } catch {
+        // Fall back to stored integration values
+      }
+    }
 
     const isStaging =
       process.env.ENVIRONMENT === 'staging' ||

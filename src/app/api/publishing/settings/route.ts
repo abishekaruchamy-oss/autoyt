@@ -1,0 +1,142 @@
+import { NextRequest, NextResponse } from 'next/server';
+import { requireAdminApi } from '@/lib/auth';
+import { NO_STORE_HEADERS, sanitizeErrorMessage } from '@/lib/security';
+import { Repository } from '@/server/db/repository';
+import {
+  DriveShortsSchedulerService,
+  validatePublishingSchedule,
+  generatePublishingSlots,
+} from '@/server/queue/DriveShortsSchedulerService';
+import { DriveFifoQueueService } from '@/server/queue/DriveFifoQueueService';
+
+export const runtime = 'nodejs';
+export const dynamic = 'force-dynamic';
+
+export async function GET(request: NextRequest) {
+  const authError = requireAdminApi(request);
+  if (authError) return authError;
+
+  try {
+    const settings = await Repository.getPublishingScheduleSettings();
+    const schedulerStatus = await DriveShortsSchedulerService.getSchedulerStatus(Date.now());
+    const queueStats = await DriveFifoQueueService.getQueueStats();
+
+    // Summary counts for dashboard
+    const summary = {
+      scheduled_slots_count: settings.slots.length,
+      published_today: schedulerStatus.publishedToday,
+      daily_target: settings.daily_target,
+      weekly_target: settings.weekly_target,
+      pending_count: queueStats.pending,
+      processing_count: queueStats.processing,
+      failed_count: queueStats.failed,
+      total_in_queue: queueStats.total,
+      is_enabled: settings.is_enabled,
+      timezone: settings.timezone,
+      min_interval_hours: settings.min_interval_hours,
+      next_slot: schedulerStatus.nextSlotTime,
+      is_due: schedulerStatus.isDue,
+      due_reason: schedulerStatus.reason,
+      slots: schedulerStatus.slots,
+    };
+
+    return NextResponse.json(
+      {
+        success: true,
+        settings,
+        summary,
+        scheduler: schedulerStatus,
+      },
+      { headers: NO_STORE_HEADERS }
+    );
+  } catch (error) {
+    return NextResponse.json(
+      { success: false, error: sanitizeErrorMessage(error, 'Failed to fetch publishing settings.') },
+      { status: 500, headers: NO_STORE_HEADERS }
+    );
+  }
+}
+
+export async function POST(request: NextRequest) {
+  const authError = requireAdminApi(request);
+  if (authError) return authError;
+
+  try {
+    const body = (await request.json()) as Record<string, any>;
+    const current = await Repository.getPublishingScheduleSettings();
+
+    let dailyTarget = current.daily_target;
+    if (typeof body.daily_target === 'number') {
+      if (body.daily_target < 1 || body.daily_target > 100) {
+        return NextResponse.json(
+          { success: false, error: 'Daily publishing target must be between 1 and 100.' },
+          { status: 400, headers: NO_STORE_HEADERS }
+        );
+      }
+      dailyTarget = Math.round(body.daily_target);
+    }
+
+    const minInterval =
+      typeof body.min_interval_hours === 'number' && body.min_interval_hours >= 0
+        ? body.min_interval_hours
+        : current.min_interval_hours;
+
+    let slots = current.slots;
+    if (Array.isArray(body.slots) && body.slots.length > 0) {
+      slots = body.slots;
+    } else if (body.auto_generate_slots || body.daily_target !== undefined) {
+      slots = generatePublishingSlots(dailyTarget, 8, minInterval);
+    }
+
+    // Validate slots
+    const validation = validatePublishingSchedule(slots, minInterval);
+    if (!validation.valid) {
+      return NextResponse.json(
+        { success: false, error: validation.error },
+        { status: 400, headers: NO_STORE_HEADERS }
+      );
+    }
+
+    const weeklyTarget =
+      typeof body.weekly_target === 'number' && body.weekly_target > 0
+        ? body.weekly_target
+        : dailyTarget * 7;
+
+    const timezone =
+      typeof body.timezone === 'string' && body.timezone.trim()
+        ? body.timezone.trim()
+        : current.timezone;
+
+    const isEnabled =
+      typeof body.is_enabled === 'boolean' ? body.is_enabled : current.is_enabled;
+
+    const updated = await Repository.updatePublishingScheduleSettings({
+      is_enabled: isEnabled,
+      daily_target: dailyTarget,
+      timezone,
+      slots,
+      min_interval_hours: minInterval,
+      weekly_target: weeklyTarget,
+      apply_to_historical:
+        typeof body.apply_to_historical === 'boolean'
+          ? body.apply_to_historical
+          : current.apply_to_historical,
+      apply_to_new:
+        typeof body.apply_to_new === 'boolean' ? body.apply_to_new : current.apply_to_new,
+    });
+
+    return NextResponse.json(
+      {
+        success: true,
+        message: `Publishing settings saved successfully. Daily target: ${updated.daily_target} Shorts (${updated.slots.join(', ')} ${updated.timezone}).`,
+        settings: updated,
+      },
+      { headers: NO_STORE_HEADERS }
+    );
+  } catch (error) {
+    return NextResponse.json(
+      { success: false, error: sanitizeErrorMessage(error, 'Failed to update publishing settings.') },
+      { status: 500, headers: NO_STORE_HEADERS }
+    );
+  }
+}

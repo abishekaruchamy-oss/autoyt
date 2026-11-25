@@ -121,11 +121,13 @@ The submission engine enforces mandatory user confirmation of video ownership or
 
 ---
 
-## 6. YouTube Shorts Publishing & Upload Quota Bucket
+## 6. YouTube Shorts Publishing & Upload Quota Architecture
 
-- **Upload Quota Architecture**:
-  - YouTube Data API v3 enforces a dedicated daily video upload bucket (default: **~100 uploads/day**), distinct from the general 10,000 project quota units.
-  - AutoShorts enforces a configurable daily safety ceiling (default: **5 uploads/day**). This prevents channel spam flags and rate limits.
+- **Official Quota Model**:
+  - **Video Uploads (`videos.insert`)**: Handled under a **dedicated daily upload bucket** (default ceiling: **100 uploads/day**), costing **1 upload unit per call**.
+  - **General API Queries (`channels.list`, `videos.list`, etc.)**: Deducted from a **separate 10,000-unit daily quota pool**.
+  - **Deprecated Quota Metric**: The legacy calculation that assumed 1,600 units per upload from the 10,000-unit query pool is outdated and is not used.
+  - **Application Safety Ceiling**: AutoShorts enforces an automated daily publishing ceiling (default: **5 uploads/day**). This preserves organic channel pacing, prevents channel spam flags, and stays well within the 100 uploads/day bucket while consuming minimal units from the general query pool.
 - **Title Derivation**: First non-empty caption line, trimmed to 85 characters max, appending `#shorts`.
 - **Description & Attribution**: Entire caption preserved + `Original source: Instagram @<username>\nPublished automatically via AutoShorts`.
 - **Visibility**: Supports `public`, `unlisted`, and `private` (default for testing).

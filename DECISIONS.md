@@ -34,10 +34,10 @@
 - **Decision**: Use the Google Resumable Upload protocol (`uploadType=resumable`) with 5MB chunks (`5 * 1024 * 1024` bytes) using Web standard streams (`ReadableStream.getReader()`).
 - **Consequences**: Peak memory consumption never exceeds ~10MB regardless of video size. Large videos transfer smoothly across Google Drive and YouTube.
 
-## ADR-008: Safe Daily Quota Ceiling (5 uploads/day) for YouTube Data API v3
-- **Context**: YouTube Data API v3 grants 10,000 units/day per Google Cloud project. Each video insertion costs 1,600 units. Publishing 7 videos in one day exhausts the quota completely, failing all subsequent API calls until midnight PST.
-- **Decision**: Enforce an automated daily ceiling of `max_uploads_per_day = 5` (~8,000 units), preserving 2,000 units for channel checks, status queries, and metadata validation.
-- **Consequences**: Protects against unexpected quota lockouts on the free tier.
+## ADR-008: Safe Daily Publishing Ceiling (5 uploads/day) & YouTube Quota Model
+- **Context**: Under the official YouTube Data API v3 quota model, video uploads (`videos.insert`) operate under a dedicated daily upload bucket (default limit of 100 uploads/day, 1 unit per call), completely separate from the general 10,000-unit daily pool used by metadata queries (`channels.list`, `videos.list`, etc.). The legacy calculation assuming 1,600 units per upload from the query pool is outdated and deprecated.
+- **Decision**: Enforce an automated daily publishing ceiling of `max_uploads_per_day = 5` Shorts/day. This ensures healthy organic channel pacing well within the 100 uploads/day bucket, and leaves the general 10,000-unit daily query pool available for channel health checks, privacy verification read-backs, and pipeline status polling.
+- **Consequences**: Protects against channel spam flags, platform rate limits, and quota exhaustion across both the dedicated upload bucket and the general query pool.
 
 ## ADR-009: Decoupling from `googleapis` SDK in favor of Native Web Fetch
 - **Context**: The official `googleapis` npm package is over 50MB and relies on Node.js-specific modules (`http`, `https`, `stream`) that fail or bloat Cloudflare Workers / Edge bundles.

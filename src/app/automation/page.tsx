@@ -3,6 +3,7 @@
 import React, { useEffect, useState, useCallback } from 'react';
 import { AutomationSettings, InstagramAccount, ExecutionReadiness } from '@/types';
 import { AutomationSettingsForm } from '@/components/automation/AutomationSettingsForm';
+import { PublishingSchedulePanel } from '@/components/automation/PublishingSchedulePanel';
 import { WorkflowEndpointsCard } from '@/components/automation/WorkflowEndpointsCard';
 import { fetchJsonWithTimeout } from '@/lib/apiClient';
 import {
@@ -101,6 +102,9 @@ export default function AutomationPage() {
           message={`Live upload execution readiness is blocked: ${readiness.blocking_reasons.join(' ')}`}
         />
       )}
+
+      {/* Configurable Publishing Schedule Panel */}
+      <PublishingSchedulePanel />
 
       {/* Settings Form */}
       <AutomationSettingsForm

@@ -250,4 +250,11 @@ export class DriveFifoQueueService {
 
     return stats;
   }
+
+  /**
+   * Resets failed drive queue items back to PENDING.
+   */
+  static async retryFailedItem(driveFileId?: string): Promise<{ success: boolean; message: string; retriedCount: number }> {
+    return await Repository.retryFailedDriveQueueItem(driveFileId);
+  }
 }

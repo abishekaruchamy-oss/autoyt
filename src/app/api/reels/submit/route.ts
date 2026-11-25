@@ -70,10 +70,23 @@ export async function POST(request: NextRequest) {
       sandbox: Boolean(sandbox),
     });
 
+    const isDuplicate = Boolean(job.youtube_video_id && job.status === 'COMPLETED' && job.id.startsWith('dup_'));
+    const isPaused = job.status === 'MEDIA_AVAILABLE' && Boolean(job.error_details?.includes('Publishing schedule is currently paused'));
+    const message = isDuplicate
+      ? `Reel #${extraction.shortcode} was already published to YouTube (Video ID: ${job.youtube_video_id}). Duplicate upload prevented.`
+      : isPaused
+      ? `Reel #${extraction.shortcode} received and media verified. Publishing schedule is currently paused (is_enabled = 0). Held in MEDIA_AVAILABLE without publishing.`
+      : `Reel #${extraction.shortcode} submitted successfully. Current state: ${job.status}`;
+
     return NextResponse.json(
       {
         success: true,
-        message: `Reel #${extraction.shortcode} submitted successfully. Current state: ${job.status}`,
+        duplicate: isDuplicate,
+        paused: isPaused,
+        status: isDuplicate ? 'DUPLICATE_ALREADY_PUBLISHED' : job.status,
+        message,
+        youtube_video_id: job.youtube_video_id,
+        youtube_video_url: job.youtube_video_url,
         job: sanitizeUploadJobForApi(job),
       },
       { headers: NO_STORE_HEADERS }

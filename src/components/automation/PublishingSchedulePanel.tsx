@@ -1,0 +1,512 @@
+'use client';
+
+import React, { useState, useEffect } from 'react';
+import {
+  Clock,
+  Calendar,
+  Play,
+  Pause,
+  RotateCw,
+  CheckCircle2,
+  AlertTriangle,
+  Sparkles,
+  Sliders,
+  Globe,
+  RefreshCw,
+  ShieldAlert,
+} from 'lucide-react';
+import { PublishingScheduleSettings } from '@/types';
+import { authFetch } from '@/lib/clientAuthFetch';
+
+interface PublishingSummary {
+  scheduled_slots_count: number;
+  published_today: number;
+  daily_target: number;
+  weekly_target: number;
+  pending_count: number;
+  processing_count: number;
+  failed_count: number;
+  total_in_queue: number;
+  is_enabled: boolean;
+  timezone: string;
+  min_interval_hours: number;
+  next_slot: string | null;
+  is_due: boolean;
+  due_reason: string;
+  slots: { slot: string; status: 'PUBLISHED' | 'PENDING' | 'WAITING' | 'OVERDUE' }[];
+}
+
+const COMMON_TIMEZONES = [
+  { value: 'Asia/Kolkata', label: 'Asia/Kolkata (IST, UTC+5:30) — Default' },
+  { value: 'UTC', label: 'UTC (Coordinated Universal Time)' },
+  { value: 'America/New_York', label: 'America/New_York (EST/EDT)' },
+  { value: 'America/Los_Angeles', label: 'America/Los_Angeles (PST/PDT)' },
+  { value: 'Europe/London', label: 'Europe/London (GMT/BST)' },
+  { value: 'Asia/Dubai', label: 'Asia/Dubai (GST, UTC+4)' },
+  { value: 'Asia/Singapore', label: 'Asia/Singapore (SGT, UTC+8)' },
+];
+
+export function PublishingSchedulePanel() {
+  const [settings, setSettings] = useState<PublishingScheduleSettings | null>(null);
+  const [summary, setSummary] = useState<PublishingSummary | null>(null);
+  const [loading, setLoading] = useState(true);
+  const [saving, setSaving] = useState(false);
+  const [togglingPause, setTogglingPause] = useState(false);
+  const [retrying, setRetrying] = useState(false);
+  const [feedback, setFeedback] = useState<{ type: 'success' | 'error'; message: string } | null>(
+    null
+  );
+
+  // Form state
+  const [dailyTarget, setDailyTarget] = useState(5);
+  const [timezone, setTimezone] = useState('Asia/Kolkata');
+  const [minInterval, setMinInterval] = useState(3.0);
+  const [slots, setSlots] = useState<string[]>([
+    '08:00',
+    '11:00',
+    '14:00',
+    '17:00',
+    '20:00',
+  ]);
+
+  const loadData = async () => {
+    try {
+      setLoading(true);
+      const res = await authFetch('/api/publishing/settings');
+      const data = (await res.json()) as any;
+      if (data.success && data.settings) {
+        setSettings(data.settings);
+        setSummary(data.summary);
+        setDailyTarget(data.settings.daily_target);
+        setTimezone(data.settings.timezone);
+        setMinInterval(data.settings.min_interval_hours);
+        setSlots(data.settings.slots);
+      }
+    } catch (err: any) {
+      console.error('Failed to load publishing settings:', err);
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  useEffect(() => {
+    loadData();
+  }, []);
+
+  const handleAutoGenerateSlots = () => {
+    if (dailyTarget === 1) {
+      setSlots(['12:00']);
+      return;
+    }
+    if (dailyTarget === 2) {
+      setSlots(['12:00', '18:30']);
+      return;
+    }
+    if (dailyTarget === 5) {
+      setSlots(['08:00', '11:00', '14:00', '17:00', '20:00']);
+      return;
+    }
+    const startMin = 8 * 60; // 08:00
+    const endMin = 20 * 60; // 20:00
+    const step = Math.floor((endMin - startMin) / (dailyTarget - 1));
+    const newSlots: string[] = [];
+    for (let i = 0; i < dailyTarget; i++) {
+      const totalMin = startMin + i * step;
+      const h = Math.floor(totalMin / 60);
+      const m = totalMin % 60;
+      newSlots.push(`${String(h).padStart(2, '0')}:${String(m).padStart(2, '0')}`);
+    }
+    setSlots(newSlots);
+  };
+
+  const handleSlotChange = (index: number, value: string) => {
+    const updated = [...slots];
+    updated[index] = value;
+    setSlots(updated);
+  };
+
+  const handleAddSlot = () => {
+    if (slots.length >= 24) return;
+    const last = slots[slots.length - 1] || '12:00';
+    const [h, m] = last.split(':').map(Number);
+    const nextH = (h + 3) % 24;
+    setSlots([...slots, `${String(nextH).padStart(2, '0')}:${String(m).padStart(2, '0')}`]);
+    setDailyTarget(slots.length + 1);
+  };
+
+  const handleRemoveSlot = (index: number) => {
+    if (slots.length <= 1) return;
+    const updated = slots.filter((_, i) => i !== index);
+    setSlots(updated);
+    setDailyTarget(updated.length);
+  };
+
+  const handleSave = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setSaving(true);
+    setFeedback(null);
+    try {
+      const res = await authFetch('/api/publishing/settings', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          daily_target: Number(dailyTarget),
+          timezone,
+          min_interval_hours: Number(minInterval),
+          slots,
+          weekly_target: Number(dailyTarget) * 7,
+        }),
+      });
+      const data = (await res.json()) as any;
+      if (data.success) {
+        setFeedback({ type: 'success', message: data.message });
+        await loadData();
+      } else {
+        setFeedback({ type: 'error', message: data.error || 'Failed to save settings.' });
+      }
+    } catch (err: any) {
+      setFeedback({ type: 'error', message: err.message || 'Error saving settings.' });
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const handleTogglePause = async () => {
+    if (!settings) return;
+    setTogglingPause(true);
+    setFeedback(null);
+    const endpoint = settings.is_enabled ? '/api/publishing/pause' : '/api/publishing/resume';
+    try {
+      const res = await authFetch(endpoint, { method: 'POST' });
+      const data = (await res.json()) as any;
+      if (data.success) {
+        setFeedback({ type: 'success', message: data.message });
+        await loadData();
+      } else {
+        setFeedback({ type: 'error', message: data.error || 'Failed to update schedule status.' });
+      }
+    } catch (err: any) {
+      setFeedback({ type: 'error', message: err.message || 'Error updating schedule status.' });
+    } finally {
+      setTogglingPause(false);
+    }
+  };
+
+  const handleRetryFailed = async () => {
+    setRetrying(true);
+    setFeedback(null);
+    try {
+      const res = await authFetch('/api/publishing/retry', { method: 'POST' });
+      const data = (await res.json()) as any;
+      if (data.success) {
+        setFeedback({ type: 'success', message: data.message });
+        await loadData();
+      } else {
+        setFeedback({ type: 'error', message: data.error || 'No failed items to retry.' });
+      }
+    } catch (err: any) {
+      setFeedback({ type: 'error', message: err.message || 'Retry request failed.' });
+    } finally {
+      setRetrying(false);
+    }
+  };
+
+  if (loading) {
+    return (
+      <div className="bg-zinc-900/50 border border-zinc-800 rounded-2xl p-6 flex items-center justify-center min-h-[220px]">
+        <div className="flex items-center gap-2.5 text-zinc-400 text-sm">
+          <RefreshCw className="w-4 h-4 animate-spin text-rose-500" />
+          <span>Loading Publishing Schedule...</span>
+        </div>
+      </div>
+    );
+  }
+
+  const isPaused = settings && !settings.is_enabled;
+
+  return (
+    <div className="bg-zinc-900/50 border border-zinc-800 rounded-2xl p-6 shadow-xl space-y-6">
+      {/* Header with Title & Pause/Resume Status */}
+      <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4 pb-4 border-b border-zinc-800">
+        <div>
+          <div className="flex items-center gap-2.5">
+            <div className="p-2 bg-rose-500/10 text-rose-400 rounded-xl">
+              <Clock className="w-5 h-5" />
+            </div>
+            <div>
+              <h3 className="text-base font-bold text-white">Publishing Schedule & Quota</h3>
+              <p className="text-xs text-zinc-400">
+                Configure daily publishing limits, custom slots, and automated pacing.
+              </p>
+            </div>
+          </div>
+        </div>
+
+        <div className="flex items-center gap-3">
+          <span
+            className={`px-3 py-1 rounded-full text-xs font-semibold flex items-center gap-1.5 border ${
+              isPaused
+                ? 'bg-amber-500/10 border-amber-500/30 text-amber-400'
+                : 'bg-emerald-500/10 border-emerald-500/30 text-emerald-400'
+            }`}
+          >
+            <span
+              className={`w-2 h-2 rounded-full ${
+                isPaused ? 'bg-amber-400 animate-pulse' : 'bg-emerald-400 animate-ping'
+              }`}
+            />
+            {isPaused ? 'PAUSED' : 'ACTIVE SCHEDULE'}
+          </span>
+
+          <button
+            type="button"
+            onClick={handleTogglePause}
+            disabled={togglingPause}
+            className={`px-3 py-1.5 rounded-xl text-xs font-semibold transition flex items-center gap-1.5 border ${
+              isPaused
+                ? 'bg-emerald-600 hover:bg-emerald-500 text-white border-emerald-500'
+                : 'bg-zinc-800 hover:bg-zinc-700 text-zinc-200 border-zinc-700'
+            }`}
+          >
+            {isPaused ? (
+              <>
+                <Play className="w-3.5 h-3.5 fill-current" /> Resume
+              </>
+            ) : (
+              <>
+                <Pause className="w-3.5 h-3.5 fill-current" /> Pause
+              </>
+            )}
+          </button>
+        </div>
+      </div>
+
+      {/* Live Pipeline Telemetry Cards */}
+      {summary && (
+        <div className="grid grid-cols-2 sm:grid-cols-5 gap-3">
+          <div className="bg-zinc-950/70 border border-zinc-800/80 rounded-xl p-3">
+            <span className="text-[11px] text-zinc-400 block font-medium">Daily Target</span>
+            <div className="text-lg font-bold text-white mt-1">
+              {summary.daily_target}{' '}
+              <span className="text-xs font-normal text-zinc-400">Shorts</span>
+            </div>
+            <span className="text-[10px] text-zinc-500 mt-0.5 block">
+              {summary.weekly_target} / week
+            </span>
+          </div>
+
+          <div className="bg-zinc-950/70 border border-zinc-800/80 rounded-xl p-3">
+            <span className="text-[11px] text-zinc-400 block font-medium">Published Today</span>
+            <div className="text-lg font-bold text-emerald-400 mt-1">
+              {summary.published_today}{' '}
+              <span className="text-xs font-normal text-zinc-400">/ {summary.daily_target}</span>
+            </div>
+            <span className="text-[10px] text-zinc-500 mt-0.5 block">
+              {summary.daily_target - summary.published_today} slots remaining
+            </span>
+          </div>
+
+          <div className="bg-zinc-950/70 border border-zinc-800/80 rounded-xl p-3">
+            <span className="text-[11px] text-zinc-400 block font-medium">Pending Queue</span>
+            <div className="text-lg font-bold text-cyan-400 mt-1">{summary.pending_count}</div>
+            <span className="text-[10px] text-zinc-500 mt-0.5 block">Archived in Drive</span>
+          </div>
+
+          <div className="bg-zinc-950/70 border border-zinc-800/80 rounded-xl p-3">
+            <span className="text-[11px] text-zinc-400 block font-medium">Processing</span>
+            <div className="text-lg font-bold text-purple-400 mt-1">{summary.processing_count}</div>
+            <span className="text-[10px] text-zinc-500 mt-0.5 block">Active lease</span>
+          </div>
+
+          <div className="bg-zinc-950/70 border border-zinc-800/80 rounded-xl p-3">
+            <div className="flex items-center justify-between">
+              <span className="text-[11px] text-zinc-400 block font-medium">Failed</span>
+              {summary.failed_count > 0 && (
+                <button
+                  type="button"
+                  onClick={handleRetryFailed}
+                  disabled={retrying}
+                  className="text-[10px] text-rose-400 hover:text-rose-300 underline font-semibold"
+                >
+                  {retrying ? 'Retrying...' : 'Retry'}
+                </button>
+              )}
+            </div>
+            <div
+              className={`text-lg font-bold mt-1 ${
+                summary.failed_count > 0 ? 'text-rose-400' : 'text-zinc-400'
+              }`}
+            >
+              {summary.failed_count}
+            </div>
+            <span className="text-[10px] text-zinc-500 mt-0.5 block">Safe retry supported</span>
+          </div>
+        </div>
+      )}
+
+      {/* Feedback Banner */}
+      {feedback && (
+        <div
+          className={`p-3.5 rounded-xl text-xs flex items-center gap-2.5 border ${
+            feedback.type === 'success'
+              ? 'bg-emerald-500/10 border-emerald-500/30 text-emerald-300'
+              : 'bg-rose-500/10 border-rose-500/30 text-rose-300'
+          }`}
+        >
+          {feedback.type === 'success' ? (
+            <CheckCircle2 className="w-4 h-4 flex-shrink-0 text-emerald-400" />
+          ) : (
+            <AlertTriangle className="w-4 h-4 flex-shrink-0 text-rose-400" />
+          )}
+          <span>{feedback.message}</span>
+        </div>
+      )}
+
+      {/* Main Form */}
+      <form onSubmit={handleSave} className="space-y-5">
+        <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
+          {/* Daily Target */}
+          <div className="space-y-1.5">
+            <label className="text-xs font-semibold text-zinc-300 flex items-center gap-1.5">
+              <Sliders className="w-3.5 h-3.5 text-rose-400" /> Daily Target (Shorts/day)
+            </label>
+            <input
+              type="number"
+              min={1}
+              max={100}
+              value={dailyTarget}
+              onChange={(e) => {
+                const val = parseInt(e.target.value, 10) || 1;
+                setDailyTarget(val);
+              }}
+              className="w-full bg-zinc-950 border border-zinc-700 rounded-xl px-3.5 py-2.5 text-sm text-white focus:outline-none focus:ring-2 focus:ring-rose-500/40"
+              required
+            />
+            <span className="text-[11px] text-zinc-500 block">
+              Default: 2 Shorts/day (Weekly: {dailyTarget * 7} Shorts).
+            </span>
+          </div>
+
+          {/* Timezone */}
+          <div className="space-y-1.5">
+            <label className="text-xs font-semibold text-zinc-300 flex items-center gap-1.5">
+              <Globe className="w-3.5 h-3.5 text-blue-400" /> Target Timezone
+            </label>
+            <select
+              value={timezone}
+              onChange={(e) => setTimezone(e.target.value)}
+              className="w-full bg-zinc-950 border border-zinc-700 rounded-xl px-3 py-2.5 text-sm text-white focus:outline-none focus:ring-2 focus:ring-rose-500/40"
+            >
+              {COMMON_TIMEZONES.map((tz) => (
+                <option key={tz.value} value={tz.value}>
+                  {tz.label}
+                </option>
+              ))}
+            </select>
+            <span className="text-[11px] text-zinc-500 block">
+              Boundary resets at 00:00 in selected timezone.
+            </span>
+          </div>
+
+          {/* Min Interval */}
+          <div className="space-y-1.5">
+            <label className="text-xs font-semibold text-zinc-300 flex items-center gap-1.5">
+              <Clock className="w-3.5 h-3.5 text-purple-400" /> Minimum Interval (Hours)
+            </label>
+            <input
+              type="number"
+              min={0}
+              max={24}
+              step={0.5}
+              value={minInterval}
+              onChange={(e) => setMinInterval(parseFloat(e.target.value) || 0)}
+              className="w-full bg-zinc-950 border border-zinc-700 rounded-xl px-3.5 py-2.5 text-sm text-white focus:outline-none focus:ring-2 focus:ring-rose-500/40"
+              required
+            />
+            <span className="text-[11px] text-zinc-500 block">
+              Default: 6.0 hours between consecutive uploads.
+            </span>
+          </div>
+        </div>
+
+        {/* Dynamic Slot Times Editor */}
+        <div className="space-y-3 pt-2">
+          <div className="flex items-center justify-between">
+            <label className="text-xs font-semibold text-zinc-300 flex items-center gap-1.5">
+              <Calendar className="w-3.5 h-3.5 text-emerald-400" /> Configured Publishing Slots (
+              {slots.length})
+            </label>
+            <div className="flex items-center gap-2">
+              <button
+                type="button"
+                onClick={handleAutoGenerateSlots}
+                className="text-xs font-semibold px-2.5 py-1 rounded-lg bg-zinc-800 hover:bg-zinc-700 text-zinc-200 border border-zinc-700 transition flex items-center gap-1"
+              >
+                <Sparkles className="w-3.5 h-3.5 text-amber-400" /> Auto-Distribute
+              </button>
+              <button
+                type="button"
+                onClick={handleAddSlot}
+                className="text-xs font-semibold px-2.5 py-1 rounded-lg bg-zinc-800 hover:bg-zinc-700 text-zinc-200 border border-zinc-700 transition"
+              >
+                + Add Slot
+              </button>
+            </div>
+          </div>
+
+          <div className="grid grid-cols-2 sm:grid-cols-4 md:grid-cols-6 gap-2.5">
+            {slots.map((slot, index) => (
+              <div
+                key={index}
+                className="bg-zinc-950/80 border border-zinc-800 rounded-xl p-2.5 flex items-center justify-between gap-1.5"
+              >
+                <div className="flex-1">
+                  <span className="text-[10px] text-zinc-500 block font-mono">
+                    Slot {index + 1}
+                  </span>
+                  <input
+                    type="time"
+                    value={slot}
+                    onChange={(e) => handleSlotChange(index, e.target.value)}
+                    className="w-full bg-transparent text-sm text-white font-mono focus:outline-none"
+                    required
+                  />
+                </div>
+                {slots.length > 1 && (
+                  <button
+                    type="button"
+                    onClick={() => handleRemoveSlot(index)}
+                    className="text-zinc-500 hover:text-rose-400 text-xs px-1"
+                    title="Remove slot"
+                  >
+                    ×
+                  </button>
+                )}
+              </div>
+            ))}
+          </div>
+        </div>
+
+        {/* Submit Button */}
+        <div className="flex items-center justify-between pt-3 border-t border-zinc-800/80">
+          <span className="text-xs text-zinc-500">
+            Changes persist durably to Cloudflare D1 across worker restarts.
+          </span>
+          <button
+            type="submit"
+            disabled={saving}
+            className="px-5 py-2.5 rounded-xl text-sm font-semibold bg-rose-600 hover:bg-rose-500 text-white transition shadow-lg disabled:opacity-60 flex items-center gap-2"
+          >
+            {saving ? (
+              <>
+                <RefreshCw className="w-4 h-4 animate-spin" /> Saving...
+              </>
+            ) : (
+              <>Save Publishing Settings</>
+            )}
+          </button>
+        </div>
+      </form>
+    </div>
+  );
+}

@@ -38,6 +38,7 @@ import {
   stripCreatorAttribution,
   validateAndSanitizeYouTubeMetadata,
 } from '../metadata/TopicMetadataService';
+import { GlobalDuplicatePreventionService } from './globalDuplicatePreventionService';
 
 function cleanCaptionText(rawCaption: string | undefined, shortcode: string): string {
   const stripped = stripCreatorAttribution(rawCaption || '');
@@ -487,6 +488,19 @@ export class PipelineService {
       return job;
     }
 
+    // Server-Side Strict Publishing Schedule Pause Enforcement on Retry
+    const schedule = await Repository.getPublishingScheduleSettings();
+    if (!schedule.is_enabled) {
+      await Repository.updateUploadJob(jobId, {
+        status: 'MEDIA_AVAILABLE',
+        error_details:
+          'Publishing schedule is currently paused (is_enabled = 0). Retry deferred without publishing.',
+      });
+      throw new Error(
+        'Publishing schedule is currently paused (is_enabled = 0). Retry operation deferred to prevent unintended live publication.'
+      );
+    }
+
     const [driveToken, youtubeToken] = await Promise.all([
       getValidDriveAccessToken(),
       getValidYouTubeAccessToken(),
@@ -850,7 +864,39 @@ export class PipelineService {
 
     const { shortcode, canonicalUrl } = extraction;
 
-    // 3. Deduplication Check
+    // 3. Global Deduplication Check across upload_registry, master_reels, and upload_jobs
+    const globalDup = await GlobalDuplicatePreventionService.checkGlobalDuplicate(shortcode);
+    if (globalDup.isDuplicate) {
+      if (globalDup.status === 'DUPLICATE_ALREADY_PUBLISHED' && globalDup.youtubeVideoId) {
+        const existingJob = await Repository.getUploadJobByShortcode(shortcode);
+        if (existingJob) return existingJob;
+
+        // Return synthesized completed job to block re-download, Drive upload, and YouTube upload
+        return {
+          id: `dup_${shortcode}`,
+          reel_id: `reel_${shortcode}`,
+          shortcode,
+          account_username: 'creator',
+          original_reel_url: canonicalUrl,
+          caption: payload.captionOverride || `Reel #${shortcode}`,
+          status: 'COMPLETED',
+          target_platform: 'YOUTUBE_SHORTS',
+          youtube_video_id: globalDup.youtubeVideoId,
+          youtube_video_url: globalDup.youtubeVideoUrl || `https://youtube.com/shorts/${globalDup.youtubeVideoId}`,
+          youtube_privacy_status: 'private',
+          drive_file_id: globalDup.driveFileId || null,
+          created_at: new Date().toISOString(),
+          updated_at: new Date().toISOString(),
+          completed_at: new Date().toISOString(),
+        } as unknown as UploadJob;
+      }
+
+      if (globalDup.status === 'EXISTING_JOB_IN_PROGRESS') {
+        const activeJob = await Repository.getUploadJobByShortcode(shortcode);
+        if (activeJob) return activeJob;
+      }
+    }
+
     const existing = await Repository.getUploadJobByShortcode(shortcode);
 
     if (existing) {
@@ -1096,10 +1142,33 @@ export class PipelineService {
 
     // 8. Cloud-to-Cloud Streaming Transfer Pipeline (Zero Local SSD Disk Consumption)
     const automation = await Repository.getAutomationSettings();
-    const visibility = payload.visibility || automation.default_visibility || 'public';
+    const isStagingEnv =
+      process.env.ENVIRONMENT === 'staging' ||
+      process.env.PASSIVE_STAGING_MODE === 'true';
+
+    // In staging, hard-enforce 'private' regardless of any payload or setting to guarantee zero public publishing
+    const visibility = isStagingEnv
+      ? 'private'
+      : (payload.visibility || automation.default_visibility || 'public');
     const folderName = automation.drive_folder_name || 'Instagram Reels Backup';
 
     if (!options?.sandbox) {
+      // 8a. Server-Side Strict Publishing Schedule Pause Enforcement
+      const schedule = await Repository.getPublishingScheduleSettings();
+      if (!schedule.is_enabled) {
+        const pausedJob = await Repository.updateUploadJob(job.id, {
+          status: 'MEDIA_AVAILABLE',
+          error_details:
+            'Publishing schedule is currently paused (is_enabled = 0). Reel media resolved and safely stored as MEDIA_AVAILABLE without publishing.',
+        });
+        await Repository.logActivity(
+          'PIPELINE_PAUSED',
+          `Publishing schedule is paused (is_enabled = 0). Reel #${shortcode} safely held in MEDIA_AVAILABLE without YouTube upload.`,
+          resolvedUsername
+        );
+        return pausedJob!;
+      }
+
       const todayUploads = await Repository.getTodayCompletedUploadsCount();
       if (todayUploads >= automation.max_uploads_per_day) {
         const cappedJob = await Repository.updateUploadJob(job.id, {
@@ -1210,8 +1279,8 @@ export class PipelineService {
 
       // Step C: Verify YouTube publication & explicit PUBLIC privacyStatus
       await Repository.updateUploadJob(job.id, { status: 'VERIFYING_YOUTUBE_PUBLICATION' });
-      let verifiedPrivacy = visibility;
-      if (!options?.sandbox) {
+      let verifiedPrivacy = isStagingEnv ? 'private' : (ytResult.privacyStatus || visibility);
+      if (!options?.sandbox && !isStagingEnv) {
         try {
           const ytDetails = await YouTubeService.getVideoDetails(ytResult.videoId, youtubeToken);
           if (ytDetails.privacyStatus) {
@@ -1246,6 +1315,15 @@ export class PipelineService {
       await Repository.recordReel(`reel_${shortcode}`, undefined, payload.reelUrl);
       ReelDeduplicationStore.recordReel(`reel_${shortcode}`);
 
+      // Record in Global Master Upload Registry
+      await GlobalDuplicatePreventionService.recordSuccessfulPublication({
+        shortcode,
+        youtubeVideoId: ytResult.videoId,
+        youtubeVideoUrl: ytResult.videoUrl,
+        driveFileId: driveResult.fileId,
+        jobId: job.id,
+      });
+
       await Repository.logActivity(
         'YOUTUBE_UPLOAD',
         `Published YouTube Short (${verifiedPrivacy}): "${ytResult.title}"`,
@@ -1265,6 +1343,10 @@ export class PipelineService {
         encrypted_youtube_upload_session_uri: enc,
         error_details: errMsg,
       });
+
+      if (status === 'AMBIGUOUS_UPLOAD') {
+        await GlobalDuplicatePreventionService.markReconciliationRequired(shortcode, errMsg, job.id);
+      }
 
       await Repository.logActivity(
         'UPLOAD_FAILED',
