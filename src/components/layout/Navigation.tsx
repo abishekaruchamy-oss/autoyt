@@ -18,13 +18,13 @@ import {
 } from 'lucide-react';
 
 const NAV_ITEMS = [
-  { label: 'Dashboard', href: '/', icon: LayoutDashboard },
-  { label: 'Submit Reel', href: '/submit-reel', icon: Film },
-  { label: 'Monitored Profiles', href: '/accounts', icon: Users },
-  { label: 'Old Videos Manager', href: '/old-videos', icon: Film },
-  { label: 'Automation', href: '/automation', icon: Cpu },
-  { label: 'Upload History', href: '/uploads', icon: History },
-  { label: 'Settings', href: '/settings', icon: Settings },
+  { label: 'Dashboard', shortLabel: 'Home', href: '/', icon: LayoutDashboard },
+  { label: 'Submit Reel', shortLabel: 'Submit', href: '/submit-reel', icon: Film },
+  { label: 'Monitored Profiles', shortLabel: 'Profiles', href: '/accounts', icon: Users },
+  { label: 'Old Videos Manager', shortLabel: 'Archive', href: '/old-videos', icon: Film },
+  { label: 'Automation', shortLabel: 'Schedule', href: '/automation', icon: Cpu },
+  { label: 'Upload History', shortLabel: 'Uploads', href: '/uploads', icon: History },
+  { label: 'Settings', shortLabel: 'Settings', href: '/settings', icon: Settings },
 ];
 
 export function Navigation() {
@@ -145,7 +145,7 @@ export function Navigation() {
       )}
 
       {/* Mobile Bottom Navigation Bar */}
-      <nav className="md:hidden fixed bottom-0 left-0 right-0 z-40 bg-zinc-950/95 border-t border-zinc-800 backdrop-blur flex justify-around py-2 px-1">
+      <nav className="md:hidden fixed bottom-0 left-0 right-0 z-40 bg-zinc-950/95 border-t border-zinc-800 backdrop-blur grid grid-cols-7 w-full py-1.5 px-1">
         {NAV_ITEMS.map((item) => {
           const Icon = item.icon;
           const isActive =
@@ -154,12 +154,12 @@ export function Navigation() {
             <Link
               key={item.href}
               href={item.href}
-              className={`flex flex-col items-center gap-1 py-1 px-2.5 rounded-lg text-[10px] font-medium transition-colors ${
+              className={`flex flex-col items-center justify-center gap-0.5 py-1 px-0.5 min-w-0 rounded-lg text-[10px] font-medium transition-colors ${
                 isActive ? 'text-rose-400' : 'text-zinc-400 hover:text-zinc-200'
               }`}
             >
-              <Icon className={`w-5 h-5 ${isActive ? 'text-rose-400' : 'text-zinc-400'}`} />
-              <span className="truncate max-w-[60px]">{item.label.split(' ')[0]}</span>
+              <Icon className={`w-4 h-4 shrink-0 ${isActive ? 'text-rose-400' : 'text-zinc-400'}`} />
+              <span className="truncate w-full text-center">{item.shortLabel}</span>
             </Link>
           );
         })}

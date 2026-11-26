@@ -29,7 +29,7 @@ CREATE TABLE IF NOT EXISTS automation_settings (
     last_successful_check TEXT,
     is_running INTEGER NOT NULL DEFAULT 0,
     lock_acquired_at TEXT,
-    max_uploads_per_day INTEGER NOT NULL DEFAULT 5,
+    max_uploads_per_day INTEGER NOT NULL DEFAULT 2,
     default_visibility TEXT NOT NULL DEFAULT 'public' CHECK (default_visibility IN ('public', 'unlisted', 'private')),
     drive_folder_id TEXT NOT NULL DEFAULT 'root',
     drive_folder_name TEXT NOT NULL DEFAULT 'Instagram Reels Backup',
@@ -628,7 +628,7 @@ CREATE TABLE IF NOT EXISTS video_ai_metadata (
 CREATE TABLE IF NOT EXISTS daily_publishing_quota (
     ist_date TEXT PRIMARY KEY,
     successful_uploads_count INTEGER NOT NULL DEFAULT 0,
-    max_limit INTEGER NOT NULL DEFAULT 5,
+    max_limit INTEGER NOT NULL DEFAULT 2,
     updated_at TEXT NOT NULL DEFAULT (datetime('now'))
 );
 
@@ -814,7 +814,7 @@ CREATE TABLE IF NOT EXISTS old_videos_publishing_settings (
     publishing_strategy TEXT NOT NULL DEFAULT 'OLDEST_FIRST' CHECK (publishing_strategy IN (
         'OLDEST_FIRST', 'NEWEST_FIRST', 'MIXED_RATIO'
     )),
-    max_historical_per_day INTEGER NOT NULL DEFAULT 3,
+    max_historical_per_day INTEGER NOT NULL DEFAULT 2,
     date_range_start TEXT,
     date_range_end TEXT,
     mix_ratio_historical INTEGER DEFAULT 1,
@@ -828,7 +828,7 @@ INSERT OR IGNORE INTO old_videos_publishing_settings (
     id, is_historical_publishing_enabled, is_historical_archiving_enabled,
     publishing_strategy, max_historical_per_day
 ) VALUES (
-    'default', 0, 1, 'OLDEST_FIRST', 3
+    'default', 0, 1, 'OLDEST_FIRST', 2
 );
 
 

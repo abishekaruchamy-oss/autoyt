@@ -382,7 +382,7 @@ export default function SubmitReelPage() {
                 required
               />
 
-              {extractedShortcode && (
+              {extractedShortcode ? (
                 <div className="flex items-center gap-2 pt-1 text-xs">
                   <span className="text-zinc-400">Detected Shortcode:</span>
                   <span className="px-2 py-0.5 rounded-md bg-zinc-800 font-mono text-rose-300 border border-zinc-700">
@@ -392,6 +392,12 @@ export default function SubmitReelPage() {
                     <CheckCircle2 className="w-3.5 h-3.5" /> Ready
                   </span>
                 </div>
+              ) : (
+                reelUrl.trim().length > 0 && (
+                  <p className="text-xs text-amber-400 pt-1">
+                    Unrecognized Instagram Reel URL. Expected e.g. https://www.instagram.com/reel/Df22NkrBxal/
+                  </p>
+                )
               )}
             </div>
 
@@ -433,7 +439,7 @@ export default function SubmitReelPage() {
 
             <button
               type="submit"
-              disabled={submitting || !extractedShortcode || !rightsActive}
+              disabled={submitting || !reelUrl.trim() || !rightsActive}
               className="w-full py-3 px-5 bg-gradient-to-r from-rose-600 to-pink-600 hover:from-rose-500 hover:to-pink-500 disabled:from-zinc-800 disabled:to-zinc-800 disabled:text-zinc-500 text-white font-semibold rounded-xl text-sm flex items-center justify-center gap-2 shadow-lg shadow-rose-900/20 transition-all"
             >
               {submitting ? (

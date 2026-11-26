@@ -35,6 +35,9 @@ interface SchedulerStatusData {
     slot: string;
     status: 'PUBLISHED' | 'PENDING' | 'WAITING' | 'OVERDUE';
   }[];
+  settings?: {
+    is_enabled?: boolean;
+  };
 }
 
 interface QueueItemWithAi extends DriveQueueItem {
@@ -295,10 +298,18 @@ export function DriveQueueOverview() {
               <span>{remainingSlots} slots remaining today</span>
               <span
                 className={`font-semibold ${
-                  publishedCount >= maxLimit ? 'text-amber-400' : 'text-emerald-400'
+                  scheduler?.reason === 'PAUSED' || scheduler?.settings?.is_enabled === false
+                    ? 'text-amber-400'
+                    : publishedCount >= maxLimit
+                    ? 'text-amber-400'
+                    : 'text-emerald-400'
                 }`}
               >
-                {publishedCount >= maxLimit ? 'Daily Cap Reached' : 'Active'}
+                {scheduler?.reason === 'PAUSED' || scheduler?.settings?.is_enabled === false
+                  ? 'Paused'
+                  : publishedCount >= maxLimit
+                  ? 'Daily Cap Reached'
+                  : 'Active'}
               </span>
             </div>
           </div>
