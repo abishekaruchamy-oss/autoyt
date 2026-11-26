@@ -387,7 +387,7 @@ export default function BackfillDashboardPage() {
           Submit Instagram Profile for Backfill
         </h2>
         <p className="text-sm text-gray-400 mb-6">
-          Enter an Instagram profile URL. AutoShorts will discover available public Reels, construct a historical inventory sorted newest to oldest, and upload five Reels per day to YouTube Shorts.
+          Enter an Instagram profile URL. AutoShorts will discover available public Reels, construct a historical inventory sorted newest to oldest, and publish Reels within your configured daily quota (approved default: 2 Shorts/day).
         </p>
 
         <form onSubmit={handleSubmitProfile} className="space-y-4">
