@@ -62,7 +62,7 @@ export async function POST(request: NextRequest) {
       directVideoUrl: directVideoUrl || undefined,
       driveFileId: driveFileId || undefined,
       captionOverride: captionOverride || undefined,
-      visibility: visibility || 'public',
+      visibility: visibility || undefined,
       confirmedRights: Boolean(confirmedRights || standingRightsActive),
     };
 

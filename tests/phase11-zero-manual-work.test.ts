@@ -336,11 +336,14 @@ async function runTests() {
       return new Response('Not found', { status: 404 });
     }) as typeof fetch;
 
-    const completed = await PipelineService.processSubmission({
-      reelUrl: 'https://www.instagram.com/reel/Df22NkrBxal/',
-      directVideoUrl: sampleMp4,
-      captionOverride: 'He Skydived Without A Parachute 😱 | Credit: @zackdfilms',
-    });
+    const completed = await PipelineService.processSubmission(
+      {
+        reelUrl: 'https://www.instagram.com/reel/Df22NkrBxal/',
+        directVideoUrl: sampleMp4,
+        captionOverride: 'He Skydived Without A Parachute 😱 | Credit: @zackdfilms',
+      },
+      { nowMs: Date.UTC(2027, 0, 15, 6, 35, 0) } // 2027-01-15 12:05 IST (isolated from mockData dates)
+    );
 
     assert.strictEqual(completed.status, 'COMPLETED', 'Job must reach COMPLETED');
     assert.strictEqual(completed.drive_file_id, 'drive_file_df22', 'Drive file ID must be persisted');

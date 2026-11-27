@@ -2,6 +2,7 @@ import { NextRequest, NextResponse } from 'next/server';
 import { requireAdminApi } from '@/lib/auth';
 import { NO_STORE_HEADERS, sanitizeErrorMessage } from '@/lib/security';
 import { InstagramBackfillService } from '@/server/backfill/InstagramBackfillService';
+import { GlobalPublishingGateService } from '@/server/services/globalPublishingGateService';
 
 export async function POST(request: NextRequest) {
   const authError = requireAdminApi(request);
@@ -29,8 +30,32 @@ export async function POST(request: NextRequest) {
       );
     }
 
+    const gate = await GlobalPublishingGateService.evaluatePublishGate({ source: 'BACKFILL' });
+    if (!gate.allowed) {
+      return NextResponse.json(
+        {
+          success: false,
+          error: gate.reason,
+          gate: {
+            code: gate.code,
+            dailyLimit: gate.dailyLimit,
+            publishedToday: gate.publishedToday,
+            weeklyLimit: gate.weeklyLimit,
+            publishedThisWeek: gate.publishedThisWeek,
+            nextSlotTime: gate.nextSlotTime,
+          },
+        },
+        { status: 409, headers: NO_STORE_HEADERS }
+      );
+    }
+
+    const effectiveMaxItems = Math.max(
+      1,
+      Math.min(typeof maxItems === 'number' ? maxItems : gate.dailyLimit, gate.dailyLimit)
+    );
+
     const result = await InstagramBackfillService.runDailyBatch(profileId, {
-      maxItems: typeof maxItems === 'number' ? maxItems : 5,
+      maxItems: effectiveMaxItems,
       allowRetryFailed: Boolean(allowRetryFailed),
     });
 

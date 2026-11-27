@@ -236,9 +236,9 @@ export class DriveShortsPipeline {
         };
       }
 
-      // 3. Determine Privacy Status (Enforce 'private' in staging, otherwise honor default_visibility)
+      // 3. Determine Privacy Status (Enforce 'private' in staging, otherwise honor default_visibility or fail-closed 'private')
       const automation = await Repository.getAutomationSettings();
-      const configuredVisibility = automation.default_visibility || 'public';
+      const configuredVisibility = automation.default_visibility || 'private';
       const isStaging =
         process.env.ENVIRONMENT === 'staging' ||
         process.env.PASSIVE_STAGING_MODE === 'true' ||

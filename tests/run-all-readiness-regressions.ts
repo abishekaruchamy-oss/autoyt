@@ -25,6 +25,7 @@ const suites = [
   'tests/readiness-gate-paused-mode.test.ts',
   'tests/rollback-sequence-verification.test.ts',
   'tests/final-production-gate-hardening.test.ts',
+  'tests/final-production-safety-remediation.test.ts',
 ];
 
 async function runCommand(file: string): Promise<{ file: string; code: number; stdout: string; stderr: string }> {

@@ -841,7 +841,9 @@ export type UploadRegistryAcquisitionSource =
   | 'HISTORICAL_BACKFILL'
   | 'MANUAL_SUBMISSION'
   | 'MANUAL_URL'
-  | 'RETRY';
+  | 'RETRY'
+  | 'SYNC_POLLING'
+  | 'LEGACY_UPLOAD_JOB';
 
 export interface UploadRegistryRecord {
   id: string;

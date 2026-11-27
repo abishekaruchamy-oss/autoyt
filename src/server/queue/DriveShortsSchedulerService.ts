@@ -23,6 +23,7 @@ import {
   getValidYouTubeAccessToken,
 } from '../services/googleAuthService';
 import { GlobalDuplicatePreventionService } from '../services/globalDuplicatePreventionService';
+import { GlobalPublishingGateService } from '../services/globalPublishingGateService';
 import {
   DriveQueueItem,
   DailyPublishingQuota,
@@ -435,93 +436,72 @@ export class DriveShortsSchedulerService {
     options: SchedulerTickOptions = {}
   ): Promise<SchedulerTickResult> {
     const nowMs = options.nowMs ?? Date.now();
-    const config = await Repository.getPublishingScheduleSettings();
-    const ctx = this.getTimeContext(nowMs, config.timezone);
+    const gate = await GlobalPublishingGateService.evaluatePublishGate({
+      nowMs,
+      source: 'DRIVE_SCHEDULER',
+    });
 
-    // 1. Fetch daily quota for current date
-    const quota = await Repository.getDailyPublishingQuota(ctx.istDate);
-    const publishedToday = quota?.successful_uploads_count || 0;
+    const config = gate.schedule;
+    const ctx = { istDate: gate.dateStr, istTime: gate.timeStr };
+    const publishedToday = gate.publishedToday;
+    const nextSlotTime = gate.nextSlotTime;
 
-    // Check pause state - strictly enforced: no parameter or override can bypass paused schedule
-    if (!config.is_enabled) {
-      return {
-        status: 'IDLE',
-        message: `Publishing schedule is currently PAUSED by operator (${publishedToday}/${config.daily_target} published today).`,
-        istDate: ctx.istDate,
-        istTime: ctx.istTime,
-        publishedToday,
-        maxLimit: config.daily_target,
-      };
-    }
-
-    // 2. Evaluate slot due + runtime weekly & interval caps
-    const slotEval = this.evaluateSlotDue(nowMs, publishedToday, config);
-
-    // Hard Daily Cap Check: Under NO circumstances can any parameter (including forceSlot) exceed the daily limit
-    if (publishedToday >= config.daily_target || slotEval.reason === 'DAILY_CAP_REACHED') {
-      return {
-        status: 'DAILY_CAP_REACHED',
-        message: `Daily publishing target of ${config.daily_target} videos reached for date ${ctx.istDate}. Holding queue until next day.`,
-        istDate: ctx.istDate,
-        istTime: ctx.istTime,
-        publishedToday,
-        maxLimit: config.daily_target,
-        nextSlot: slotEval.nextSlotTime,
-      };
-    }
-
-    // Hard Weekly Cap Check: Prevent exceeding weekly_target over trailing 7 days
-    const weeklyTarget = Math.max(1, config.weekly_target || config.daily_target * 7 || 14);
-    const publishedThisWeek = await Repository.getWeeklyPublishingCount(ctx.istDate);
-    if (publishedThisWeek >= weeklyTarget) {
-      return {
-        status: 'WEEKLY_CAP_REACHED',
-        message: `Weekly publishing target of ${weeklyTarget} videos reached (${publishedThisWeek}/${weeklyTarget}). Holding queue until weekly quota opens.`,
-        istDate: ctx.istDate,
-        istTime: ctx.istTime,
-        publishedToday,
-        maxLimit: config.daily_target,
-        nextSlot: slotEval.nextSlotTime,
-      };
-    }
-
-    // Strict Slot Window Check: forceSlot cannot bypass approved publishing slots
-    if (!slotEval.isDue) {
-      return {
-        status: 'IDLE',
-        message: `No publishing slot due at ${ctx.istTime} (${publishedToday}/${config.daily_target} published today). Reason: ${slotEval.reason}. Next slot: ${slotEval.nextSlotTime}.`,
-        istDate: ctx.istDate,
-        istTime: ctx.istTime,
-        publishedToday,
-        maxLimit: config.daily_target,
-        nextSlot: slotEval.nextSlotTime,
-      };
-    }
-
-    // Minimum Interval Runtime Enforcement (default: 6.0 hours between publications)
-    const minIntervalHours = Number(config.min_interval_hours || 0);
-    if (minIntervalHours > 0) {
-      const lastPublishedIso = await Repository.getLastDriveUploadTimestamp();
-      if (lastPublishedIso) {
-        const lastMs = new Date(lastPublishedIso).getTime();
-        const elapsedMs = nowMs - lastMs;
-        const requiredMs = minIntervalHours * 60 * 60 * 1000;
-        if (!Number.isNaN(lastMs) && elapsedMs >= 0 && elapsedMs < requiredMs) {
-          const remainingMins = Math.ceil((requiredMs - elapsedMs) / 60000);
-          return {
-            status: 'MIN_INTERVAL_NOT_ELAPSED',
-            message: `Minimum interval (${minIntervalHours}h) not elapsed since last upload. ${remainingMins} minute(s) remaining.`,
-            istDate: ctx.istDate,
-            istTime: ctx.istTime,
-            publishedToday,
-            maxLimit: config.daily_target,
-            nextSlot: slotEval.nextSlotTime,
-          };
-        }
+    if (!gate.allowed) {
+      if (gate.code === 'PAUSED') {
+        return {
+          status: 'IDLE',
+          message: `Publishing schedule is currently PAUSED by operator (${publishedToday}/${config.daily_target} published today).`,
+          istDate: ctx.istDate,
+          istTime: ctx.istTime,
+          publishedToday,
+          maxLimit: config.daily_target,
+        };
       }
+      if (gate.code === 'DAILY_CAP_REACHED') {
+        return {
+          status: 'DAILY_CAP_REACHED',
+          message: `Daily publishing target of ${config.daily_target} videos reached for date ${ctx.istDate}. Holding queue until next day.`,
+          istDate: ctx.istDate,
+          istTime: ctx.istTime,
+          publishedToday,
+          maxLimit: config.daily_target,
+          nextSlot: nextSlotTime,
+        };
+      }
+      if (gate.code === 'WEEKLY_CAP_REACHED') {
+        return {
+          status: 'WEEKLY_CAP_REACHED',
+          message: gate.reason,
+          istDate: ctx.istDate,
+          istTime: ctx.istTime,
+          publishedToday,
+          maxLimit: config.daily_target,
+          nextSlot: nextSlotTime,
+        };
+      }
+      if (gate.code === 'MIN_INTERVAL_NOT_ELAPSED') {
+        return {
+          status: 'MIN_INTERVAL_NOT_ELAPSED',
+          message: gate.reason,
+          istDate: ctx.istDate,
+          istTime: ctx.istTime,
+          publishedToday,
+          maxLimit: config.daily_target,
+          nextSlot: nextSlotTime,
+        };
+      }
+      return {
+        status: 'IDLE',
+        message: `No publishing slot due at ${ctx.istTime} (${publishedToday}/${config.daily_target} published today). Reason: ${gate.code}. Next slot: ${nextSlotTime}.`,
+        istDate: ctx.istDate,
+        istTime: ctx.istTime,
+        publishedToday,
+        maxLimit: config.daily_target,
+        nextSlot: nextSlotTime,
+      };
     }
 
-    const assignedSlot = slotEval.currentDueSlot || (config.slots && config.slots.length > 0 ? config.slots[Math.min(publishedToday, config.slots.length - 1)] : '12:00');
+    const assignedSlot = gate.currentDueSlot || (config.slots && config.slots.length > 0 ? config.slots[Math.min(publishedToday, config.slots.length - 1)] : '12:00');
 
     // 3. Acquire atomic scheduler execution lock
     const lockAcquired = await Repository.acquireAutomationLock();
@@ -568,7 +548,7 @@ export class DriveShortsSchedulerService {
           istTime: ctx.istTime,
           slot: assignedSlot,
           publishedToday,
-          nextSlot: slotEval.nextSlotTime,
+          nextSlot: nextSlotTime,
         };
       }
 

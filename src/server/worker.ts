@@ -438,7 +438,7 @@ export default {
             directVideoUrl: body.directVideoUrl,
             driveFileId: body.driveFileId,
             captionOverride: body.captionOverride,
-            visibility: body.visibility || 'public',
+            visibility: body.visibility || undefined,
             confirmedRights: Boolean(body.confirmedRights || standingRightsActive),
           },
           { sandbox: Boolean(body.sandbox) }

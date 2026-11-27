@@ -916,7 +916,7 @@ export class Repository {
         is_running: isPassive ? false : Boolean(row.is_running),
         lock_acquired_at: row.lock_acquired_at,
         max_uploads_per_day: Number(row.max_uploads_per_day || 2),
-        default_visibility: row.default_visibility || 'public',
+        default_visibility: row.default_visibility || 'private',
         drive_folder_id: row.drive_folder_id || 'root',
         drive_folder_name: row.drive_folder_name || 'Instagram Reels Backup',
         created_at: row.created_at,
@@ -4654,19 +4654,48 @@ export class Repository {
   ): Promise<UploadRegistryRecord> {
     const nowIso = new Date().toISOString();
     const existing = await this.getUploadRegistryByShortcode(record.shortcode);
+
+    // Hard immutability protection for completed or reconciliation-held registry records:
+    // never silently downgrade PUBLISHED, and never downgrade RECONCILIATION_REQUIRED to FAILED/PROCESSING/PENDING.
+    let resolvedStatus = record.publishing_status ?? existing?.publishing_status ?? 'PROCESSING';
+    let preserveExistingIdentifiers = false;
+    if (existing?.publishing_status === 'PUBLISHED') {
+      resolvedStatus = 'PUBLISHED';
+      preserveExistingIdentifiers = true;
+    } else if (
+      existing?.publishing_status === 'RECONCILIATION_REQUIRED' &&
+      resolvedStatus !== 'PUBLISHED' &&
+      resolvedStatus !== 'DUPLICATE_ALREADY_PUBLISHED'
+    ) {
+      resolvedStatus = 'RECONCILIATION_REQUIRED';
+      preserveExistingIdentifiers = true;
+    }
+
     const updated: UploadRegistryRecord = {
       id: existing?.id || record.id || `reg_${crypto.randomUUID()}`,
       shortcode: record.shortcode,
-      reel_id: record.reel_id,
+      reel_id: existing?.reel_id || record.reel_id,
       instagram_media_id: record.instagram_media_id ?? existing?.instagram_media_id ?? null,
-      drive_file_id: record.drive_file_id ?? existing?.drive_file_id ?? null,
-      youtube_video_id: record.youtube_video_id ?? existing?.youtube_video_id ?? null,
-      youtube_video_url: record.youtube_video_url ?? existing?.youtube_video_url ?? null,
-      target_youtube_channel: record.target_youtube_channel ?? existing?.target_youtube_channel ?? null,
-      acquisition_source: record.acquisition_source ?? existing?.acquisition_source ?? 'MANUAL_URL',
-      publishing_status: record.publishing_status ?? existing?.publishing_status ?? 'PROCESSING',
-      job_id: record.job_id ?? existing?.job_id ?? null,
-      upload_timestamp: record.upload_timestamp ?? existing?.upload_timestamp ?? null,
+      drive_file_id: preserveExistingIdentifiers
+        ? (existing?.drive_file_id ?? record.drive_file_id ?? null)
+        : (record.drive_file_id ?? existing?.drive_file_id ?? null),
+      youtube_video_id: preserveExistingIdentifiers
+        ? (existing?.youtube_video_id ?? record.youtube_video_id ?? null)
+        : (record.youtube_video_id ?? existing?.youtube_video_id ?? null),
+      youtube_video_url: preserveExistingIdentifiers
+        ? (existing?.youtube_video_url ?? record.youtube_video_url ?? null)
+        : (record.youtube_video_url ?? existing?.youtube_video_url ?? null),
+      target_youtube_channel: preserveExistingIdentifiers
+        ? (existing?.target_youtube_channel ?? record.target_youtube_channel ?? null)
+        : (record.target_youtube_channel ?? existing?.target_youtube_channel ?? null),
+      acquisition_source: existing?.acquisition_source ?? record.acquisition_source ?? 'MANUAL_URL',
+      publishing_status: resolvedStatus,
+      job_id: preserveExistingIdentifiers
+        ? (existing?.job_id ?? record.job_id ?? null)
+        : (record.job_id ?? existing?.job_id ?? null),
+      upload_timestamp: preserveExistingIdentifiers
+        ? (existing?.upload_timestamp ?? record.upload_timestamp ?? null)
+        : (record.upload_timestamp ?? existing?.upload_timestamp ?? null),
       created_at: existing?.created_at || nowIso,
       updated_at: nowIso,
     };
@@ -4682,16 +4711,22 @@ export class Repository {
             created_at, updated_at
           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
           ON CONFLICT(shortcode) DO UPDATE SET
-            reel_id = excluded.reel_id,
-            instagram_media_id = COALESCE(excluded.instagram_media_id, upload_registry.instagram_media_id),
-            drive_file_id = COALESCE(excluded.drive_file_id, upload_registry.drive_file_id),
-            youtube_video_id = COALESCE(excluded.youtube_video_id, upload_registry.youtube_video_id),
-            youtube_video_url = COALESCE(excluded.youtube_video_url, upload_registry.youtube_video_url),
-            target_youtube_channel = COALESCE(excluded.target_youtube_channel, upload_registry.target_youtube_channel),
-            acquisition_source = excluded.acquisition_source,
-            publishing_status = excluded.publishing_status,
-            job_id = COALESCE(excluded.job_id, upload_registry.job_id),
-            upload_timestamp = COALESCE(excluded.upload_timestamp, upload_registry.upload_timestamp),
+            reel_id = upload_registry.reel_id,
+            instagram_media_id = COALESCE(upload_registry.instagram_media_id, excluded.instagram_media_id),
+            drive_file_id = COALESCE(upload_registry.drive_file_id, excluded.drive_file_id),
+            youtube_video_id = COALESCE(upload_registry.youtube_video_id, excluded.youtube_video_id),
+            youtube_video_url = COALESCE(upload_registry.youtube_video_url, excluded.youtube_video_url),
+            target_youtube_channel = COALESCE(upload_registry.target_youtube_channel, excluded.target_youtube_channel),
+            acquisition_source = upload_registry.acquisition_source,
+            publishing_status = CASE
+              WHEN upload_registry.publishing_status = 'PUBLISHED' THEN 'PUBLISHED'
+              WHEN upload_registry.publishing_status = 'RECONCILIATION_REQUIRED'
+                AND excluded.publishing_status NOT IN ('PUBLISHED', 'DUPLICATE_ALREADY_PUBLISHED')
+                THEN 'RECONCILIATION_REQUIRED'
+              ELSE excluded.publishing_status
+            END,
+            job_id = COALESCE(upload_registry.job_id, excluded.job_id),
+            upload_timestamp = COALESCE(upload_registry.upload_timestamp, excluded.upload_timestamp),
             updated_at = excluded.updated_at
         `)
         .bind(
@@ -6042,7 +6077,7 @@ export class Repository {
   static async getOldVideosPublishingSettings(): Promise<OldVideosPublishingSettings> {
     const d1 = getD1Database();
     if (d1) {
-      const res = await d1.prepare('SELECT * FROM old_videos_publishing_settings WHERE id = "default"').first<any>();
+      const res = await d1.prepare(`SELECT * FROM old_videos_publishing_settings WHERE id = 'default'`).first<any>();
       if (res) {
         return {
           id: res.id,
@@ -6077,7 +6112,7 @@ export class Repository {
       clauses.push('updated_at = ?');
       values.push(nowIso);
 
-      const query = `UPDATE old_videos_publishing_settings SET ${clauses.join(', ')} WHERE id = "default"`;
+      const query = `UPDATE old_videos_publishing_settings SET ${clauses.join(', ')} WHERE id = 'default'`;
       await d1.prepare(query).bind(...values).run();
       return true;
     } else {
@@ -6088,6 +6123,647 @@ export class Repository {
       };
       return true;
     }
+  }
+
+  // --- Unified Cross-Pipeline Publishing Stats ---
+
+  static async getBackfillPublishingStats(
+    dateStr: string,
+    trailingDates: string[]
+  ): Promise<{
+    completedReels: Array<{ id: string; youtube_video_id: string | null; processed_at: string | null; updated_at: string }>;
+    todayUsageCount: number;
+    weeklyUsageCount: number;
+  }> {
+    const d1 = getD1Database();
+    if (!d1) {
+      return { completedReels: [], todayUsageCount: 0, weeklyUsageCount: 0 };
+    }
+
+    let completedReels: Array<{ id: string; youtube_video_id: string | null; processed_at: string | null; updated_at: string }> = [];
+    let todayUsageCount = 0;
+    let weeklyUsageCount = 0;
+
+    try {
+      const reelsRes = await d1
+        .prepare(`
+          SELECT id, youtube_video_id, processed_at, updated_at
+          FROM ig_backfill_reels
+          WHERE processing_status = 'COMPLETED'
+          ORDER BY COALESCE(processed_at, updated_at) DESC
+          LIMIT 200
+        `)
+        .all<any>();
+      completedReels = (reelsRes.results || []).map((r: any) => ({
+        id: r.id,
+        youtube_video_id: r.youtube_video_id || null,
+        processed_at: r.processed_at || null,
+        updated_at: r.updated_at,
+      }));
+    } catch {
+      // Optional table in pre-0007 minimal test schemas
+    }
+
+    try {
+      const todayRow = await d1
+        .prepare(`
+          SELECT COALESCE(SUM(upload_count), 0) AS total
+          FROM ig_backfill_daily_usage
+          WHERE usage_date = ?
+        `)
+        .bind(dateStr)
+        .first<{ total: number }>();
+      todayUsageCount = Number(todayRow?.total || 0);
+
+      if (trailingDates.length > 0) {
+        const placeholders = trailingDates.map(() => '?').join(', ');
+        const weekRow = await d1
+          .prepare(`
+            SELECT COALESCE(SUM(upload_count), 0) AS total
+            FROM ig_backfill_daily_usage
+            WHERE usage_date IN (${placeholders})
+          `)
+          .bind(...trailingDates)
+          .first<{ total: number }>();
+        weeklyUsageCount = Number(weekRow?.total || 0);
+      }
+    } catch {
+      // Optional table in pre-0007 minimal test schemas
+    }
+
+    return { completedReels, todayUsageCount, weeklyUsageCount };
+  }
+
+  // --- Read-Only Legacy Registry Conflict Audit & Insert-Only Seeding ---
+
+  static async auditLegacyRegistryConflicts(
+    records: Array<{
+      id?: string;
+      shortcode: string;
+      reel_id: string;
+      drive_file_id?: string | null;
+      youtube_video_id?: string | null;
+      youtube_video_url?: string | null;
+      target_youtube_channel?: string | null;
+      acquisition_source?: UploadRegistryRecord['acquisition_source'];
+      publishing_status: UploadRegistryRecord['publishing_status'];
+      job_id?: string | null;
+      upload_timestamp?: string | null;
+    }>
+  ): Promise<{
+    totalInput: number;
+    missing: typeof records;
+    exactMatches: typeof records;
+    conflicts: Array<{
+      incoming: (typeof records)[number];
+      existing: UploadRegistryRecord;
+      matchedBy: 'shortcode' | 'reel_id' | 'youtube_video_id';
+      conflictFields: string[];
+    }>;
+  }> {
+    const d1 = getD1Database();
+    const existingRows: UploadRegistryRecord[] = [];
+    if (d1) {
+      const res = await d1.prepare('SELECT * FROM upload_registry').all<any>();
+      for (const r of res.results || []) {
+        existingRows.push({
+          id: r.id,
+          shortcode: r.shortcode,
+          reel_id: r.reel_id,
+          instagram_media_id: r.instagram_media_id ?? null,
+          drive_file_id: r.drive_file_id ?? null,
+          youtube_video_id: r.youtube_video_id ?? null,
+          youtube_video_url: r.youtube_video_url ?? null,
+          target_youtube_channel: r.target_youtube_channel ?? null,
+          acquisition_source: r.acquisition_source,
+          publishing_status: r.publishing_status,
+          job_id: r.job_id ?? null,
+          upload_timestamp: r.upload_timestamp ?? null,
+          created_at: r.created_at,
+          updated_at: r.updated_at,
+        });
+      }
+    } else {
+      existingRows.push(...Array.from(store.uploadRegistry.values()));
+    }
+
+    const byShortcode = new Map(existingRows.map((r) => [r.shortcode, r]));
+    const byReelId = new Map(existingRows.map((r) => [r.reel_id, r]));
+    const byYoutubeId = new Map(
+      existingRows
+        .filter((r) => Boolean(r.youtube_video_id))
+        .map((r) => [r.youtube_video_id as string, r])
+    );
+
+    const missing: typeof records = [];
+    const exactMatches: typeof records = [];
+    const conflicts: Array<{
+      incoming: (typeof records)[number];
+      existing: UploadRegistryRecord;
+      matchedBy: 'shortcode' | 'reel_id' | 'youtube_video_id';
+      conflictFields: string[];
+    }> = [];
+
+    for (const incoming of records) {
+      const matchShortcode = byShortcode.get(incoming.shortcode);
+      const matchReel = byReelId.get(incoming.reel_id);
+      const matchYt = incoming.youtube_video_id ? byYoutubeId.get(incoming.youtube_video_id) : undefined;
+      const existing = matchShortcode || matchReel || matchYt;
+
+      if (!existing) {
+        missing.push(incoming);
+        continue;
+      }
+
+      const matchedBy: 'shortcode' | 'reel_id' | 'youtube_video_id' = matchShortcode
+        ? 'shortcode'
+        : matchReel
+        ? 'reel_id'
+        : 'youtube_video_id';
+
+      const conflictFields: string[] = [];
+      if (existing.shortcode !== incoming.shortcode) conflictFields.push('shortcode');
+      if (existing.reel_id !== incoming.reel_id) conflictFields.push('reel_id');
+      if ((existing.youtube_video_id ?? null) !== (incoming.youtube_video_id ?? null)) {
+        conflictFields.push('youtube_video_id');
+      }
+      if ((existing.target_youtube_channel ?? null) !== (incoming.target_youtube_channel ?? null)) {
+        conflictFields.push('target_youtube_channel');
+      }
+      if (existing.publishing_status !== incoming.publishing_status) {
+        conflictFields.push('publishing_status');
+      }
+      if ((existing.job_id ?? null) !== (incoming.job_id ?? null)) {
+        conflictFields.push('job_id');
+      }
+
+      if (conflictFields.length > 0) {
+        conflicts.push({ incoming, existing, matchedBy, conflictFields });
+      } else {
+        exactMatches.push(incoming);
+      }
+    }
+
+    return {
+      totalInput: records.length,
+      missing,
+      exactMatches,
+      conflicts,
+    };
+  }
+
+  static async seedLegacyRegistryInsertOnly(
+    records: Array<{
+      id?: string;
+      shortcode: string;
+      reel_id: string;
+      drive_file_id?: string | null;
+      youtube_video_id?: string | null;
+      youtube_video_url?: string | null;
+      target_youtube_channel?: string | null;
+      acquisition_source?: UploadRegistryRecord['acquisition_source'];
+      publishing_status: UploadRegistryRecord['publishing_status'];
+      job_id?: string | null;
+      upload_timestamp?: string | null;
+    }>
+  ): Promise<{
+    insertedCount: number;
+    skippedExactCount: number;
+    conflictCount: number;
+    insertedShortcodes: string[];
+    conflicts: Awaited<ReturnType<typeof Repository.auditLegacyRegistryConflicts>>['conflicts'];
+  }> {
+    const audit = await this.auditLegacyRegistryConflicts(records);
+    const nowIso = new Date().toISOString();
+    const d1 = getD1Database();
+    const insertedShortcodes: string[] = [];
+
+    for (const rec of audit.missing) {
+      const newRow: UploadRegistryRecord = {
+        id: rec.id || `reg_${crypto.randomUUID()}`,
+        shortcode: rec.shortcode,
+        reel_id: rec.reel_id,
+        instagram_media_id: null,
+        drive_file_id: rec.drive_file_id ?? null,
+        youtube_video_id: rec.youtube_video_id ?? null,
+        youtube_video_url:
+          rec.youtube_video_url ??
+          (rec.youtube_video_id ? `https://youtube.com/shorts/${rec.youtube_video_id}` : null),
+        target_youtube_channel: rec.target_youtube_channel ?? null,
+        acquisition_source: rec.acquisition_source || 'LEGACY_UPLOAD_JOB',
+        publishing_status: rec.publishing_status,
+        job_id: rec.job_id ?? null,
+        upload_timestamp: rec.upload_timestamp ?? null,
+        created_at: nowIso,
+        updated_at: nowIso,
+      };
+
+      if (d1) {
+        // Strict insert-only guard: ON CONFLICT DO NOTHING guarantees existing rows are never overwritten
+        const res = await d1
+          .prepare(`
+            INSERT INTO upload_registry (
+              id, shortcode, reel_id, instagram_media_id, drive_file_id,
+              youtube_video_id, youtube_video_url, target_youtube_channel,
+              acquisition_source, publishing_status, job_id, upload_timestamp,
+              created_at, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT DO NOTHING
+          `)
+          .bind(
+            newRow.id,
+            newRow.shortcode,
+            newRow.reel_id,
+            newRow.instagram_media_id,
+            newRow.drive_file_id,
+            newRow.youtube_video_id,
+            newRow.youtube_video_url,
+            newRow.target_youtube_channel,
+            newRow.acquisition_source,
+            newRow.publishing_status,
+            newRow.job_id,
+            newRow.upload_timestamp,
+            newRow.created_at,
+            newRow.updated_at
+          )
+          .run();
+        if ((res.meta?.changes ?? 0) > 0) {
+          insertedShortcodes.push(newRow.shortcode);
+        }
+      } else if (!store.uploadRegistry.has(newRow.shortcode)) {
+        store.uploadRegistry.set(newRow.shortcode, { ...newRow });
+        insertedShortcodes.push(newRow.shortcode);
+      }
+    }
+
+    return {
+      insertedCount: insertedShortcodes.length,
+      skippedExactCount: audit.exactMatches.length,
+      conflictCount: audit.conflicts.length,
+      insertedShortcodes,
+      conflicts: audit.conflicts,
+    };
+  }
+
+  // --- Processing Lock Inspection & Safe Abandoned-Lock Recovery ---
+
+  static async inspectProcessingLocksAndInFlightState(options?: {
+    nowMs?: number;
+    staleThresholdMs?: number;
+  }): Promise<{
+    nowIso: string;
+    staleThresholdMs: number;
+    automationLock: {
+      isRunning: boolean;
+      lockAcquiredAt: string | null;
+      isStale: boolean;
+    };
+    activeUploadJobs: Array<{
+      id: string;
+      shortcode: string | null;
+      status: string;
+      hasSessionUri: boolean;
+      updatedAt: string;
+      isStale: boolean;
+    }>;
+    driveQueueProcessing: Array<{
+      id: string;
+      driveFileId: string;
+      leaseExpiresAt: number | null;
+      isLeaseActive: boolean;
+    }>;
+    registryProcessing: Array<{ shortcode: string; publishingStatus: string; jobId: string | null; updatedAt: string }>;
+    backfillProcessing: Array<{ id: string; shortcode: string; leaseExpiresAt: number | null; isLeaseActive: boolean }>;
+    bulkQueueProcessing: Array<{ id: string; shortcode: string; leaseExpiresAt: number | null; isLeaseActive: boolean }>;
+    batchLocks: Array<{ batchId: string; batchStatus: string; lockExpiresAt: number | null; isLockActive: boolean }>;
+    masterReelsProcessing: Array<{ shortcode: string; acquisitionStatus: string; publishingStatus: string }>;
+    hasActiveInFlightJobsOrLeases: boolean;
+    hasActiveValidLocksOrJobs: boolean;
+    hasAmbiguousSessions: boolean;
+  }> {
+    const nowMs = options?.nowMs ?? Date.now();
+    const staleThresholdMs = options?.staleThresholdMs ?? 10 * 60_000;
+    const nowIso = new Date(nowMs).toISOString();
+
+    const rawD1 = getD1Database();
+    let rawIsRunning = store.automation.is_running;
+    let rawLockAcquiredAt = store.automation.lock_acquired_at;
+    if (rawD1) {
+      const rawAuto = await rawD1
+        .prepare(`SELECT is_running, lock_acquired_at FROM automation_settings WHERE id = 'default' LIMIT 1`)
+        .first<{ is_running: number; lock_acquired_at: string | null }>();
+      if (rawAuto) {
+        rawIsRunning = Boolean(rawAuto.is_running);
+        rawLockAcquiredAt = rawAuto.lock_acquired_at ?? null;
+      }
+    }
+
+    const lockMs = rawLockAcquiredAt ? new Date(rawLockAcquiredAt).getTime() : NaN;
+    const isAutomationLockStale =
+      !rawIsRunning ||
+      !rawLockAcquiredAt ||
+      Number.isNaN(lockMs) ||
+      nowMs - lockMs >= staleThresholdMs;
+
+    const jobs = await this.getUploadJobs();
+    const activeStatuses = new Set([
+      'RESOLVING_MEDIA',
+      'DOWNLOADING',
+      'ARCHIVING_TO_DRIVE',
+      'PREPARING_YOUTUBE_METADATA',
+      'UPLOADING_TO_YOUTUBE',
+      'VERIFYING_YOUTUBE_PUBLICATION',
+      'RETRYING',
+      'AMBIGUOUS_UPLOAD',
+    ]);
+    const activeUploadJobs = jobs
+      .filter((j) => activeStatuses.has(j.status))
+      .map((j) => {
+        const updatedMs = new Date(j.updated_at).getTime();
+        const isStale = Number.isNaN(updatedMs) || nowMs - updatedMs >= staleThresholdMs;
+        return {
+          id: j.id,
+          shortcode: j.shortcode || null,
+          status: j.status,
+          hasSessionUri: Boolean(j.encrypted_youtube_upload_session_uri),
+          updatedAt: j.updated_at,
+          isStale,
+        };
+      });
+
+    const d1 = getD1Database();
+    let driveQueueProcessing: Array<{ id: string; driveFileId: string; leaseExpiresAt: number | null; isLeaseActive: boolean }> = [];
+    let registryProcessing: Array<{ shortcode: string; publishingStatus: string; jobId: string | null; updatedAt: string }> = [];
+    let backfillProcessing: Array<{ id: string; shortcode: string; leaseExpiresAt: number | null; isLeaseActive: boolean }> = [];
+    let bulkQueueProcessing: Array<{ id: string; shortcode: string; leaseExpiresAt: number | null; isLeaseActive: boolean }> = [];
+    let batchLocks: Array<{ batchId: string; batchStatus: string; lockExpiresAt: number | null; isLockActive: boolean }> = [];
+    let masterReelsProcessing: Array<{ shortcode: string; acquisitionStatus: string; publishingStatus: string }> = [];
+
+    if (d1) {
+      try {
+        const r = await d1
+          .prepare(`SELECT id, drive_file_id, lease_expires_at FROM drive_video_queue WHERE queue_status = 'PROCESSING'`)
+          .all<any>();
+        driveQueueProcessing = (r.results || []).map((row: any) => ({
+          id: row.id,
+          driveFileId: row.drive_file_id,
+          leaseExpiresAt: row.lease_expires_at ?? null,
+          isLeaseActive: typeof row.lease_expires_at === 'number' && row.lease_expires_at > nowMs,
+        }));
+      } catch {}
+
+      try {
+        const r = await d1
+          .prepare(
+            `SELECT shortcode, publishing_status, job_id, updated_at FROM upload_registry WHERE publishing_status IN ('PROCESSING', 'RECONCILIATION_REQUIRED')`
+          )
+          .all<any>();
+        registryProcessing = (r.results || []).map((row: any) => ({
+          shortcode: row.shortcode,
+          publishingStatus: row.publishing_status,
+          jobId: row.job_id ?? null,
+          updatedAt: row.updated_at,
+        }));
+      } catch {}
+
+      try {
+        const r = await d1
+          .prepare(`SELECT id, shortcode, lease_expires_at FROM ig_backfill_reels WHERE processing_status = 'PROCESSING'`)
+          .all<any>();
+        backfillProcessing = (r.results || []).map((row: any) => ({
+          id: row.id,
+          shortcode: row.shortcode,
+          leaseExpiresAt: row.lease_expires_at ?? null,
+          isLeaseActive: typeof row.lease_expires_at === 'number' && row.lease_expires_at > nowMs,
+        }));
+      } catch {}
+
+      try {
+        const r = await d1
+          .prepare(`SELECT id, shortcode, lease_expires_at FROM bulk_queue_items WHERE status = 'PROCESSING'`)
+          .all<any>();
+        bulkQueueProcessing = (r.results || []).map((row: any) => ({
+          id: row.id,
+          shortcode: row.shortcode,
+          leaseExpiresAt: row.lease_expires_at ?? null,
+          isLeaseActive: typeof row.lease_expires_at === 'number' && row.lease_expires_at > nowMs,
+        }));
+      } catch {}
+
+      try {
+        const r = await d1
+          .prepare(
+            `SELECT batch_id, batch_status, execution_lock_expires_at FROM automation_batches WHERE batch_status = 'RUNNING' OR execution_lock_token IS NOT NULL`
+          )
+          .all<any>();
+        batchLocks = (r.results || []).map((row: any) => ({
+          batchId: row.batch_id,
+          batchStatus: row.batch_status,
+          lockExpiresAt: row.execution_lock_expires_at ?? null,
+          isLockActive: typeof row.execution_lock_expires_at === 'number' && row.execution_lock_expires_at > nowMs,
+        }));
+      } catch {}
+
+      try {
+        const r = await d1
+          .prepare(
+            `SELECT shortcode, acquisition_status, publishing_status FROM master_reels WHERE acquisition_status = 'STREAMING' OR publishing_status IN ('PROCESSING', 'BLOCKED')`
+          )
+          .all<any>();
+        masterReelsProcessing = (r.results || []).map((row: any) => ({
+          shortcode: row.shortcode,
+          acquisitionStatus: row.acquisition_status,
+          publishingStatus: row.publishing_status,
+        }));
+      } catch {}
+    } else {
+      driveQueueProcessing = store.driveVideoQueue
+        .filter((i) => i.queue_status === 'PROCESSING')
+        .map((row) => ({
+          id: row.id,
+          driveFileId: row.drive_file_id,
+          leaseExpiresAt: row.lease_expires_at ?? null,
+          isLeaseActive: typeof row.lease_expires_at === 'number' && row.lease_expires_at > nowMs,
+        }));
+      registryProcessing = Array.from(store.uploadRegistry.values())
+        .filter((r) => r.publishing_status === 'PROCESSING' || r.publishing_status === 'RECONCILIATION_REQUIRED')
+        .map((row) => ({
+          shortcode: row.shortcode,
+          publishingStatus: row.publishing_status,
+          jobId: row.job_id ?? null,
+          updatedAt: row.updated_at,
+        }));
+      bulkQueueProcessing = store.bulkQueueItems
+        .filter((i) => i.status === 'PROCESSING')
+        .map((row) => ({
+          id: row.id,
+          shortcode: row.shortcode,
+          leaseExpiresAt: row.lease_expires_at ?? null,
+          isLeaseActive: typeof row.lease_expires_at === 'number' && row.lease_expires_at > nowMs,
+        }));
+      batchLocks = store.automationBatches
+        .filter((b) => b.batch_status === 'RUNNING' || Boolean(b.execution_lock_token))
+        .map((row) => ({
+          batchId: row.batch_id,
+          batchStatus: row.batch_status,
+          lockExpiresAt: row.execution_lock_expires_at ?? null,
+          isLockActive: typeof row.execution_lock_expires_at === 'number' && row.execution_lock_expires_at > nowMs,
+        }));
+      masterReelsProcessing = Array.from(store.masterReels.values())
+        .filter((m) => m.acquisition_status === 'STREAMING' || m.publishing_status === 'PROCESSING' || m.publishing_status === 'BLOCKED')
+        .map((row) => ({
+          shortcode: row.shortcode,
+          acquisitionStatus: row.acquisition_status,
+          publishingStatus: row.publishing_status,
+        }));
+    }
+
+    const hasFreshNonAmbiguousJob = activeUploadJobs.some((j) => j.status !== 'AMBIGUOUS_UPLOAD' && !j.isStale);
+    const hasActiveLease =
+      driveQueueProcessing.some((i) => i.isLeaseActive) ||
+      backfillProcessing.some((i) => i.isLeaseActive) ||
+      bulkQueueProcessing.some((i) => i.isLeaseActive) ||
+      batchLocks.some((b) => b.isLockActive);
+    const hasFreshRegistryClaim = registryProcessing.some((r) => {
+      if (r.publishingStatus !== 'PROCESSING') return false;
+      const ms = new Date(r.updatedAt).getTime();
+      return !Number.isNaN(ms) && nowMs - ms < staleThresholdMs;
+    });
+    const hasActiveMasterWork = masterReelsProcessing.some(
+      (m) => m.acquisitionStatus === 'STREAMING' || m.publishingStatus === 'PROCESSING'
+    );
+    const hasFreshAutomationLock = rawIsRunning && !isAutomationLockStale;
+
+    const hasActiveInFlightJobsOrLeases =
+      hasFreshNonAmbiguousJob || hasActiveLease || hasFreshRegistryClaim || hasActiveMasterWork;
+    const hasActiveValidLocksOrJobs = hasFreshAutomationLock || hasActiveInFlightJobsOrLeases;
+    const hasAmbiguousSessions = activeUploadJobs.some((j) => j.status === 'AMBIGUOUS_UPLOAD' || j.hasSessionUri);
+
+    return {
+      nowIso,
+      staleThresholdMs,
+      automationLock: {
+        isRunning: rawIsRunning,
+        lockAcquiredAt: rawLockAcquiredAt,
+        isStale: isAutomationLockStale,
+      },
+      activeUploadJobs,
+      driveQueueProcessing,
+      registryProcessing,
+      backfillProcessing,
+      bulkQueueProcessing,
+      batchLocks,
+      masterReelsProcessing,
+      hasActiveInFlightJobsOrLeases,
+      hasActiveValidLocksOrJobs,
+      hasAmbiguousSessions,
+    };
+  }
+
+  /**
+   * Safely inspects locks and releases ONLY genuinely abandoned/expired locks.
+   * Refuses to unlock when any active non-expired job, lease, or worker lock is still valid,
+   * and quarantines interrupted YouTube upload sessions to AMBIGUOUS_UPLOAD / RECONCILIATION_REQUIRED.
+   */
+  static async recoverAbandonedLocksSafely(options?: {
+    success?: boolean;
+    nowMs?: number;
+    staleThresholdMs?: number;
+    respectAutomationLockAge?: boolean;
+  }): Promise<{
+    unlocked: boolean;
+    blocked: boolean;
+    reason: string;
+    quarantinedJobIds: string[];
+    releasedExpiredDriveLeases: number;
+    inspection: Awaited<ReturnType<typeof Repository.inspectProcessingLocksAndInFlightState>>;
+  }> {
+    const inspection = await this.inspectProcessingLocksAndInFlightState(options);
+    const blockedByActiveWork = options?.respectAutomationLockAge
+      ? inspection.hasActiveValidLocksOrJobs
+      : inspection.hasActiveInFlightJobsOrLeases;
+    if (blockedByActiveWork) {
+      return {
+        unlocked: false,
+        blocked: true,
+        reason:
+          'Active non-expired processing lock, job, or queue lease detected. Refusing to clear locks while work is in flight.',
+        quarantinedJobIds: [],
+        releasedExpiredDriveLeases: 0,
+        inspection,
+      };
+    }
+
+    const quarantinedJobIds: string[] = [];
+    let releasedExpiredDriveLeases = 0;
+
+    // Quarantine stale upload_jobs that already entered YouTube upload or hold a session URI
+    for (const staleJob of inspection.activeUploadJobs) {
+      if (!staleJob.isStale) continue;
+      if (
+        staleJob.hasSessionUri ||
+        staleJob.status === 'UPLOADING_TO_YOUTUBE' ||
+        staleJob.status === 'VERIFYING_YOUTUBE_PUBLICATION'
+      ) {
+        await this.updateUploadJob(staleJob.id, {
+          status: 'AMBIGUOUS_UPLOAD',
+          error_details:
+            'RECONCILIATION_REQUIRED: Interrupted stale upload session quarantined before lock release.',
+        });
+        if (staleJob.shortcode) {
+          await this.upsertUploadRegistry({
+            shortcode: staleJob.shortcode,
+            reel_id: `reel_${staleJob.shortcode}`,
+            publishing_status: 'RECONCILIATION_REQUIRED',
+            job_id: staleJob.id,
+          });
+        }
+        quarantinedJobIds.push(staleJob.id);
+      } else if (staleJob.status !== 'AMBIGUOUS_UPLOAD') {
+        await this.updateUploadJob(staleJob.id, {
+          status: 'FAILED',
+          error_details: 'Recovered stale abandoned pre-upload job lock.',
+        });
+      }
+    }
+
+    // Release strictly expired Drive queue leases (without releasing RECONCILIATION_REQUIRED back to PENDING)
+    const d1 = getD1Database();
+    const nowIso = inspection.nowIso;
+    for (const item of inspection.driveQueueProcessing) {
+      if (item.isLeaseActive) continue;
+      if (d1) {
+        const res = await d1
+          .prepare(`
+            UPDATE drive_video_queue
+            SET queue_status = 'PENDING', lease_token = NULL, lease_expires_at = NULL, updated_at = ?
+            WHERE id = ? AND queue_status = 'PROCESSING' AND (lease_expires_at IS NULL OR lease_expires_at <= ?)
+          `)
+          .bind(nowIso, item.id, options?.nowMs ?? Date.now())
+          .run();
+        releasedExpiredDriveLeases += res.meta?.changes ?? 0;
+      } else {
+        const qItem = store.driveVideoQueue.find((i) => i.drive_file_id === item.driveFileId);
+        if (qItem && qItem.queue_status === 'PROCESSING') {
+          qItem.queue_status = 'PENDING';
+          qItem.lease_token = null;
+          qItem.lease_expires_at = null;
+          qItem.updated_at = nowIso;
+          releasedExpiredDriveLeases++;
+        }
+      }
+    }
+
+    await this.releaseAutomationLock(options?.success ?? true);
+
+    return {
+      unlocked: true,
+      blocked: false,
+      reason: 'Abandoned/expired locks safely inspected and released without touching active or ambiguous uploads.',
+      quarantinedJobIds,
+      releasedExpiredDriveLeases,
+      inspection,
+    };
   }
 }
 

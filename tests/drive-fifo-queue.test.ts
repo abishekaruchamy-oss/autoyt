@@ -396,7 +396,7 @@ async function runTests() {
   const quota = await Repository.getDailyPublishingQuota('2026-11-23');
   assert(quota !== null, 'Quota record exists for 2026-11-23');
   assert(quota?.successful_uploads_count === 1, 'Quota count is exactly 1 (from p1_f2)');
-  assert(quota?.max_limit === 5, 'Quota max limit is 5');
+  assert(quota?.max_limit === 2, 'Quota max limit is 2');
 
   const uploadRecords = await Repository.getDriveUploadRecords('2026-11-23');
   assert(uploadRecords.length === 1, '1 upload record found');

@@ -303,6 +303,8 @@ async function runPhase3Tests() {
     updatedAt: new Date().toISOString(),
   });
 
+  await Repository.updatePublishingScheduleSettings({ is_enabled: true });
+
   const submissionPayload: ReelSubmissionPayload = {
     reelUrl: `https://www.instagram.com/reel/${testShortcode}/`,
     directVideoUrl: `http://localhost:${serverPort}/source-video.mp4`,
@@ -311,7 +313,9 @@ async function runPhase3Tests() {
     confirmedRights: true,
   };
 
-  const processedJob = await PipelineService.processSubmission(submissionPayload);
+  const processedJob = await PipelineService.processSubmission(submissionPayload, {
+    nowMs: Date.UTC(2027, 1, 15, 6, 35, 0),
+  });
 
   assert.strictEqual(processedJob.status, 'COMPLETED');
   assert.strictEqual(processedJob.shortcode, testShortcode);

@@ -14,6 +14,7 @@
 import crypto from 'node:crypto';
 import { Repository } from '../db/repository';
 import { PipelineService } from '../services/pipelineService';
+import { GlobalPublishingGateService } from '../services/globalPublishingGateService';
 import {
   AutomationBatch,
   AutomationBatchItem,
@@ -289,26 +290,18 @@ export class SequentialSchedulerService {
       };
     }
 
-    // Enforce global publishing schedule pause and daily/weekly quota limits on live ticks
+    // Enforce global publishing schedule pause, daily/weekly quota, interval & slot gates on live ticks
     if (!options?.mock) {
-      const schedule = await Repository.getPublishingScheduleSettings();
-      if (!schedule.is_enabled) {
+      const gate = await GlobalPublishingGateService.evaluatePublishGate({
+        nowMs,
+        source: 'SEQUENTIAL_BATCH',
+      });
+      if (!gate.allowed) {
         return {
           success: false,
           status: 'PAUSED',
           batch,
-          message: 'Publishing schedule is currently paused (is_enabled = 0). Sequential batch execution halted.',
-        };
-      }
-      const nowContext = new Date(nowMs + 5.5 * 3600000).toISOString().slice(0, 10);
-      const quota = await Repository.getDailyPublishingQuota(nowContext);
-      const publishedToday = quota?.successful_uploads_count || 0;
-      if (publishedToday >= schedule.daily_target) {
-        return {
-          success: false,
-          status: 'PAUSED',
-          batch,
-          message: `Daily publishing target reached (${publishedToday}/${schedule.daily_target}). Holding batch until next day.`,
+          message: gate.reason,
         };
       }
     }
@@ -430,6 +423,7 @@ export class SequentialSchedulerService {
             },
             {
               mockStream: false,
+              nowMs,
             }
           );
 

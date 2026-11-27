@@ -137,7 +137,9 @@ async function runOldVideosManagerTests() {
     privacyStatus: 'private',
   });
 
-  const publishResult = await OldVideosManagerService.publishNextVideo();
+  const publishResult = await OldVideosManagerService.publishNextVideo({
+    nowMs: Date.UTC(2027, 0, 15, 6, 35, 0), // 2027-01-15 12:05 IST (isolated from mockData dates)
+  });
   assert.strictEqual(publishResult.success, true);
   assert.strictEqual(publishResult.shortcode, 'code_old_2');
   assert.strictEqual(publishResult.youtubeVideoId, 'dQw4w9WgXcQ');

@@ -12,7 +12,7 @@ import { signUploadReceipt, createProductionReceipt } from './uploadProvenance';
  * - Discovery via verified non-Meta providers: PublicWeb, RemoteReclip, DirectManifest.
  * - Historical backfill snapshot sorted newest to oldest (1..N).
  * - Sequential execution, strictly preserving historical queue order.
- * - MAX_UPLOADS_PER_DAY = 5 enforced persistently.
+ * - MAX_UPLOADS_PER_DAY = 2 enforced persistently alongside global publishing schedule.
  * - Checkpoints advanced ONLY after verified successful YouTube upload.
  * - Failures preserved and never silently skipped.
  * - Newly discovered Reels tracked in separate NEW_ARRIVAL queue without mutating historical positions.
@@ -35,6 +35,8 @@ import {
   DiscoveredReelCandidate,
 } from '@/types/backfill';
 import { Repository } from '../db/repository';
+import { GlobalPublishingGateService } from '../services/globalPublishingGateService';
+import { DriveShortsSchedulerService } from '../queue/DriveShortsSchedulerService';
 
 export interface UploadResult {
   success: boolean;
@@ -144,7 +146,7 @@ export function validateReconciliationMatch(params: {
 }
 
 export class InstagramBackfillService {
-  public static readonly MAX_UPLOADS_PER_DAY = 5;
+  public static readonly MAX_UPLOADS_PER_DAY = 2;
 
   private static webProvider = new PublicWebBackfillProvider();
   private static remoteProvider = new RemoteReclipBackfillProvider();
@@ -400,7 +402,7 @@ export class InstagramBackfillService {
 
   /**
    * Executes a daily processing run for the profile:
-   * - Strictly adheres to MAX_UPLOADS_PER_DAY = 5.
+   * - Strictly adheres to global publishing schedule (default 2/day, 12:00 & 18:30 Asia/Kolkata, 6h interval, 14/week).
    * - Processes sequentially in historical order.
    * - Advances checkpoint ONLY after confirmed YouTube upload.
    * - Never skips failed reels silently.
@@ -409,6 +411,7 @@ export class InstagramBackfillService {
     profileId: string,
     options?: {
       dateStr?: string;
+      nowMs?: number;
       maxItems?: number;
       uploadAdapter?: BackfillUploadAdapter;
       allowRetryFailed?: boolean;
@@ -446,8 +449,16 @@ export class InstagramBackfillService {
       throw new Error('[PRODUCTION_GUARD] An explicit verified production upload adapter must be provided in production mode.');
     }
 
-    const dateStr = options?.dateStr || new Date().toISOString().split('T')[0];
-    const maxItems = options?.maxItems ?? this.MAX_UPLOADS_PER_DAY;
+    const nowMs = options?.nowMs ?? Date.now();
+    const { dailyLimit: effectiveGlobalDailyLimit, schedule } =
+      await GlobalPublishingGateService.getEffectiveDailyLimit();
+    const dateStr =
+      options?.dateStr ||
+      DriveShortsSchedulerService.getTimeContext(nowMs, schedule.timezone || 'Asia/Kolkata').istDate;
+    const maxItems = Math.max(
+      1,
+      Math.min(options?.maxItems ?? effectiveGlobalDailyLimit, effectiveGlobalDailyLimit, this.MAX_UPLOADS_PER_DAY)
+    );
     const results: Array<{
       reelId: string;
       shortcode: string;
@@ -461,6 +472,26 @@ export class InstagramBackfillService {
     let failedCount = 0;
     let pausedQuota = false;
     let stopReason: string | undefined = undefined;
+
+    // Enforce global publishing gatekeeper BEFORE claiming or uploading any Reel
+    const initialGate = await GlobalPublishingGateService.evaluatePublishGate({
+      nowMs,
+      source: 'BACKFILL',
+      dateStrOverride: options?.dateStr,
+    });
+    if (!initialGate.allowed) {
+      const isQuotaBlocked =
+        initialGate.code === 'DAILY_CAP_REACHED' || initialGate.code === 'WEEKLY_CAP_REACHED';
+      return {
+        success: initialGate.code !== 'PAUSED',
+        processedCount: 0,
+        failedCount: 0,
+        pausedQuota: isQuotaBlocked,
+        lastPosition: (await BackfillRepository.getCheckpoint(profileId))?.last_completed_position || 0,
+        reason: initialGate.reason,
+        results: [],
+      };
+    }
 
     // Check daily quota upfront
     const dailyUsage = await BackfillRepository.getDailyUsage(profileId, dateStr);
@@ -479,6 +510,24 @@ export class InstagramBackfillService {
     const availableSlots = Math.min(maxItems, dailyUsage.max_daily_limit - dailyUsage.upload_count);
 
     for (let i = 0; i < availableSlots; i++) {
+      if (i > 0) {
+        const iterationGate = await GlobalPublishingGateService.evaluatePublishGate({
+          nowMs,
+          source: 'BACKFILL',
+          dateStrOverride: options?.dateStr,
+        });
+        if (!iterationGate.allowed) {
+          stopReason = iterationGate.reason;
+          if (
+            iterationGate.code === 'DAILY_CAP_REACHED' ||
+            iterationGate.code === 'WEEKLY_CAP_REACHED'
+          ) {
+            pausedQuota = true;
+          }
+          break;
+        }
+      }
+
       // 1. Claim next reel in line
       const claim = await BackfillRepository.claimNextReel(profileId, {
         dateStr,
@@ -530,6 +579,13 @@ export class InstagramBackfillService {
 
           if (recon.status === 'COMPLETED') {
             processedCount++;
+            try {
+              await GlobalPublishingGateService.recordConfirmedGlobalPublish({
+                nowMs,
+                dateStrOverride: dateStr,
+                dailyLimit: effectiveGlobalDailyLimit,
+              });
+            } catch {}
           }
         } else if (uploadOutcome.success && uploadOutcome.videoId) {
           // Confirmed YouTube Shorts upload
@@ -541,8 +597,16 @@ export class InstagramBackfillService {
             driveFileId: uploadOutcome.driveFileId,
             driveFileUrl: uploadOutcome.driveFileUrl,
             dateStr,
+            processedAtIso: new Date(nowMs).toISOString(),
             receipt: uploadOutcome.receipt,
           });
+          try {
+            await GlobalPublishingGateService.recordConfirmedGlobalPublish({
+              nowMs,
+              dateStrOverride: dateStr,
+              dailyLimit: effectiveGlobalDailyLimit,
+            });
+          } catch {}
 
           processedCount++;
           results.push({

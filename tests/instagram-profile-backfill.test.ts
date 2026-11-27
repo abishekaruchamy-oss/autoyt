@@ -6,14 +6,9 @@
  * Verifies all 12 Mandatory Acceptance Criteria:
  * 1. Discovery: Multiple Reels discovered and metadata stored correctly.
  * 2. Sorting: Historical queue sorted newest to oldest (1..N).
- * 3. Daily limit: Given 25 Reels, only five are successfully processed on Day 1.
- * 4. Checkpoint: Day 2 starts from Reel 6, not Reel 1.
- * 5. Multiple days:
- *    - Day 1: 1–5
- *    - Day 2: 6–10
- *    - Day 3: 11–15
- *    - Day 4: 16–20
- *    - Day 5: 21–25
+ * 3. Daily limit: Given 25 Reels, only two are successfully processed on Day 1 (12:00 & 18:30 IST).
+ * 4. Checkpoint: Day 2 starts from Reel 3, not Reel 1.
+ * 5. Multiple days: 2/day across Days 1..13 (positions 1..25), respecting 14/week limit.
  * 6. Failure recovery: Failed Reel preserved and checkpoint does not silently skip it.
  * 7. Duplicate prevention: Running same discovery twice does not create duplicate Reels.
  * 8. New arrivals: Continuous monitoring puts new Reels in separate queue without altering historical positions.
@@ -45,7 +40,22 @@ async function runBackfillTestSuite() {
   const rawDb = new DatabaseSync(':memory:');
   rawDb.exec(schemaSql);
   const d1 = createSqliteD1Adapter(rawDb);
+  Repository.resetDemo();
   Repository.setD1Database(d1);
+  await Repository.updatePublishingScheduleSettings({
+    is_enabled: true,
+    daily_target: 2,
+    timezone: 'Asia/Kolkata',
+    slots: ['12:00', '18:30'],
+    min_interval_hours: 6.0,
+    weekly_target: 14,
+  });
+
+  const istMs = (dateStr: string, timeStr: string) => {
+    const [y, m, d] = dateStr.split('-').map(Number);
+    const [hh, mm] = timeStr.split(':').map(Number);
+    return Date.UTC(y, m - 1, d, hh, mm, 0, 0) - (5 * 60 + 30) * 60 * 1000;
+  };
 
   console.log('[Setup] In-memory isolated D1 database initialized with Migration 0007.');
 
@@ -120,74 +130,84 @@ async function runBackfillTestSuite() {
   console.log('✓ Historical queue strictly ordered from newest (#1: ReelTest_01) to oldest (#25: ReelTest_25)');
 
   // ==========================================================================
-  // Test 3: Daily Limit (Day 1: Only 5 processed)
+  // Test 3: Daily Limit (Day 1: Approved Max 2 Shorts across 12:00 & 18:30 IST)
   // ==========================================================================
-  console.log('\n[Test 3] Testing Daily Limit Enforcement (Day 1: Max 5 Uploads)...');
-  const day1Res = await InstagramBackfillService.runDailyBatch(profile.id, {
+  console.log('\n[Test 3] Testing Daily Limit Enforcement (Day 1: Max 2 Uploads across approved slots)...');
+  const day1Slot1 = await InstagramBackfillService.runDailyBatch(profile.id, {
     dateStr: '2026-11-21',
+    nowMs: istMs('2026-11-21', '12:00'),
   });
+  assert.strictEqual(day1Slot1.success, true);
+  assert.strictEqual(day1Slot1.processedCount, 1, 'Slot 1 (12:00 IST) must process 1 Reel');
 
-  assert.strictEqual(day1Res.success, true);
-  assert.strictEqual(day1Res.processedCount, 5, 'Day 1 must process exactly 5 Reels');
-  assert.strictEqual(day1Res.lastPosition, 5, 'Checkpoint after Day 1 must be at position 5');
+  const day1Slot2 = await InstagramBackfillService.runDailyBatch(profile.id, {
+    dateStr: '2026-11-21',
+    nowMs: istMs('2026-11-21', '18:30'),
+  });
+  assert.strictEqual(day1Slot2.success, true);
+  assert.strictEqual(day1Slot2.processedCount, 1, 'Slot 2 (18:30 IST) must process 1 Reel (Day 1 total = 2)');
+  assert.strictEqual(day1Slot2.lastPosition, 2, 'Checkpoint after Day 1 must be at position 2');
 
   const day1Usage = await BackfillRepository.getDailyUsage(profile.id, '2026-11-21');
-  assert.strictEqual(day1Usage.upload_count, 5, 'Daily usage count must be 5');
+  assert.strictEqual(day1Usage.upload_count, 2, 'Daily usage count must be 2');
+  assert.strictEqual(day1Usage.max_daily_limit, 2, 'Daily limit must be 2');
 
   // Attempting another run on Day 1 must pause due to quota
   const day1Overrun = await InstagramBackfillService.runDailyBatch(profile.id, {
     dateStr: '2026-11-21',
+    nowMs: istMs('2026-11-21', '21:00'),
   });
   assert.strictEqual(day1Overrun.processedCount, 0, 'Must process 0 additional items on same day');
   assert.strictEqual(day1Overrun.pausedQuota, true, 'Must report pausedQuota = true');
-  console.log('✓ Day 1 limit strictly enforced: exactly 5 processed; subsequent executions safely paused');
+  console.log('✓ Day 1 limit strictly enforced: exactly 2 processed; subsequent executions safely paused');
 
   // ==========================================================================
-  // Test 4: Checkpoint Continuity (Day 2 starts from Reel 6, NOT Reel 1)
+  // Test 4: Checkpoint Continuity (Day 2 starts from Reel 3, NOT Reel 1)
   // ==========================================================================
   console.log('\n[Test 4] Testing Checkpoint Continuity on Day 2...');
   const checkpointBeforeDay2 = await BackfillRepository.getCheckpoint(profile.id);
-  assert.strictEqual(checkpointBeforeDay2?.last_completed_position, 5, 'Checkpoint before Day 2 must be 5');
+  assert.strictEqual(checkpointBeforeDay2?.last_completed_position, 2, 'Checkpoint before Day 2 must be 2');
 
-  const day2Res = await InstagramBackfillService.runDailyBatch(profile.id, {
+  const day2Slot1 = await InstagramBackfillService.runDailyBatch(profile.id, {
     dateStr: '2026-11-22',
+    nowMs: istMs('2026-11-22', '12:00'),
   });
+  assert.strictEqual(day2Slot1.processedCount, 1, 'Day 2 Slot 1 must process 1 Reel');
+  assert.strictEqual(day2Slot1.results[0].historicalPosition, 3, 'Day 2 FIRST reel must be position 3');
+  assert.strictEqual(day2Slot1.results[0].shortcode, 'ReelTest_03', 'First processed reel must be ReelTest_03');
 
-  assert.strictEqual(day2Res.processedCount, 5, 'Day 2 must process 5 Reels');
-  assert.strictEqual(day2Res.results[0].historicalPosition, 6, 'Day 2 FIRST reel must be position 6');
-  assert.strictEqual(day2Res.results[0].shortcode, 'ReelTest_06', 'First processed reel must be ReelTest_06');
-  assert.strictEqual(day2Res.lastPosition, 10, 'Checkpoint after Day 2 must be position 10');
-  console.log('✓ Checkpoint continuity verified: Day 2 started seamlessly at Reel 6 (ReelTest_06) and advanced to 10');
+  const day2Slot2 = await InstagramBackfillService.runDailyBatch(profile.id, {
+    dateStr: '2026-11-22',
+    nowMs: istMs('2026-11-22', '18:30'),
+  });
+  assert.strictEqual(day2Slot2.processedCount, 1, 'Day 2 Slot 2 must process 1 Reel');
+  assert.strictEqual(day2Slot2.lastPosition, 4, 'Checkpoint after Day 2 must be position 4');
+  console.log('✓ Checkpoint continuity verified: Day 2 started seamlessly at Reel 3 (ReelTest_03) and advanced to 4');
 
   // ==========================================================================
-  // Test 5: Multiple Days (Day 1: 1-5, Day 2: 6-10, Day 3: 11-15, Day 4: 16-20, Day 5: 21-25)
+  // Test 5: Multi-Day Progression (Days 3..13: positions 5..25 at 2 Shorts/day)
   // ==========================================================================
-  console.log('\n[Test 5] Testing Multi-Day Simulation (Days 3, 4, 5)...');
-  // Day 3: 11–15
-  const day3Res = await InstagramBackfillService.runDailyBatch(profile.id, { dateStr: '2026-11-23' });
-  assert.strictEqual(day3Res.processedCount, 5);
-  assert.strictEqual(day3Res.results[0].historicalPosition, 11);
-  assert.strictEqual(day3Res.results[4].historicalPosition, 15);
-  assert.strictEqual(day3Res.lastPosition, 15);
-
-  // Day 4: 16–20
-  const day4Res = await InstagramBackfillService.runDailyBatch(profile.id, { dateStr: '2026-11-24' });
-  assert.strictEqual(day4Res.processedCount, 5);
-  assert.strictEqual(day4Res.results[0].historicalPosition, 16);
-  assert.strictEqual(day4Res.results[4].historicalPosition, 20);
-  assert.strictEqual(day4Res.lastPosition, 20);
-
-  // Day 5: 21–25
-  const day5Res = await InstagramBackfillService.runDailyBatch(profile.id, { dateStr: '2026-11-25' });
-  assert.strictEqual(day5Res.processedCount, 5);
-  assert.strictEqual(day5Res.results[0].historicalPosition, 21);
-  assert.strictEqual(day5Res.results[4].historicalPosition, 25);
-  assert.strictEqual(day5Res.lastPosition, 25);
+  console.log('\n[Test 5] Testing Multi-Day Simulation (Days 3..13 at 2/day, 14/week)...');
+  for (let dayOffset = 2; dayOffset < 13; dayOffset++) {
+    const dt = new Date(Date.UTC(2026, 10, 21 + dayOffset)).toISOString().slice(0, 10);
+    const r1 = await InstagramBackfillService.runDailyBatch(profile.id, {
+      dateStr: dt,
+      nowMs: istMs(dt, '12:00'),
+    });
+    assert.strictEqual(r1.processedCount, 1, `Expected 1 processed at 12:00 on ${dt}`);
+    if (dayOffset < 12) {
+      const r2 = await InstagramBackfillService.runDailyBatch(profile.id, {
+        dateStr: dt,
+        nowMs: istMs(dt, '18:30'),
+      });
+      assert.strictEqual(r2.processedCount, 1, `Expected 1 processed at 18:30 on ${dt}`);
+    }
+  }
 
   const finalCheckpoint = await BackfillRepository.getCheckpoint(profile.id);
   assert.strictEqual(finalCheckpoint?.last_completed_position, 25);
   assert.strictEqual(finalCheckpoint?.status, 'COMPLETED');
-  console.log('✓ Multi-day progression verified across 5 days (1-5, 6-10, 11-15, 16-20, 21-25), status COMPLETED');
+  console.log('✓ Multi-day progression verified across 13 days (2/day, 1..25), status COMPLETED');
 
   // ==========================================================================
   // Test 6: Failure Recovery & Non-Skipping Guarantee
@@ -210,31 +230,39 @@ async function runBackfillTestSuite() {
 
   const profileB = profileBRes.profile!;
 
-  // Execute with adapter that fails Reel 2
-  const failBatchRes = await InstagramBackfillService.runDailyBatch(profileB.id, {
-    dateStr: '2026-11-26',
-    uploadAdapter: async (reel) => {
-      if (reel.shortcode === 'FailReel_02') {
-        return { success: false, error: 'Simulated video stream decode failure' };
-      }
-      return { success: true, videoId: `yt_${reel.shortcode}` };
-    },
+  // Execute Reel 1 in Slot 1 (12:00 IST) and fail Reel 2 in Slot 2 (18:30 IST)
+  const adapterWithFail2 = async (reel: any) => {
+    if (reel.shortcode === 'FailReel_02') {
+      return { success: false, error: 'Simulated video stream decode failure' };
+    }
+    return { success: true, videoId: `yt_${reel.shortcode}` };
+  };
+  const failSlot1 = await InstagramBackfillService.runDailyBatch(profileB.id, {
+    dateStr: '2026-12-05',
+    nowMs: istMs('2026-12-05', '12:00'),
+    uploadAdapter: adapterWithFail2,
+  });
+  const failSlot2 = await InstagramBackfillService.runDailyBatch(profileB.id, {
+    dateStr: '2026-12-05',
+    nowMs: istMs('2026-12-05', '18:30'),
+    uploadAdapter: adapterWithFail2,
   });
 
-  assert.strictEqual(failBatchRes.processedCount, 1, 'Reel 1 processed');
-  assert.strictEqual(failBatchRes.failedCount, 1, 'Reel 2 failed');
-  assert.strictEqual(failBatchRes.lastPosition, 1, 'Checkpoint must NOT advance past Reel 1');
+  assert.strictEqual(failSlot1.processedCount, 1, 'Reel 1 processed');
+  assert.strictEqual(failSlot2.failedCount, 1, 'Reel 2 failed');
+  assert.strictEqual(failSlot2.lastPosition, 1, 'Checkpoint must NOT advance past Reel 1');
 
   const cpFail = await BackfillRepository.getCheckpoint(profileB.id);
   assert.strictEqual(cpFail?.last_completed_position, 1, 'Checkpoint remains at position 1');
 
-  const failedReel = await BackfillRepository.getReelById(failBatchRes.results[1].reelId);
+  const failedReel = await BackfillRepository.getReelById(failSlot2.results[0].reelId);
   assert.strictEqual(failedReel?.processing_status, 'FAILED');
   assert.strictEqual(failedReel?.historical_position, 2, 'Failed reel preserves its position');
 
   // Next run: verify that Reel 3 is NOT processed instead of Reel 2 (no silent skipping)
   const nextAttempt = await InstagramBackfillService.runDailyBatch(profileB.id, {
-    dateStr: '2026-11-27',
+    dateStr: '2026-12-06',
+    nowMs: istMs('2026-12-06', '12:00'),
   });
   assert.strictEqual(nextAttempt.processedCount, 0, 'Cannot skip failed Reel 2 to process Reel 3');
   assert.ok(nextAttempt.reason?.includes('previously failed'), 'Reason reports failed item preventing progression');
@@ -301,7 +329,8 @@ async function runBackfillTestSuite() {
 
   // Run with adapter that returns uncertain outcome (network drop)
   const ambRun = await InstagramBackfillService.runDailyBatch(profileC.id, {
-    dateStr: '2026-11-28',
+    dateStr: '2026-12-08',
+    nowMs: istMs('2026-12-08', '12:00'),
     uploadAdapter: async () => ({
       success: false,
       uncertain: true,
@@ -341,15 +370,25 @@ async function runBackfillTestSuite() {
   );
   const profileD = profileDRes.profile!;
 
-  // Fill daily quota
-  const run1 = await InstagramBackfillService.runDailyBatch(profileD.id, { dateStr: '2026-11-29' });
-  assert.strictEqual(run1.processedCount, 5);
+  // Fill daily quota (2 Shorts across 12:00 & 18:30 IST)
+  const run1a = await InstagramBackfillService.runDailyBatch(profileD.id, {
+    dateStr: '2026-12-10',
+    nowMs: istMs('2026-12-10', '12:00'),
+  });
+  const run1b = await InstagramBackfillService.runDailyBatch(profileD.id, {
+    dateStr: '2026-12-10',
+    nowMs: istMs('2026-12-10', '18:30'),
+  });
+  assert.strictEqual(run1a.processedCount + run1b.processedCount, 2);
 
-  // Attempt 6th upload
-  const run2 = await InstagramBackfillService.runDailyBatch(profileD.id, { dateStr: '2026-11-29' });
+  // Attempt 3rd upload on same day
+  const run2 = await InstagramBackfillService.runDailyBatch(profileD.id, {
+    dateStr: '2026-12-10',
+    nowMs: istMs('2026-12-10', '21:00'),
+  });
   assert.strictEqual(run2.processedCount, 0);
   assert.strictEqual(run2.pausedQuota, true);
-  assert.ok(run2.reason?.includes('Daily upload quota already reached'));
+  assert.ok(run2.reason?.includes('Daily'));
   console.log('✓ Free-tier quota enforced: Operation pauses gracefully when limit reached with zero paid fallbacks');
 
   // ==========================================================================

@@ -7,7 +7,7 @@
  * - Operates entirely in isolated `ig_backfill_*` tables (Migration 0007).
  * - Zero modification or reads from existing production tables (`reels`, `monitored_profiles`, etc.).
  * - Preserves strict sequential historical ordering (1 to N, newest to oldest).
- * - Daily quota tracking (MAX_UPLOADS_PER_DAY = 5).
+ * - Daily quota tracking (MAX_UPLOADS_PER_DAY = 2).
  * - Leased locking to guarantee exactly 1 item processes at a time.
  * - Persistent checkpoints updated only after confirmed YouTube uploads.
  * - Non-Meta provider health tracking.
@@ -16,6 +16,8 @@
 import { getD1Database } from '../db/d1Client';
 import { isGenuineYouTubeVideoId } from './InstagramBackfillService';
 import { VerifiedUploadReceipt, verifyReceiptSignature, isReceiptExpired } from './uploadProvenance';
+import { DriveShortsSchedulerService } from '../queue/DriveShortsSchedulerService';
+import { GlobalPublishingGateService } from '../services/globalPublishingGateService';
 import {
   BackfillProfile,
   BackfillReel,
@@ -32,7 +34,7 @@ import {
 } from '@/types/backfill';
 
 function getIsoDate(date: Date = new Date()): string {
-  return date.toISOString().split('T')[0];
+  return DriveShortsSchedulerService.getTimeContext(date.getTime(), 'Asia/Kolkata').istDate;
 }
 
 export class BackfillRepository {
@@ -507,14 +509,24 @@ export class BackfillRepository {
   }
 
   // ==========================================================================
-  // 4. Daily Usage Enforcement (MAX_UPLOADS_PER_DAY = 5)
+  // 4. Daily Usage Enforcement (MAX_UPLOADS_PER_DAY = 2 / Global Schedule)
   // ==========================================================================
+
+  private static async resolveEffectiveBackfillDailyLimit(): Promise<number> {
+    try {
+      const { dailyLimit } = await GlobalPublishingGateService.getEffectiveDailyLimit();
+      return Math.max(1, dailyLimit);
+    } catch {
+      return 2;
+    }
+  }
 
   static async getDailyUsage(
     profileId: string,
     dateStr: string = getIsoDate()
   ): Promise<BackfillDailyUsage> {
     const d1 = this.getDb();
+    const effectiveGlobalLimit = await this.resolveEffectiveBackfillDailyLimit();
     let row = await d1
       .prepare('SELECT * FROM ig_backfill_daily_usage WHERE profile_id = ? AND usage_date = ?')
       .bind(profileId, dateStr)
@@ -527,9 +539,9 @@ export class BackfillRepository {
         .prepare(`
           INSERT OR IGNORE INTO ig_backfill_daily_usage (
             id, profile_id, usage_date, upload_count, max_daily_limit, created_at, updated_at
-          ) VALUES (?, ?, ?, 0, 5, ?, ?)
+          ) VALUES (?, ?, ?, 0, ?, ?, ?)
         `)
-        .bind(id, profileId, dateStr, now, now)
+        .bind(id, profileId, dateStr, effectiveGlobalLimit, now, now)
         .run();
 
       row = await d1
@@ -538,12 +550,13 @@ export class BackfillRepository {
         .first<any>();
     }
 
+    const rowLimit = Number(row.max_daily_limit || effectiveGlobalLimit);
     return {
       id: row.id,
       profile_id: row.profile_id,
       usage_date: row.usage_date,
       upload_count: Number(row.upload_count || 0),
-      max_daily_limit: Number(row.max_daily_limit || 5),
+      max_daily_limit: Math.max(1, Math.min(rowLimit, effectiveGlobalLimit)),
       created_at: row.created_at,
       updated_at: row.updated_at,
     };
@@ -802,10 +815,11 @@ export class BackfillRepository {
     driveFileId?: string;
     driveFileUrl?: string;
     dateStr?: string;
+    processedAtIso?: string;
     receipt?: VerifiedUploadReceipt;
   }): Promise<void> {
     const d1 = this.getDb();
-    const nowIso = new Date().toISOString();
+    const nowIso = payload.processedAtIso || new Date().toISOString();
     const dateStr = payload.dateStr || getIsoDate();
 
     // Ensure consumed receipts table exists for replay prevention
@@ -1188,21 +1202,25 @@ export class BackfillRepository {
       );
     }
 
-    // Atomic Statement 4: Increment daily usage
+    // Atomic Statement 4: Increment daily usage (respecting approved daily limit default 2)
     const usageId = `usage_${payload.profileId}_${dateStr}`;
+    const effectiveDailyLimit = await this.resolveEffectiveBackfillDailyLimit();
     batchStatements.push(
       d1.prepare(`
         INSERT INTO ig_backfill_daily_usage (id, profile_id, usage_date, upload_count, max_daily_limit, created_at, updated_at)
-        VALUES (?, ?, ?, 1, 5, ?, ?)
+        VALUES (?, ?, ?, 1, ?, ?, ?)
         ON CONFLICT(profile_id, usage_date) DO UPDATE SET
           upload_count = upload_count + 1,
+          max_daily_limit = MIN(max_daily_limit, ?),
           updated_at = ?
       `).bind(
         usageId,
         payload.profileId,
         dateStr,
+        effectiveDailyLimit,
         nowIso,
         nowIso,
+        effectiveDailyLimit,
         nowIso
       )
     );
@@ -1531,10 +1549,11 @@ export class BackfillRepository {
     const providerHealth = await this.getAllProviderHealth();
 
     if (!profile) {
+      const effectiveGlobalLimit = await this.resolveEffectiveBackfillDailyLimit();
       return {
         profile: null,
         checkpoint: null,
-        todayUsage: { upload_count: 0, max_daily_limit: 5, usage_date: today },
+        todayUsage: { upload_count: 0, max_daily_limit: effectiveGlobalLimit, usage_date: today },
         totalDiscovered: 0,
         historicalInventoryCount: 0,
         completedCount: 0,

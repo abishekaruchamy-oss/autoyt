@@ -15,6 +15,7 @@ import { DriveShortsPipeline, PublishVideoResult } from '../pipeline/DriveShorts
 import { DriveShortsSchedulerService } from '../queue/DriveShortsSchedulerService';
 import { getValidDriveAccessToken, getValidYouTubeAccessToken } from './googleAuthService';
 import { GlobalDuplicatePreventionService } from './globalDuplicatePreventionService';
+import { GlobalPublishingGateService } from './globalPublishingGateService';
 import {
   OldVideosPublishingSettings,
   MasterReel,
@@ -172,50 +173,24 @@ export class OldVideosManagerService {
     nowMs?: number;
   } = {}): Promise<{ success: boolean; shortcode?: string; youtubeVideoId?: string; error?: string }> {
     const nowMs = options.nowMs ?? Date.now();
-    const schedule = await Repository.getPublishingScheduleSettings();
+    const oldSettings = await this.getSettings();
+    const gate = await GlobalPublishingGateService.evaluatePublishGate({
+      nowMs,
+      source: 'OLD_VIDEOS',
+      maxDailyOverride: oldSettings.max_historical_per_day,
+    });
 
-    // Hard server-side pause and quota enforcement across historical queue too
-    if (!schedule.is_enabled) {
+    if (!gate.allowed) {
       return {
         success: false,
-        error: 'Publishing schedule is currently paused (is_enabled = 0). Old videos publishing blocked.',
+        error:
+          gate.code === 'PAUSED'
+            ? 'Publishing schedule is currently paused (is_enabled = 0). Old videos publishing blocked.'
+            : gate.reason,
       };
     }
 
-    const ctxTime = DriveShortsSchedulerService.getTimeContext(nowMs, schedule.timezone);
-    const quota = await Repository.getDailyPublishingQuota(ctxTime.istDate);
-    const publishedToday = quota?.successful_uploads_count || 0;
-    if (publishedToday >= schedule.daily_target) {
-      return {
-        success: false,
-        error: `Daily publishing limit reached (${publishedToday}/${schedule.daily_target}). Old videos publishing held until next day.`,
-      };
-    }
-
-    const weeklyTarget = Math.max(1, schedule.weekly_target || schedule.daily_target * 7 || 14);
-    const publishedWeek = await Repository.getWeeklyPublishingCount(ctxTime.istDate);
-    if (publishedWeek >= weeklyTarget) {
-      return {
-        success: false,
-        error: `Weekly publishing limit reached (${publishedWeek}/${weeklyTarget}). Old videos publishing held.`,
-      };
-    }
-
-    const minIntervalHours = Number(schedule.min_interval_hours || 0);
-    if (minIntervalHours > 0) {
-      const lastIso = await Repository.getLastDriveUploadTimestamp();
-      if (lastIso) {
-        const lastMs = new Date(lastIso).getTime();
-        const elapsedMs = nowMs - lastMs;
-        const requiredMs = minIntervalHours * 3600000;
-        if (!Number.isNaN(lastMs) && elapsedMs >= 0 && elapsedMs < requiredMs) {
-          return {
-            success: false,
-            error: `Minimum publishing interval (${minIntervalHours}h) has not elapsed since last upload.`,
-          };
-        }
-      }
-    }
+    const ctxTime = { istDate: gate.dateStr, istTime: gate.timeStr };
 
     const candidate = await this.selectNextPublishingCandidate();
     if (!candidate || !candidate.drive_file_id) {

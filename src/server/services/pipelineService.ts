@@ -39,6 +39,7 @@ import {
   validateAndSanitizeYouTubeMetadata,
 } from '../metadata/TopicMetadataService';
 import { GlobalDuplicatePreventionService } from './globalDuplicatePreventionService';
+import { GlobalPublishingGateService } from './globalPublishingGateService';
 
 function cleanCaptionText(rawCaption: string | undefined, shortcode: string): string {
   const stripped = stripCreatorAttribution(rawCaption || '');
@@ -49,6 +50,7 @@ export interface PipelineSyncOptions {
   profileId?: string;
   force?: boolean;
   sandbox?: boolean;
+  nowMs?: number;
 }
 
 export interface PipelineSyncResult {
@@ -261,20 +263,29 @@ export class PipelineService {
 
           result.jobsProcessed += 1;
 
-          // If video source is available and both services are connected, enforce daily upload cap before live upload
+          // If video source is available and both services are connected, enforce global publishing gatekeeper before live upload
+          const isProductionEnv =
+            process.env.ENVIRONMENT === 'production' ||
+            process.env.AUTOSHORTS_PRODUCTION_MODE === 'true';
+
           if (
             reel.video_source_url &&
             driveToken &&
             youtubeToken &&
-            !options?.sandbox &&
-            readiness.daily_uploads_used + uploadsThisRun >= automation.max_uploads_per_day
+            (!options?.sandbox || isProductionEnv)
           ) {
-            await Repository.updateUploadJob(job.id, {
-              status: 'MEDIA_AVAILABLE',
-              error_details: `Daily upload cap reached (${readiness.daily_uploads_used + uploadsThisRun}/${automation.max_uploads_per_day}). Queued for next quota window.`,
+            const syncGate = await GlobalPublishingGateService.evaluatePublishGate({
+              nowMs: options?.nowMs,
+              source: 'SYNC_POLLING',
             });
-            result.details.push(`Job ${job.id} queued: Daily upload limit reached.`);
-            continue;
+            if (!syncGate.allowed) {
+              await Repository.updateUploadJob(job.id, {
+                status: 'MEDIA_AVAILABLE',
+                error_details: syncGate.reason,
+              });
+              result.details.push(`Job ${job.id} held by publishing gate (${syncGate.code}): ${syncGate.reason}`);
+              continue;
+            }
           }
 
           if (reel.video_source_url && driveToken && youtubeToken) {
@@ -293,7 +304,9 @@ export class PipelineService {
                 driveToken,
                 youtubeToken,
                 automation.drive_folder_name,
-                targetVisibility
+                targetVisibility,
+                options?.nowMs,
+                Boolean(options?.sandbox && !isProductionEnv)
               );
               uploadsThisRun += 1;
               result.jobsSucceeded += 1;
@@ -359,10 +372,37 @@ export class PipelineService {
     driveToken: string,
     youtubeToken: string,
     driveFolderName: string,
-    defaultVisibility: 'public' | 'unlisted' | 'private'
+    defaultVisibility: 'public' | 'unlisted' | 'private',
+    nowMs?: number,
+    sandbox: boolean = false
   ): Promise<UploadJob> {
     if (!reel.video_source_url) {
       throw new Error('Video source URL is required for upload.');
+    }
+
+    const shortcode = reel.reel_id.replace(/^reel_/, '');
+    try {
+      const claim = await GlobalDuplicatePreventionService.claimOrRegisterReelAtomic({
+        inputUrl: reel.permalink || `https://www.instagram.com/reel/${shortcode}/`,
+        source: 'SYNC_POLLING',
+        jobId,
+      });
+      if (!claim.claimed) {
+        if (claim.status === 'DUPLICATE_ALREADY_PUBLISHED' && claim.youtubeVideoId) {
+          const existing = await Repository.updateUploadJob(jobId, {
+            status: 'COMPLETED',
+            youtube_video_id: claim.youtubeVideoId,
+            youtube_video_url: claim.youtubeVideoUrl || `https://youtube.com/shorts/${claim.youtubeVideoId}`,
+            error_details: null,
+          });
+          return existing!;
+        }
+        throw new Error(claim.error || `Upload locked (${claim.status})`);
+      }
+    } catch (claimErr) {
+      if (!(claimErr instanceof Error && claimErr.message.includes('no such table'))) {
+        throw claimErr;
+      }
     }
 
     // Step 1: Downloading & Google Drive Archival
@@ -440,16 +480,35 @@ export class PipelineService {
         status: 'COMPLETED',
         youtube_video_id: ytResult.videoId,
         youtube_video_url: ytResult.videoUrl,
+        youtube_privacy_status: effectiveVisibility,
         encrypted_youtube_upload_session_uri: ytResult.sessionUri ? encryptToken(ytResult.sessionUri) : null,
-        completed_at: new Date().toISOString(),
+        completed_at: new Date(nowMs ?? Date.now()).toISOString(),
         error_details: null,
       });
+
+      try {
+        await GlobalDuplicatePreventionService.recordSuccessfulPublication({
+          shortcode,
+          youtubeVideoId: ytResult.videoId,
+          youtubeVideoUrl: ytResult.videoUrl,
+          driveFileId: driveResult.fileId,
+          jobId,
+        });
+      } catch (regErr) {
+        if (!(regErr instanceof Error && regErr.message.includes('no such table'))) {
+          throw regErr;
+        }
+      }
+
+      if (!sandbox) {
+        await GlobalPublishingGateService.recordConfirmedGlobalPublish({ nowMs });
+      }
 
       await Repository.logActivity(
         'YOUTUBE_UPLOAD',
         `Published YouTube Short: "${ytResult.title}"`,
         username,
-        { videoId: ytResult.videoId, videoUrl: ytResult.videoUrl, visibility: defaultVisibility }
+        { videoId: ytResult.videoId, videoUrl: ytResult.videoUrl, visibility: effectiveVisibility }
       );
 
       return completedJob!;
@@ -464,6 +523,12 @@ export class PipelineService {
         encrypted_youtube_upload_session_uri: enc,
         error_details: errMsg,
       });
+
+      if (status === 'AMBIGUOUS_UPLOAD') {
+        try {
+          await GlobalDuplicatePreventionService.markReconciliationRequired(shortcode, errMsg, jobId, driveResult.fileId);
+        } catch {}
+      }
 
       await Repository.logActivity(
         'UPLOAD_FAILED',
@@ -485,6 +550,7 @@ export class PipelineService {
       directVideoUrl?: string;
       captionOverride?: string;
       visibility?: 'public' | 'unlisted' | 'private';
+      nowMs?: number;
     }
   ): Promise<UploadJob> {
     const job = await Repository.getUploadJobById(jobId);
@@ -537,7 +603,12 @@ export class PipelineService {
         (job.account_username && job.account_username !== 'creator' ? job.account_username : 'creator');
 
       const targetCaption = options?.captionOverride || job.caption;
-      const targetVisibility = options?.visibility || automation.default_visibility || 'public';
+      const isStagingEnv =
+        process.env.ENVIRONMENT === 'staging' ||
+        process.env.PASSIVE_STAGING_MODE === 'true';
+      const targetVisibility = isStagingEnv
+        ? 'private'
+        : (options?.visibility || automation.default_visibility || 'private');
 
       await Repository.updateUploadJob(jobId, {
         status: 'RETRYING',
@@ -636,7 +707,20 @@ export class PipelineService {
         }
       }
 
-      // 2. Determine video stream source:
+      // 2. Enforce global publishing gatekeeper (daily/weekly caps, 6h interval, slots) before initiating any new upload
+      const retryGate = await GlobalPublishingGateService.evaluatePublishGate({
+        nowMs: options?.nowMs,
+        source: 'RETRY',
+      });
+      if (!retryGate.allowed) {
+        await Repository.updateUploadJob(jobId, {
+          status: 'MEDIA_AVAILABLE',
+          error_details: retryGate.reason,
+        });
+        throw new Error(retryGate.reason);
+      }
+
+      // 3. Determine video stream source:
       // When a Drive backup exists, use the authenticated Drive download stream as the retry source
       let videoSourceUrl: string;
       let sourceHeaders: Record<string, string> | undefined = undefined;
@@ -850,12 +934,29 @@ export class PipelineService {
         youtube_video_url: ytResult.videoUrl,
         youtube_privacy_status: verifiedPrivacy,
         encrypted_youtube_upload_session_uri: finalSession ? encryptToken(finalSession) : null,
-        completed_at: new Date().toISOString(),
+        completed_at: new Date(options?.nowMs ?? Date.now()).toISOString(),
         error_details: null,
       });
 
       await Repository.recordReel(job.reel_id, job.instagram_account_id, job.original_reel_url);
       ReelDeduplicationStore.recordReel(job.reel_id);
+
+      const retriedShortcode = job.shortcode || job.reel_id.replace(/^reel_/, '');
+      try {
+        await GlobalDuplicatePreventionService.recordSuccessfulPublication({
+          shortcode: retriedShortcode,
+          youtubeVideoId: ytResult.videoId,
+          youtubeVideoUrl: ytResult.videoUrl,
+          driveFileId: job.drive_file_id || undefined,
+          jobId: job.id,
+        });
+      } catch (regErr) {
+        if (!(regErr instanceof Error && regErr.message.includes('no such table'))) {
+          throw regErr;
+        }
+      }
+
+      await GlobalPublishingGateService.recordConfirmedGlobalPublish({ nowMs: options?.nowMs });
 
       await Repository.logActivity(
         'YOUTUBE_UPLOAD',
@@ -901,6 +1002,7 @@ export class PipelineService {
     options?: {
       sandbox?: boolean;
       mockStream?: boolean;
+      nowMs?: number;
       queueContext?: { itemId: string; leaseToken: string };
     }
   ): Promise<UploadJob> {
@@ -1233,40 +1335,35 @@ export class PipelineService {
       process.env.ENVIRONMENT === 'staging' ||
       process.env.PASSIVE_STAGING_MODE === 'true';
 
+    const isProductionEnv =
+      process.env.ENVIRONMENT === 'production' ||
+      process.env.AUTOSHORTS_PRODUCTION_MODE === 'true';
+
     // In staging, hard-enforce 'private' regardless of any payload or setting to guarantee zero public publishing
     const visibility = isStagingEnv
       ? 'private'
-      : (payload.visibility || automation.default_visibility || 'public');
+      : (payload.visibility || automation.default_visibility || 'private');
     const folderName = automation.drive_folder_name || 'Instagram Reels Backup';
 
-    if (!options?.sandbox) {
-      // 8a. Server-Side Strict Publishing Schedule Pause Enforcement
-      const schedule = await Repository.getPublishingScheduleSettings();
-      if (!schedule.is_enabled) {
-        const pausedJob = await Repository.updateUploadJob(job.id, {
+    if (!options?.sandbox || isProductionEnv) {
+      // 8a. Server-Side Global Publishing Gatekeeper (pause, daily/weekly caps, 6h interval, slots)
+      const gate = await GlobalPublishingGateService.evaluatePublishGate({
+        nowMs: options?.nowMs,
+        source: 'MANUAL_SUBMISSION',
+      });
+      if (!gate.allowed) {
+        const heldJob = await Repository.updateUploadJob(job.id, {
           status: 'MEDIA_AVAILABLE',
-          error_details:
-            'Publishing schedule is currently paused (is_enabled = 0). Reel media resolved and safely stored as MEDIA_AVAILABLE without publishing.',
+          error_details: gate.reason,
         });
-        await Repository.logActivity(
-          'PIPELINE_PAUSED',
-          `Publishing schedule is paused (is_enabled = 0). Reel #${shortcode} safely held in MEDIA_AVAILABLE without YouTube upload.`,
-          resolvedUsername
-        );
-        return pausedJob!;
-      }
-
-      const todayUploads = await Repository.getTodayCompletedUploadsCount();
-      const effectiveDailyLimit = Math.min(
-        automation.max_uploads_per_day || 2,
-        schedule.daily_target || 2
-      );
-      if (todayUploads >= effectiveDailyLimit) {
-        const cappedJob = await Repository.updateUploadJob(job.id, {
-          status: 'MEDIA_AVAILABLE',
-          error_details: `Daily upload limit reached (${todayUploads}/${effectiveDailyLimit} today). Media resolved and queued without exceeding daily cap.`,
-        });
-        return cappedJob!;
+        if (gate.code === 'PAUSED') {
+          await Repository.logActivity(
+            'PIPELINE_PAUSED',
+            `Publishing schedule is paused (is_enabled = 0). Reel #${shortcode} safely held in MEDIA_AVAILABLE without YouTube upload.`,
+            resolvedUsername
+          );
+        }
+        return heldJob!;
       }
     }
 
@@ -1427,7 +1524,7 @@ export class PipelineService {
         youtube_video_url: ytResult.videoUrl,
         youtube_privacy_status: verifiedPrivacy,
         encrypted_youtube_upload_session_uri: ytResult.sessionUri ? encryptToken(ytResult.sessionUri) : null,
-        completed_at: new Date().toISOString(),
+        completed_at: new Date(options?.nowMs ?? Date.now()).toISOString(),
         error_details: null,
       });
 
@@ -1443,6 +1540,10 @@ export class PipelineService {
         driveFileId: driveResult.fileId,
         jobId: job.id,
       });
+
+      if (!options?.sandbox) {
+        await GlobalPublishingGateService.recordConfirmedGlobalPublish({ nowMs: options?.nowMs });
+      }
 
       await Repository.logActivity(
         'YOUTUBE_UPLOAD',

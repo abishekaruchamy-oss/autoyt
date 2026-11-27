@@ -99,6 +99,7 @@ async function runRecoveryTests() {
   console.log('\n[Test 2] Testing Google Drive authenticated stream selection on retry...');
   const { rawDb, d1 } = createFreshD1();
   Repository.setD1Database(d1);
+  await Repository.updatePublishingScheduleSettings({ is_enabled: true });
 
   // Setup mock Google credentials
   await Repository.saveGoogleCredentials({
@@ -176,7 +177,9 @@ async function runRecoveryTests() {
   };
 
   try {
-    const retriedJob = await PipelineService.retryJob(backedUpJob.id);
+    const retriedJob = await PipelineService.retryJob(backedUpJob.id, {
+      nowMs: Date.UTC(2026, 10, 26, 6, 30, 0), // 12:00 IST
+    });
     assert.strictEqual(retriedJob.status, 'COMPLETED');
     assert.strictEqual(retriedJob.youtube_video_id, 'yt_video_from_drive_success');
 
@@ -214,7 +217,9 @@ async function runRecoveryTests() {
 
   let preUploadFailed = false;
   try {
-    await PipelineService.retryJob(preUploadJob.id);
+    await PipelineService.retryJob(preUploadJob.id, {
+      nowMs: Date.UTC(2026, 10, 26, 13, 0, 0), // 18:30 IST (6.5h later)
+    });
   } catch (err: any) {
     preUploadFailed = true;
   }
@@ -266,7 +271,9 @@ async function runRecoveryTests() {
 
   let midUploadErrorCaught = false;
   try {
-    await PipelineService.retryJob(midUploadJob.id);
+    await PipelineService.retryJob(midUploadJob.id, {
+      nowMs: Date.UTC(2026, 10, 27, 6, 30, 0), // Next IST day 12:00 IST
+    });
   } catch (err) {
     midUploadErrorCaught = true;
   }
@@ -336,7 +343,9 @@ async function runRecoveryTests() {
   };
 
   try {
-    const reconciledJob = await PipelineService.retryJob(crashedJob.id);
+    const reconciledJob = await PipelineService.retryJob(crashedJob.id, {
+      nowMs: Date.UTC(2026, 10, 27, 13, 0, 0),
+    });
     assert.strictEqual(reconciledJob.status, 'COMPLETED', 'Job must be marked COMPLETED');
     assert.strictEqual(reconciledJob.youtube_video_id, 'yt_recovered_video_id_9999', 'Must recover exact video ID');
     assert.strictEqual(

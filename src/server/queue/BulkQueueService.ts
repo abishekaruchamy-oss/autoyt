@@ -15,6 +15,7 @@
 
 import { Repository } from '../db/repository';
 import { PipelineService } from '../services/pipelineService';
+import { GlobalPublishingGateService } from '../services/globalPublishingGateService';
 import { extractReelShortcode } from '../media/MediaResolver';
 import { throttleResolverRequest } from '../media/rateLimiter';
 import {
@@ -253,12 +254,32 @@ export class BulkQueueService {
     sandbox?: boolean;
     mockStream?: boolean;
     force?: boolean;
+    nowMs?: number;
   }): Promise<{
     processed: boolean;
     status: string;
     item?: BulkQueueItem | null;
     message?: string;
   }> {
+    const isProductionEnv =
+      process.env.ENVIRONMENT === 'production' ||
+      process.env.AUTOSHORTS_PRODUCTION_MODE === 'true';
+
+    // 0. Enforce global publishing gatekeeper BEFORE claiming a queue lease in live execution
+    if (!options?.sandbox || isProductionEnv) {
+      const gate = await GlobalPublishingGateService.evaluatePublishGate({
+        nowMs: options?.nowMs,
+        source: 'BULK_QUEUE',
+      });
+      if (!gate.allowed) {
+        return {
+          processed: false,
+          status: gate.code === 'PAUSED' ? 'PAUSED' : 'QUOTA_HOLD',
+          message: gate.reason,
+        };
+      }
+    }
+
     // 1. Claim next pending queue item with atomic lease
     const claim = await Repository.claimNextPendingQueueItem(180_000);
 
@@ -301,6 +322,7 @@ export class BulkQueueService {
         {
           sandbox: options?.sandbox,
           mockStream: options?.mockStream,
+          nowMs: options?.nowMs,
           queueContext: {
             itemId: item.id,
             leaseToken: item.lease_token || '',
@@ -309,6 +331,7 @@ export class BulkQueueService {
       );
 
       const isCompleted = job.status === 'COMPLETED';
+      const isDeferred = job.status === 'MEDIA_AVAILABLE';
       const isFailed = job.status === 'FAILED' || job.status === 'WAITING_FOR_AUTHORIZED_MEDIA';
 
       let itemStatus: BulkQueueItemStatus = 'PROCESSING';
@@ -320,11 +343,15 @@ export class BulkQueueService {
         resultSummary = job.youtube_video_id
           ? `YouTube Short: ${job.youtube_video_id}`
           : `Drive File: ${job.drive_file_id || 'Archived'}`;
+      } else if (isDeferred) {
+        itemStatus = 'PENDING';
+        errorDetails = job.error_details || 'Held by publishing schedule gate.';
       } else if (isFailed) {
         itemStatus = 'FAILED';
         errorDetails = job.error_details || 'Processing failed.';
       }
 
+      const releaseLease = isCompleted || isFailed || isDeferred;
       const updatedItem = await Repository.updateBulkQueueItem(
         item.id,
         {
@@ -333,8 +360,8 @@ export class BulkQueueService {
           result_summary: resultSummary,
           error_details: errorDetails,
           completed_at: isCompleted || isFailed ? new Date().toISOString() : null,
-          lease_token: isCompleted || isFailed ? null : item.lease_token,
-          lease_expires_at: isCompleted || isFailed ? null : item.lease_expires_at,
+          lease_token: releaseLease ? null : item.lease_token,
+          lease_expires_at: releaseLease ? null : item.lease_expires_at,
         },
         item.lease_token || undefined
       );

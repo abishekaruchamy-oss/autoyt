@@ -23,6 +23,7 @@ import { GeminiVideoAiService } from '../src/server/services/geminiVideoAiServic
 import { NewReelMonitorService } from '../src/server/services/newReelMonitorService';
 import { OldVideosManagerService } from '../src/server/services/oldVideosManagerService';
 import { ApifyMediaStreamingService } from '../src/server/services/apifyMediaStreamingService';
+import { GlobalPublishingGateService } from '../src/server/services/globalPublishingGateService';
 
 export interface CloudflareEnv {
   DB?: any; // Cloudflare D1 Database binding
@@ -692,25 +693,12 @@ export default {
         try {
           const nowMs = event.scheduledTime || Date.now();
           const cronExpr = event.cron || '';
-          const schedule = await Repository.getPublishingScheduleSettings();
+          const gate = await GlobalPublishingGateService.evaluatePublishGate({ nowMs });
 
-          // Hard global pause boundary across every scheduled trigger
-          if (!schedule.is_enabled) {
+          // Hard global pause, daily/weekly cap, interval & slot boundary across every scheduled trigger
+          if (!gate.allowed) {
             console.log(
-              `[Cloudflare Cron] Publishing schedule is PAUSED (is_enabled=0). Skipping cron "${cronExpr}" without publishing.`
-            );
-            return;
-          }
-
-          const ctxTime = DriveShortsSchedulerService.getTimeContext(nowMs, schedule.timezone);
-          const quota = await Repository.getDailyPublishingQuota(ctxTime.istDate);
-          const publishedToday = quota?.successful_uploads_count || 0;
-          const slotEval = DriveShortsSchedulerService.evaluateSlotDue(nowMs, publishedToday, schedule);
-
-          // Ensure high-frequency */30 * * * * trigger CANNOT execute uploads outside approved slots
-          if (!slotEval.isDue) {
-            console.log(
-              `[Cloudflare Cron] Cron "${cronExpr}" outside approved slot at ${ctxTime.istTime} (${schedule.timezone}) [reason: ${slotEval.reason}, published=${publishedToday}/${schedule.daily_target}]. No upload triggered.`
+              `[Cloudflare Cron] Cron "${cronExpr}" held at ${gate.timeStr} (${gate.timezone}) [code=${gate.code}, published=${gate.publishedToday}/${gate.dailyLimit}, week=${gate.publishedThisWeek}/${gate.weeklyLimit}]: ${gate.reason}`
             );
             return;
           }

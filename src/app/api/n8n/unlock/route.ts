@@ -18,12 +18,24 @@ export async function POST(request: NextRequest) {
       // Optional body
     }
 
-    await Repository.releaseAutomationLock(success);
+    const recovery = await Repository.recoverAbandonedLocksSafely({ success });
+    if (recovery.blocked) {
+      return NextResponse.json(
+        {
+          success: false,
+          blocked: true,
+          error: recovery.reason,
+          recovery,
+        },
+        { status: 409, headers: NO_STORE_HEADERS }
+      );
+    }
 
     return NextResponse.json(
       {
         success: true,
-        message: 'Execution lock released successfully.',
+        message: 'Abandoned locks safely inspected and released.',
+        recovery,
       },
       { headers: NO_STORE_HEADERS }
     );

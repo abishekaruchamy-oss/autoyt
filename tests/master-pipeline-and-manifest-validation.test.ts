@@ -213,7 +213,7 @@ async function runMasterSuite() {
   assert.strictEqual(summary.queuedReelsCount, 2); // 1 is currently PROCESSING, other 2 PENDING
   assert.strictEqual(summary.completedCount, 0);
   assert.strictEqual(summary.todayUsage.upload_count, 0);
-  assert.strictEqual(summary.todayUsage.max_daily_limit, 5);
+  assert.strictEqual(summary.todayUsage.max_daily_limit, 2);
 
   console.log(`  -> Profiles Submitted: ${summary.profilesSubmittedCount}`);
   console.log(`  -> Reels Discovered: ${summary.reelsDiscoveredCount}`);

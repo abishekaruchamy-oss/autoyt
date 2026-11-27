@@ -507,4 +507,48 @@ export class GlobalDuplicatePreventionService {
       `[GlobalDuplicatePrevention] Reel #${safeShortcode} marked RECONCILIATION_REQUIRED: ${reason}`
     );
   }
+
+  /**
+   * Read-only conflict audit for legacy registry backfill seeding.
+   * Never mutates upload_registry.
+   */
+  static async auditLegacyRegistryConflicts(
+    records: Array<{
+      id?: string;
+      shortcode: string;
+      reel_id: string;
+      drive_file_id?: string | null;
+      youtube_video_id?: string | null;
+      youtube_video_url?: string | null;
+      target_youtube_channel?: string | null;
+      acquisition_source?: 'APIFY_MONITOR' | 'HISTORICAL_BACKFILL' | 'MANUAL_SUBMISSION' | 'MANUAL_URL' | 'RETRY' | 'SYNC_POLLING' | 'LEGACY_UPLOAD_JOB';
+      publishing_status: 'PENDING' | 'PROCESSING' | 'PUBLISHED' | 'FAILED' | 'RECONCILIATION_REQUIRED' | 'DUPLICATE_ALREADY_PUBLISHED' | 'EXISTING_JOB_IN_PROGRESS' | 'BLOCKED';
+      job_id?: string | null;
+      upload_timestamp?: string | null;
+    }>
+  ) {
+    return Repository.auditLegacyRegistryConflicts(records);
+  }
+
+  /**
+   * Insert-only legacy upload_registry seeding (ON CONFLICT DO NOTHING).
+   * Never overwrites existing PUBLISHED or RECONCILIATION_REQUIRED rows and surfaces conflicts separately.
+   */
+  static async seedLegacyRegistryInsertOnly(
+    records: Array<{
+      id?: string;
+      shortcode: string;
+      reel_id: string;
+      drive_file_id?: string | null;
+      youtube_video_id?: string | null;
+      youtube_video_url?: string | null;
+      target_youtube_channel?: string | null;
+      acquisition_source?: 'APIFY_MONITOR' | 'HISTORICAL_BACKFILL' | 'MANUAL_SUBMISSION' | 'MANUAL_URL' | 'RETRY' | 'SYNC_POLLING' | 'LEGACY_UPLOAD_JOB';
+      publishing_status: 'PENDING' | 'PROCESSING' | 'PUBLISHED' | 'FAILED' | 'RECONCILIATION_REQUIRED' | 'DUPLICATE_ALREADY_PUBLISHED' | 'EXISTING_JOB_IN_PROGRESS' | 'BLOCKED';
+      job_id?: string | null;
+      upload_timestamp?: string | null;
+    }>
+  ) {
+    return Repository.seedLegacyRegistryInsertOnly(records);
+  }
 }

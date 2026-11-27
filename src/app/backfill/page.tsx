@@ -733,7 +733,7 @@ export default function BackfillDashboardPage() {
                     : 'Slots Open'}
                 </span>
               </div>
-              <p className="text-xs text-gray-500 mt-1">Quota resets daily at 00:00 UTC</p>
+              <p className="text-xs text-gray-500 mt-1">Quota resets daily at 00:00 IST (Asia/Kolkata)</p>
             </div>
 
             {/* 3. Next Reel in Queue */}
@@ -865,7 +865,7 @@ export default function BackfillDashboardPage() {
                 disabled={
                   processingBatch ||
                   p.is_paused ||
-                  (usage?.upload_count || 0) >= (usage?.max_daily_limit || 5)
+                  (usage?.upload_count || 0) >= (usage?.max_daily_limit || 2)
                 }
                 className="px-4 py-1.5 bg-gradient-to-r from-pink-600 to-amber-600 hover:from-pink-500 hover:to-amber-500 disabled:opacity-50 text-white text-xs font-medium rounded-lg transition flex items-center gap-1.5 shadow"
               >
@@ -877,7 +877,7 @@ export default function BackfillDashboardPage() {
                 ) : (
                   <>
                     <Play className="w-3.5 h-3.5" />
-                    Process Daily Batch (Max 5)
+                    Process Daily Batch (Max {usage?.max_daily_limit || 2})
                   </>
                 )}
               </button>
