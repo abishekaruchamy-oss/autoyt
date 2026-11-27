@@ -604,6 +604,84 @@ export class PipelineService {
   }
 
   /**
+   * Finalizes a job whose upload already completed on YouTube (e.g. via HTTP 200 status query,
+   * lost final confirmation reconciled on the channel, or 404/410 expired session confirmed present).
+   */
+  private static async completeReconciledUpload(params: {
+    job: UploadJob;
+    videoId: string;
+    videoUrl?: string;
+    privacyStatus?: string;
+    authorUsername: string;
+    reasonNote?: string;
+    nowMs?: number;
+  }): Promise<UploadJob> {
+    const { job, videoId, authorUsername } = params;
+    const retryShortcode = job.shortcode || job.reel_id.replace(/^reel_/, '');
+    const resolvedUrl = params.videoUrl || `https://youtube.com/shorts/${videoId}`;
+    const resolvedPrivacy =
+      params.privacyStatus || job.youtube_privacy_status || 'private';
+
+    const completedJob = await Repository.updateUploadJob(job.id, {
+      status: 'COMPLETED',
+      youtube_video_id: videoId,
+      youtube_video_url: resolvedUrl,
+      youtube_privacy_status: resolvedPrivacy,
+      completed_at: job.completed_at || new Date(params.nowMs ?? Date.now()).toISOString(),
+      error_details: null,
+    });
+
+    await Repository.recordReel(job.reel_id, job.instagram_account_id, job.original_reel_url);
+    ReelDeduplicationStore.recordReel(job.reel_id);
+
+    try {
+      await GlobalDuplicatePreventionService.recordSuccessfulPublication({
+        shortcode: retryShortcode,
+        youtubeVideoId: videoId,
+        youtubeVideoUrl: resolvedUrl,
+        driveFileId: job.drive_file_id || undefined,
+        jobId: job.id,
+      });
+    } catch (regErr) {
+      if (!(regErr instanceof Error && regErr.message.includes('no such table'))) {
+        throw regErr;
+      }
+    }
+
+    try {
+      await GlobalPublishingGateService.reconcileConfirmAmbiguousReservation({
+        shortcode: retryShortcode,
+        reelId: job.reel_id,
+        driveFileId: job.drive_file_id || undefined,
+        youtubeVideoId: videoId,
+        confirmedAtMs: params.nowMs,
+      });
+      await GlobalPublishingGateService.recordConfirmedGlobalPublish({
+        nowMs: params.nowMs,
+        youtubeVideoId: videoId,
+        shortcode: retryShortcode,
+        reelId: job.reel_id,
+        driveFileId: job.drive_file_id || undefined,
+        jobId: job.id,
+      });
+    } catch (gateErr) {
+      if (!(gateErr instanceof Error && gateErr.message.includes('no such table'))) {
+        console.warn('[Retry] Post-reconciliation quota/reservation sync failed:', gateErr);
+      }
+    }
+
+    await Repository.logActivity(
+      'YOUTUBE_UPLOAD',
+      params.reasonNote ||
+        `Reconciled and published YouTube Short: "${videoId}" (no re-upload required)`,
+      authorUsername,
+      { videoId, videoUrl: resolvedUrl }
+    );
+
+    return completedJob || { ...job, status: 'COMPLETED', youtube_video_id: videoId, youtube_video_url: resolvedUrl };
+  }
+
+  /**
    * Retries an existing upload job from its current point of failure
    */
   static async retryJob(
@@ -620,17 +698,35 @@ export class PipelineService {
       throw new Error(`Upload job ${jobId} not found.`);
     }
 
+    const retryShortcode = job.shortcode || job.reel_id.replace(/^reel_/, '');
+
     if (job.status === 'COMPLETED' || job.youtube_video_id) {
-      if (job.status !== 'COMPLETED') {
-        return (
-          (await Repository.updateUploadJob(jobId, {
-            status: 'COMPLETED',
-            error_details: null,
-          })) || job
-        );
+      if (job.status !== 'COMPLETED' && job.youtube_video_id) {
+        return this.completeReconciledUpload({
+          job,
+          videoId: job.youtube_video_id,
+          videoUrl: job.youtube_video_url || undefined,
+          authorUsername: job.account_username || 'creator',
+          nowMs: options?.nowMs,
+        });
       }
       return job;
     }
+
+    // Check global registry BEFORE any upload or pause error if another path already completed this Reel
+    try {
+      const earlyDup = await GlobalDuplicatePreventionService.checkGlobalDuplicate(retryShortcode);
+      if (earlyDup.isDuplicate && earlyDup.status === 'DUPLICATE_ALREADY_PUBLISHED' && earlyDup.youtubeVideoId) {
+        return this.completeReconciledUpload({
+          job,
+          videoId: earlyDup.youtubeVideoId,
+          videoUrl: earlyDup.youtubeVideoUrl || undefined,
+          authorUsername: job.account_username || 'creator',
+          reasonNote: `Duplicate retry intercepted: Reel #${retryShortcode} already published (${earlyDup.youtubeVideoId})`,
+          nowMs: options?.nowMs,
+        });
+      }
+    } catch {}
 
     // Server-Side Strict Publishing Schedule Pause Enforcement on Retry
     const schedule = await Repository.getPublishingScheduleSettings();
@@ -674,6 +770,22 @@ export class PipelineService {
         ? 'private'
         : (options?.visibility || automation.default_visibility || 'private');
 
+      const expectedTitle =
+        job.youtube_title ||
+        TopicMetadataService.generateMetadata({
+          rawCaption: targetCaption || '',
+          shortcode: retryShortcode,
+          options: { descriptionOverride: options?.captionOverride },
+        }).title;
+      const minPublishedAtMs = (() => {
+        const ts = Date.parse(job.created_at || job.updated_at || '');
+        const candidateMs = Number.isNaN(ts) ? undefined : ts;
+        if (options?.nowMs !== undefined && candidateMs !== undefined) {
+          return Math.min(candidateMs, options.nowMs);
+        }
+        return candidateMs;
+      })();
+
       await Repository.updateUploadJob(jobId, {
         status: 'RETRYING',
         retry_count: job.retry_count + 1,
@@ -684,7 +796,7 @@ export class PipelineService {
       });
 
       // 1. YouTube Resumable Reconciliation Check:
-      // If an encrypted session URI is saved, decrypt it and check whether YouTube already received the complete video!
+      // If an encrypted session URI is saved, decrypt it and inspect exact resumable/channel state!
       if (job.encrypted_youtube_upload_session_uri) {
         try {
           currentSessionUri = decryptToken(job.encrypted_youtube_upload_session_uri);
@@ -693,22 +805,41 @@ export class PipelineService {
         }
       }
 
-      // Prevent blind re-upload if job is held for reconciliation without a verifiable resumable session URI + byte size
-      if (
-        (job.status === 'AMBIGUOUS_UPLOAD' || (job.status as string) === 'RECONCILIATION_REQUIRED') &&
-        (!currentSessionUri || !job.drive_file_id)
-      ) {
+      const isAmbiguousState =
+        job.status === 'AMBIGUOUS_UPLOAD' || (job.status as string) === 'RECONCILIATION_REQUIRED';
+
+      // Prevent blind re-upload if job is held for reconciliation without a verifiable resumable session URI + byte size,
+      // but still attempt channel upload reconciliation if possible.
+      if (isAmbiguousState && (!currentSessionUri || !job.drive_file_id)) {
+        const lostSessRecon = await YouTubeService.reconcilePublishedVideoOnChannel(youtubeToken, {
+          expectedTitle,
+          expectedDescription: job.youtube_description,
+          shortcode: retryShortcode,
+          minPublishedAtMs,
+        });
+        if (lostSessRecon.status === 'FOUND_PUBLISHED' && lostSessRecon.videoId) {
+          reservationSettled = true;
+          return await this.completeReconciledUpload({
+            job,
+            videoId: lostSessRecon.videoId,
+            videoUrl: lostSessRecon.videoUrl,
+            privacyStatus: lostSessRecon.privacyStatus,
+            authorUsername,
+            reasonNote: `Lost session URI reconciled from channel uploads: "${lostSessRecon.videoId}" (no re-upload)`,
+            nowMs: options?.nowMs,
+          });
+        }
         await Repository.updateUploadJob(jobId, {
           status: 'AMBIGUOUS_UPLOAD',
           error_details:
             'Reconciliation required: verifiable YouTube resumable session URI and Drive byte count are required before retrying. Refusing blind re-upload.',
         });
+        reservationSettled = true;
         throw new Error(
           'Upload is held in AMBIGUOUS_UPLOAD (RECONCILIATION_REQUIRED) without verifiable session context; refusing blind re-upload.'
         );
       }
 
-      const retryShortcode = job.shortcode || job.reel_id.replace(/^reel_/, '');
       let verifiedResumable308ForAmbiguous = false;
 
       if (currentSessionUri) {
@@ -718,10 +849,7 @@ export class PipelineService {
             const meta = await GoogleDriveService.getFileMetadata(job.drive_file_id, driveToken);
             totalBytes = meta.sizeBytes;
           }
-          if (
-            (job.status === 'AMBIGUOUS_UPLOAD' || (job.status as string) === 'RECONCILIATION_REQUIRED') &&
-            totalBytes <= 0
-          ) {
+          if (isAmbiguousState && totalBytes <= 0) {
             throw new Error(
               'Unable to verify archived Drive file size for resumable status reconciliation; refusing blind re-upload.'
             );
@@ -732,65 +860,85 @@ export class PipelineService {
               totalBytes
             );
             if (resumableStatus.isComplete && resumableStatus.videoId) {
-              const completedJob = await Repository.updateUploadJob(jobId, {
-                status: 'COMPLETED',
-                youtube_video_id: resumableStatus.videoId,
-                youtube_video_url:
-                  resumableStatus.videoUrl ||
-                  `https://youtube.com/shorts/${resumableStatus.videoId}`,
-                completed_at: new Date().toISOString(),
-                error_details: null,
-              });
-
-              await Repository.recordReel(job.reel_id, job.instagram_account_id, job.original_reel_url);
-              try {
-                await GlobalDuplicatePreventionService.recordSuccessfulPublication({
-                  shortcode: retryShortcode,
-                  youtubeVideoId: resumableStatus.videoId,
-                  youtubeVideoUrl:
-                    resumableStatus.videoUrl ||
-                    `https://youtube.com/shorts/${resumableStatus.videoId}`,
-                  driveFileId: job.drive_file_id || undefined,
-                  jobId: job.id,
-                });
-              } catch (regErr) {
-                if (!(regErr instanceof Error && regErr.message.includes('no such table'))) {
-                  throw regErr;
-                }
-              }
-              try {
-                await GlobalPublishingGateService.reconcileConfirmAmbiguousReservation({
-                  shortcode: retryShortcode,
-                  reelId: job.reel_id,
-                  driveFileId: job.drive_file_id || undefined,
-                  youtubeVideoId: resumableStatus.videoId,
-                  confirmedAtMs: options?.nowMs,
-                });
-                await GlobalPublishingGateService.recordConfirmedGlobalPublish({
-                  nowMs: options?.nowMs,
-                  youtubeVideoId: resumableStatus.videoId,
-                  shortcode: retryShortcode,
-                  reelId: job.reel_id,
-                  driveFileId: job.drive_file_id || undefined,
-                  jobId: job.id,
-                });
-              } catch (gateErr) {
-                console.warn('[Retry] Post-reconciliation quota/reservation sync failed:', gateErr);
-              }
               reservationSettled = true;
-              await Repository.logActivity(
-                'YOUTUBE_UPLOAD',
-                `Reconciled and published YouTube Short: "${resumableStatus.videoId}" (no re-upload required)`,
+              return await this.completeReconciledUpload({
+                job,
+                videoId: resumableStatus.videoId,
+                videoUrl: resumableStatus.videoUrl,
                 authorUsername,
-                { videoId: resumableStatus.videoId }
+                nowMs: options?.nowMs,
+              });
+            }
+
+            if (
+              (resumableStatus.isComplete && !resumableStatus.videoId) ||
+              (!resumableStatus.isComplete && !resumableStatus.sessionGone && resumableStatus.bytesReceived >= totalBytes)
+            ) {
+              // Lost final response ID: reconcile against channel uploads before releasing reservation or retrying
+              const channelRecon = await YouTubeService.reconcilePublishedVideoOnChannel(youtubeToken, {
+                expectedTitle,
+                expectedDescription: job.youtube_description,
+                shortcode: retryShortcode,
+                minPublishedAtMs,
+              });
+              if (channelRecon.status === 'FOUND_PUBLISHED' && channelRecon.videoId) {
+                reservationSettled = true;
+                return await this.completeReconciledUpload({
+                  job,
+                  videoId: channelRecon.videoId,
+                  videoUrl: channelRecon.videoUrl,
+                  privacyStatus: channelRecon.privacyStatus,
+                  authorUsername,
+                  reasonNote: `Lost final confirmation reconciled from channel uploads: "${channelRecon.videoId}" (no re-upload)`,
+                  nowMs: options?.nowMs,
+                });
+              }
+              const lostErr = new Error(
+                `RECONCILIATION_REQUIRED: YouTube session indicated all bytes uploaded without video ID (${channelRecon.reason || channelRecon.status}); holding AMBIGUOUS reservation.`
               );
-              return completedJob!;
+              await Repository.updateUploadJob(jobId, {
+                status: 'AMBIGUOUS_UPLOAD',
+                error_details: lostErr.message,
+              });
+              reservationSettled = true;
+              throw lostErr;
             }
 
             if (resumableStatus.sessionGone) {
-              // YouTube definitively returned 404/410: safe to release AMBIGUOUS hold for clean fresh retry
+              // HTTP 404/410: NEVER assume the video was never published! Reconcile channel uploads first.
+              const channelRecon = await YouTubeService.reconcilePublishedVideoOnChannel(youtubeToken, {
+                expectedTitle,
+                expectedDescription: job.youtube_description,
+                shortcode: retryShortcode,
+                minPublishedAtMs,
+              });
+              if (channelRecon.status === 'FOUND_PUBLISHED' && channelRecon.videoId) {
+                reservationSettled = true;
+                return await this.completeReconciledUpload({
+                  job,
+                  videoId: channelRecon.videoId,
+                  videoUrl: channelRecon.videoUrl,
+                  privacyStatus: channelRecon.privacyStatus,
+                  authorUsername,
+                  reasonNote: `Expired 404/410 session reconciled from channel uploads: "${channelRecon.videoId}" (no duplicate upload)`,
+                  nowMs: options?.nowMs,
+                });
+              }
+              if (channelRecon.status !== 'VERIFIED_NOT_FOUND') {
+                const failReconErr = new Error(
+                  `RECONCILIATION_REQUIRED: Resumable session returned 404/410 and channel verification failed (${channelRecon.reason || channelRecon.status}); keeping AMBIGUOUS hold.`
+                );
+                await Repository.updateUploadJob(jobId, {
+                  status: 'AMBIGUOUS_UPLOAD',
+                  error_details: failReconErr.message,
+                });
+                reservationSettled = true;
+                throw failReconErr;
+              }
+
+              // Definitively verified NOT present on YouTube channel AND session expired 404/410 -> safe to release
               currentSessionUri = undefined;
-              if (job.status === 'AMBIGUOUS_UPLOAD' || (job.status as string) === 'RECONCILIATION_REQUIRED') {
+              if (isAmbiguousState) {
                 await GlobalPublishingGateService.reconcileReleaseAmbiguousReservation({
                   shortcode: retryShortcode,
                   reelId: job.reel_id,
@@ -799,18 +947,21 @@ export class PipelineService {
                 await Repository.reconcileResetUploadRegistryFromReconciliation(retryShortcode);
                 await Repository.updateUploadJob(jobId, { encrypted_youtube_upload_session_uri: null });
               }
-            } else if (job.status === 'AMBIGUOUS_UPLOAD' || (job.status as string) === 'RECONCILIATION_REQUIRED') {
+            } else if (isAmbiguousState) {
               verifiedResumable308ForAmbiguous = true;
             }
           }
         } catch (reconcileErr) {
           console.warn(`[Retry] Resumable reconciliation check failed:`, reconcileErr);
-          if (job.status === 'AMBIGUOUS_UPLOAD' || (job.status as string) === 'RECONCILIATION_REQUIRED') {
+          if (isAmbiguousState) {
             await Repository.updateUploadJob(jobId, {
               status: 'AMBIGUOUS_UPLOAD',
-              error_details: `Reconciliation check failed: ${
-                reconcileErr instanceof Error ? reconcileErr.message : String(reconcileErr)
-              }`,
+              error_details:
+                reconcileErr instanceof Error && reconcileErr.message.startsWith('RECONCILIATION_REQUIRED:')
+                  ? reconcileErr.message
+                  : `Reconciliation check failed: ${
+                      reconcileErr instanceof Error ? reconcileErr.message : String(reconcileErr)
+                    }`,
             });
             reservationSettled = true; // Keep AMBIGUOUS reservation protected!
             throw reconcileErr;
@@ -820,7 +971,10 @@ export class PipelineService {
 
       // 2. Enforce atomic global publishing reservation (daily/weekly caps, 6h interval, slots) before initiating any new upload
       const existingAmbiguousRes = verifiedResumable308ForAmbiguous
-        ? await Repository.getGlobalSlotReservationByReelKey(`sc:${retryShortcode}`)
+        ? (await Repository.getGlobalSlotReservationByReelKey(`sc:${retryShortcode}`)) ||
+          (job.drive_file_id
+            ? await Repository.getGlobalSlotReservationByReelKey(`drv:${job.drive_file_id}`)
+            : null)
         : null;
       if (existingAmbiguousRes && existingAmbiguousRes.status === 'AMBIGUOUS') {
         activeReservationId = existingAmbiguousRes.reservation_id;

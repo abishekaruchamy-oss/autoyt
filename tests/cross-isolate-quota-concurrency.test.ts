@@ -111,6 +111,14 @@ function createUploadMockFetch(options?: {
   ambiguousDropOnShortcode?: string;
   reconcileCompleteMap?: Map<string, string>;
   reconcileExpiredSessions?: Set<string>;
+  mockChannelUploads?: Array<{
+    videoId: string;
+    title: string;
+    description?: string;
+    publishedAt?: string;
+    privacyStatus?: string;
+  }>;
+  failChannelReconcile?: boolean;
   onYouTubeUpload?: (url: string) => void;
 }) {
   let ytCounter = 0;
@@ -282,6 +290,42 @@ function createUploadMockFetch(options?: {
 
     if (urlStr.includes('youtube/v3/videos') && urlStr.includes('part=status')) {
       return new Response(JSON.stringify({ items: [{ status: { privacyStatus: 'private' } }] }), { status: 200 });
+    }
+
+    if (urlStr.includes('youtube/v3/channels')) {
+      if (options?.failChannelReconcile) {
+        return new Response('Simulated channel lookup error', { status: 500 });
+      }
+      if (options?.mockChannelUploads !== undefined) {
+        return new Response(
+          JSON.stringify({
+            items: [{ id: 'UC_AUDIT_CONCURRENCY', contentDetails: { relatedPlaylists: { uploads: 'UU_AUDIT_CONCURRENCY' } } }],
+          }),
+          { status: 200 }
+        );
+      }
+    }
+
+    if (urlStr.includes('youtube/v3/playlistItems')) {
+      if (options?.failChannelReconcile) {
+        return new Response('Simulated playlistItems lookup error', { status: 500 });
+      }
+      if (options?.mockChannelUploads !== undefined) {
+        return new Response(
+          JSON.stringify({
+            items: options.mockChannelUploads.map((v) => ({
+              contentDetails: { videoId: v.videoId },
+              snippet: {
+                title: v.title,
+                description: v.description || '',
+                publishedAt: v.publishedAt || new Date().toISOString(),
+              },
+              status: { privacyStatus: v.privacyStatus || 'private' },
+            })),
+          }),
+          { status: 200 }
+        );
+      }
     }
 
     return new Response('Not found', { status: 404 });
@@ -846,9 +890,19 @@ async function runConcurrencyAuditSuite() {
     );
     assert.strictEqual(ambig404.status, 'AMBIGUOUS_UPLOAD');
     const goneSet = new Set(['https://www.googleapis.com/upload/youtube/v3/videos?upload_id=ambig_AmbigGone404']);
-    globalThis.fetch = createUploadMockFetch({ reconcileExpiredSessions: goneSet }) as any;
+    // 404/410 session MUST fail closed and keep AMBIGUOUS hold if channel reconciliation fails
+    globalThis.fetch = createUploadMockFetch({ reconcileExpiredSessions: goneSet, failChannelReconcile: true }) as any;
+    await assert.rejects(
+      () => PipelineService.retryJob(ambig404.id, { nowMs: istMs('2026-11-28', '12:10') }),
+      /RECONCILIATION_REQUIRED/
+    );
+    const held404 = await Repository.getGlobalSlotReservationByReelKey('sc:AmbigGone404');
+    assert.strictEqual(held404?.status, 'AMBIGUOUS', 'Failed channel reconciliation on 404 must keep AMBIGUOUS reservation');
+
+    // Only after channel uploads check returns HTTP 200 confirming zero matching upload may 404 safely release & retry once
+    globalThis.fetch = createUploadMockFetch({ reconcileExpiredSessions: goneSet, mockChannelUploads: [] }) as any;
     const retried404 = await PipelineService.retryJob(ambig404.id, { nowMs: istMs('2026-11-28', '12:15') });
-    assert.strictEqual(retried404.status, 'COMPLETED', 'Explicit 404 reconciliation safely unlocks and retries once');
+    assert.strictEqual(retried404.status, 'COMPLETED', 'Verified 404 + empty channel reconciliation safely unlocks and retries once');
     console.log('  ✓ Test 6 Passed: Ambiguous upload held protection until reconciliation (200 confirm & 404 recovery).');
 
     // =========================================================================

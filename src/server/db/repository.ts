@@ -923,7 +923,7 @@ export class Repository {
             `INSERT OR IGNORE INTO automation_settings (
               id, is_enabled, polling_interval_minutes, max_uploads_per_day,
               default_visibility, drive_folder_id, drive_folder_name
-            ) VALUES ('default', 1, 30, 5, 'private', 'root', 'Instagram Reels Backup')`
+            ) VALUES ('default', 0, 30, 2, 'private', 'root', 'Instagram Reels Backup')`
           )
           .run();
         row = await d1

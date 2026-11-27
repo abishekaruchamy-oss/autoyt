@@ -32,6 +32,16 @@ export interface YouTubeResumableStatus {
   sessionGone?: boolean;
 }
 
+export interface YouTubeChannelReconcileResult {
+  status: 'FOUND_PUBLISHED' | 'VERIFIED_NOT_FOUND' | 'VERIFICATION_FAILED';
+  videoId?: string;
+  videoUrl?: string;
+  title?: string;
+  privacyStatus?: string;
+  checkedCount?: number;
+  reason?: string;
+}
+
 export interface YouTubeChannelInfo {
   id: string;
   title: string;
@@ -260,6 +270,7 @@ export class YouTubeService {
     // 2. Obtain or initiate resumable upload session
     let sessionUri = options?.sessionUri;
     let title = metadata.title || metadata.caption || 'YouTube Short';
+    let resumeFromByte = 0;
 
     if (!sessionUri) {
       const initiated = await this.initiateResumableUpload(
@@ -281,42 +292,78 @@ export class YouTubeService {
         await options.onSessionInitiated(sessionUri);
       }
     } else {
-      // Existing session supplied: check if session has already completed before re-uploading chunks
+      // Existing session supplied: query exact resumable byte state without swallowing errors or restarting from byte 0
+      let existingStatus: YouTubeResumableStatus;
       try {
-        const existingStatus = await this.queryResumableStatus(sessionUri, totalBytes);
-        if (existingStatus.isComplete && existingStatus.videoId) {
-          return {
-            videoId: existingStatus.videoId,
-            videoUrl: existingStatus.videoUrl || `https://youtube.com/shorts/${existingStatus.videoId}`,
-            title,
-            privacyStatus: metadata.privacyStatus || 'public',
-            publishedAt: new Date().toISOString(),
-            sessionUri,
-          };
-        }
-      } catch {
-        // Proceed with streaming if query fails or is incomplete
+        existingStatus = await this.queryResumableStatus(sessionUri, totalBytes);
+      } catch (statusErr: any) {
+        statusErr.sessionUri = sessionUri;
+        throw statusErr;
+      }
+
+      if (existingStatus.isComplete && existingStatus.videoId) {
+        return {
+          videoId: existingStatus.videoId,
+          videoUrl: existingStatus.videoUrl || `https://youtube.com/shorts/${existingStatus.videoId}`,
+          title,
+          privacyStatus: metadata.privacyStatus || 'public',
+          publishedAt: new Date().toISOString(),
+          sessionUri,
+        };
+      }
+
+      if (existingStatus.isComplete && !existingStatus.videoId) {
+        const missingIdErr: any = new Error(
+          'YouTube resumable session returned HTTP 200 completion without a video ID; reconciliation required before retry.'
+        );
+        missingIdErr.sessionUri = sessionUri;
+        missingIdErr.missingVideoId = true;
+        throw missingIdErr;
+      }
+
+      if (existingStatus.sessionGone) {
+        const goneErr: any = new Error(
+          'YouTube resumable session expired (HTTP 404/410); channel reconciliation required before creating a new session.'
+        );
+        goneErr.sessionUri = sessionUri;
+        goneErr.sessionGone = true;
+        throw goneErr;
+      }
+
+      resumeFromByte = Math.max(0, existingStatus.bytesReceived || 0);
+      if (resumeFromByte >= totalBytes) {
+        const lostFinalErr: any = new Error(
+          `All upload bytes (${resumeFromByte}/${totalBytes}) already received by YouTube without final video ID; reconciliation required.`
+        );
+        lostFinalErr.sessionUri = sessionUri;
+        lostFinalErr.missingVideoId = true;
+        throw lostFinalErr;
       }
     }
 
-    // 3. Stream binary directly to YouTube in 5MB chunks (or full stream)
+    // 3. Stream binary directly to YouTube in 5MB chunks (skipping already-acknowledged bytes in RAM)
     const streamRes = await fetch(sourceVideoUrl, {
       headers: options?.sourceHeaders,
     });
     if (!streamRes.ok || !streamRes.body) {
-      throw new Error(
+      const fetchErr: any = new Error(
         `Failed to fetch source video stream (HTTP ${streamRes.status}) for ${redactMediaUrl(sourceVideoUrl)}`
       );
+      fetchErr.sessionUri = sessionUri;
+      throw fetchErr;
     }
     const streamContentType = streamRes.headers.get('content-type');
     if (!isPermittedVideoContentType(streamContentType)) {
-      throw new Error(
+      const typeErr: any = new Error(
         `Unexpected upstream stream Content-Type "${streamContentType}" for ${redactMediaUrl(sourceVideoUrl)}`
       );
+      typeErr.sessionUri = sessionUri;
+      throw typeErr;
     }
 
     const reader = streamRes.body.getReader();
-    let uploadedBytes = 0;
+    let skippedBytes = 0;
+    let uploadedBytes = resumeFromByte;
     const CHUNK_SIZE = 5 * 1024 * 1024;
     let buffer = new Uint8Array(CHUNK_SIZE);
     let bufferOffset = 0;
@@ -328,6 +375,16 @@ export class YouTubeService {
 
         if (value) {
           let chunkRemaining = value;
+          if (skippedBytes < resumeFromByte) {
+            const remainingToSkip = resumeFromByte - skippedBytes;
+            if (chunkRemaining.length <= remainingToSkip) {
+              skippedBytes += chunkRemaining.length;
+              continue;
+            }
+            chunkRemaining = chunkRemaining.subarray(remainingToSkip);
+            skippedBytes += remainingToSkip;
+          }
+
           while (chunkRemaining.length > 0) {
             const space = CHUNK_SIZE - bufferOffset;
             if (chunkRemaining.length < space) {
@@ -349,7 +406,7 @@ export class YouTubeService {
               });
 
               if (uploadRes.status === 200 || uploadRes.status === 201) {
-                uploadResponseData = await uploadRes.json();
+                uploadResponseData = await uploadRes.json().catch(() => ({}));
               } else if (uploadRes.status !== 308) {
                 const err = await uploadRes.text();
                 throw new Error(`YouTube upload chunk failed with HTTP ${uploadRes.status}: ${err}`);
@@ -364,6 +421,11 @@ export class YouTubeService {
         }
 
         if (done) {
+          if (skippedBytes < resumeFromByte) {
+            throw new Error(
+              `Upstream video stream ended before reaching resume offset (${skippedBytes} < ${resumeFromByte}).`
+            );
+          }
           if (bufferOffset > 0) {
             const lastChunk = buffer.subarray(0, bufferOffset);
             const endByte = uploadedBytes + bufferOffset - 1;
@@ -378,7 +440,7 @@ export class YouTubeService {
             });
 
             if (uploadRes.status === 200 || uploadRes.status === 201) {
-              uploadResponseData = await uploadRes.json();
+              uploadResponseData = await uploadRes.json().catch(() => ({}));
             } else {
               const err = await uploadRes.text();
               throw new Error(`Final YouTube chunk failed with HTTP ${uploadRes.status}: ${err}`);
@@ -472,5 +534,143 @@ export class YouTubeService {
       privacyStatus: item.status?.privacyStatus || '',
       uploadStatus: item.status?.uploadStatus || '',
     };
+  }
+
+  /**
+   * Reconciles whether an interrupted/expired YouTube resumable upload already finalized
+   * on the authorized channel before allowing any retry or reservation release.
+   * Queries `channels.list (uploads playlist)` -> `playlistItems.list` so private and brand-new
+   * uploads are inspected without search index lag.
+   */
+  static async reconcilePublishedVideoOnChannel(
+    accessToken: string,
+    criteria: {
+      expectedTitle?: string | null;
+      expectedDescription?: string | null;
+      shortcode?: string | null;
+      attemptTag?: string | null;
+      minPublishedAtMs?: number;
+      maxResults?: number;
+    }
+  ): Promise<YouTubeChannelReconcileResult> {
+    const normalize = (val?: string | null) =>
+      (val || '').trim().toLowerCase().replace(/\s+/g, ' ');
+
+    const expectedTitleNorm = normalize(criteria.expectedTitle);
+    const hasTitleAnchor =
+      expectedTitleNorm.length >= 4 && expectedTitleNorm !== 'youtube short';
+    const cleanShortcode = (criteria.shortcode || '').trim().replace(/^reel_/, '');
+    const hasShortcodeAnchor = cleanShortcode.length >= 5;
+    const cleanAttemptTag = (criteria.attemptTag || '').trim();
+    const hasAttemptTagAnchor = cleanAttemptTag.length >= 4;
+
+    if (!hasTitleAnchor && !hasShortcodeAnchor && !hasAttemptTagAnchor) {
+      return {
+        status: 'VERIFICATION_FAILED',
+        reason: 'Insufficient correlation metadata to distinguish uploaded videos on channel.',
+      };
+    }
+
+    try {
+      const chRes = await fetch(
+        'https://www.googleapis.com/youtube/v3/channels?part=contentDetails&mine=true',
+        { headers: { Authorization: `Bearer ${accessToken}` } }
+      );
+      if (!chRes.ok) {
+        return {
+          status: 'VERIFICATION_FAILED',
+          reason: `YouTube channels lookup returned HTTP ${chRes.status}`,
+        };
+      }
+      const chData = (await chRes.json()) as any;
+      const uploadsPlaylistId =
+        chData?.items?.[0]?.contentDetails?.relatedPlaylists?.uploads;
+      if (!uploadsPlaylistId || typeof uploadsPlaylistId !== 'string') {
+        return {
+          status: 'VERIFICATION_FAILED',
+          reason: 'Authorized YouTube channel did not return an uploads playlist ID.',
+        };
+      }
+
+      const maxResults = Math.min(50, Math.max(5, criteria.maxResults ?? 25));
+      const plUrl =
+        `https://www.googleapis.com/youtube/v3/playlistItems` +
+        `?part=snippet,contentDetails,status` +
+        `&playlistId=${encodeURIComponent(uploadsPlaylistId)}` +
+        `&maxResults=${maxResults}`;
+      const plRes = await fetch(plUrl, {
+        headers: { Authorization: `Bearer ${accessToken}` },
+      });
+      if (!plRes.ok) {
+        return {
+          status: 'VERIFICATION_FAILED',
+          reason: `YouTube playlistItems lookup returned HTTP ${plRes.status}`,
+        };
+      }
+      const plData = (await plRes.json()) as any;
+      const items = Array.isArray(plData?.items) ? plData.items : null;
+      if (!items) {
+        return {
+          status: 'VERIFICATION_FAILED',
+          reason: 'Malformed YouTube playlistItems response during reconciliation.',
+        };
+      }
+
+      const escapedSc = cleanShortcode.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+      const scRegex = hasShortcodeAnchor
+        ? new RegExp(`(?:^|[^A-Za-z0-9_-])${escapedSc}(?:$|[^A-Za-z0-9_-])`, 'i')
+        : null;
+
+      for (const item of items) {
+        const videoId =
+          item?.contentDetails?.videoId ||
+          item?.snippet?.resourceId?.videoId;
+        if (!videoId || typeof videoId !== 'string') continue;
+
+        const itemTitle = String(item?.snippet?.title || '');
+        const itemDesc = String(item?.snippet?.description || '');
+        const publishedAtStr =
+          item?.contentDetails?.videoPublishedAt || item?.snippet?.publishedAt;
+        const publishedMs = publishedAtStr ? Date.parse(publishedAtStr) : NaN;
+
+        if (
+          typeof criteria.minPublishedAtMs === 'number' &&
+          Number.isFinite(criteria.minPublishedAtMs) &&
+          !Number.isNaN(publishedMs) &&
+          publishedMs < criteria.minPublishedAtMs - 120_000
+        ) {
+          continue;
+        }
+
+        const matchedTag =
+          hasAttemptTagAnchor &&
+          (itemDesc.includes(cleanAttemptTag) || itemTitle.includes(cleanAttemptTag));
+        const matchedShortcode =
+          Boolean(scRegex) && (scRegex!.test(itemDesc) || scRegex!.test(itemTitle));
+        const matchedTitle =
+          hasTitleAnchor && normalize(itemTitle) === expectedTitleNorm;
+
+        if (matchedTag || matchedShortcode || matchedTitle) {
+          return {
+            status: 'FOUND_PUBLISHED',
+            videoId,
+            videoUrl: `https://youtube.com/shorts/${videoId}`,
+            title: itemTitle,
+            privacyStatus: item?.status?.privacyStatus,
+            checkedCount: items.length,
+          };
+        }
+      }
+
+      return {
+        status: 'VERIFIED_NOT_FOUND',
+        checkedCount: items.length,
+      };
+    } catch (err: any) {
+      return {
+        status: 'VERIFICATION_FAILED',
+        reason: err?.message || 'Network or parsing failure during YouTube channel reconciliation.',
+      };
+    }
   }
 }
