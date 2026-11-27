@@ -290,6 +290,20 @@ export class SequentialSchedulerService {
       };
     }
 
+    const isProductionEnv =
+      process.env.ENVIRONMENT === 'production' ||
+      process.env.AUTOSHORTS_PRODUCTION_MODE === 'true';
+
+    if (isProductionEnv && options?.mock) {
+      return {
+        success: false,
+        status: 'FAILED',
+        batch,
+        error: '[PRODUCTION_GUARD] Mock execution bypass is strictly forbidden in production.',
+        message: '[PRODUCTION_GUARD] Mock execution bypass is strictly forbidden in production.',
+      };
+    }
+
     // Enforce global publishing schedule pause, daily/weekly quota, interval & slot gates on live ticks
     if (!options?.mock) {
       const gate = await GlobalPublishingGateService.evaluatePublishGate({

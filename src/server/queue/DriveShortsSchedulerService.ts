@@ -369,7 +369,7 @@ export class DriveShortsSchedulerService {
   }
 
   /**
-   * Retrieves full scheduling status including quota and next scheduled slot.
+   * Retrieves full scheduling status including unified cross-pipeline quota and next scheduled slot.
    */
   static async getSchedulerStatus(nowMs: number = Date.now()): Promise<{
     istDate: string;
@@ -386,10 +386,10 @@ export class DriveShortsSchedulerService {
     }[];
     settings?: PublishingScheduleSettings;
   }> {
-    const settings = await Repository.getPublishingScheduleSettings();
+    const gate = await GlobalPublishingGateService.evaluatePublishGate({ nowMs });
+    const settings = gate.schedule;
     const ctx = this.getTimeContext(nowMs, settings.timezone);
-    const quota = await Repository.getDailyPublishingQuota(ctx.istDate);
-    const publishedToday = quota?.successful_uploads_count || 0;
+    const publishedToday = gate.publishedToday;
     const evalRes = this.evaluateSlotDue(nowMs, publishedToday, settings);
 
     const slotDetails = (settings.slots as string[]).map((slot: string, index: number) => {
@@ -412,11 +412,11 @@ export class DriveShortsSchedulerService {
       istDate: ctx.istDate,
       istTime: ctx.istTime,
       publishedToday,
-      maxLimit: settings.daily_target,
-      isDue: evalRes.isDue,
-      reason: evalRes.reason,
-      currentDueSlot: evalRes.currentDueSlot,
-      nextSlotTime: evalRes.nextSlotTime,
+      maxLimit: gate.dailyLimit,
+      isDue: gate.allowed,
+      reason: gate.allowed ? 'SLOT_DUE' : gate.code,
+      currentDueSlot: gate.currentDueSlot,
+      nextSlotTime: gate.nextSlotTime || evalRes.nextSlotTime,
       slots: slotDetails,
       settings,
     };
@@ -435,6 +435,16 @@ export class DriveShortsSchedulerService {
   static async processSchedulerTick(
     options: SchedulerTickOptions = {}
   ): Promise<SchedulerTickResult> {
+    const isProductionEnv =
+      process.env.ENVIRONMENT === 'production' ||
+      process.env.AUTOSHORTS_PRODUCTION_MODE === 'true';
+
+    if (isProductionEnv && (options.forceSlot || options.mock)) {
+      throw new Error(
+        '[PRODUCTION_GUARD] forceSlot and mock execution bypasses are strictly forbidden in production.'
+      );
+    }
+
     const nowMs = options.nowMs ?? Date.now();
     const gate = await GlobalPublishingGateService.evaluatePublishGate({
       nowMs,

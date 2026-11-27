@@ -78,6 +78,14 @@ export class PipelineService {
    * 7. Releases lock and records execution log
    */
   static async runSync(options?: PipelineSyncOptions): Promise<PipelineSyncResult> {
+    const isProductionEnv =
+      process.env.ENVIRONMENT === 'production' ||
+      process.env.AUTOSHORTS_PRODUCTION_MODE === 'true';
+
+    if (isProductionEnv && options?.sandbox) {
+      throw new Error('[PRODUCTION_GUARD] Sandbox execution bypass is strictly forbidden in production.');
+    }
+
     const automation = await Repository.getAutomationSettings();
 
     // 1. Check automation enabled status
@@ -376,6 +384,14 @@ export class PipelineService {
     nowMs?: number,
     sandbox: boolean = false
   ): Promise<UploadJob> {
+    const isProductionEnv =
+      process.env.ENVIRONMENT === 'production' ||
+      process.env.AUTOSHORTS_PRODUCTION_MODE === 'true';
+
+    if (sandbox && isProductionEnv) {
+      throw new Error('[PRODUCTION_GUARD] Sandbox execution bypass is strictly forbidden in production.');
+    }
+
     if (!reel.video_source_url) {
       throw new Error('Video source URL is required for upload.');
     }
@@ -501,7 +517,14 @@ export class PipelineService {
       }
 
       if (!sandbox) {
-        await GlobalPublishingGateService.recordConfirmedGlobalPublish({ nowMs });
+        await GlobalPublishingGateService.recordConfirmedGlobalPublish({
+          nowMs,
+          youtubeVideoId: ytResult.videoId,
+          shortcode,
+          reelId: reel.reel_id,
+          driveFileId: driveResult.fileId,
+          jobId,
+        });
       }
 
       await Repository.logActivity(
@@ -629,18 +652,18 @@ export class PipelineService {
         }
       }
 
-      // Prevent blind re-upload if job is held for reconciliation without a resumable session URI
+      // Prevent blind re-upload if job is held for reconciliation without a verifiable resumable session URI + byte size
       if (
         (job.status === 'AMBIGUOUS_UPLOAD' || (job.status as string) === 'RECONCILIATION_REQUIRED') &&
-        !currentSessionUri
+        (!currentSessionUri || !job.drive_file_id)
       ) {
         await Repository.updateUploadJob(jobId, {
           status: 'AMBIGUOUS_UPLOAD',
           error_details:
-            'Reconciliation required: no YouTube resumable session URI is available to verify upload completion. Refusing blind re-upload.',
+            'Reconciliation required: verifiable YouTube resumable session URI and Drive byte count are required before retrying. Refusing blind re-upload.',
         });
         throw new Error(
-          'Upload is held in AMBIGUOUS_UPLOAD (RECONCILIATION_REQUIRED) without a session URI; refusing blind re-upload.'
+          'Upload is held in AMBIGUOUS_UPLOAD (RECONCILIATION_REQUIRED) without verifiable session context; refusing blind re-upload.'
         );
       }
 
@@ -650,6 +673,14 @@ export class PipelineService {
           if (job.drive_file_id) {
             const meta = await GoogleDriveService.getFileMetadata(job.drive_file_id, driveToken);
             totalBytes = meta.sizeBytes;
+          }
+          if (
+            (job.status === 'AMBIGUOUS_UPLOAD' || (job.status as string) === 'RECONCILIATION_REQUIRED') &&
+            totalBytes <= 0
+          ) {
+            throw new Error(
+              'Unable to verify archived Drive file size for resumable status reconciliation; refusing blind re-upload.'
+            );
           }
           if (totalBytes > 0) {
             const resumableStatus = await YouTubeService.queryResumableStatus(
@@ -684,6 +715,16 @@ export class PipelineService {
                   throw regErr;
                 }
               }
+              try {
+                await GlobalPublishingGateService.recordConfirmedGlobalPublish({
+                  nowMs: options?.nowMs,
+                  youtubeVideoId: resumableStatus.videoId,
+                  shortcode,
+                  reelId: job.reel_id,
+                  driveFileId: job.drive_file_id || undefined,
+                  jobId: job.id,
+                });
+              } catch {}
               await Repository.logActivity(
                 'YOUTUBE_UPLOAD',
                 `Reconciled and published YouTube Short: "${resumableStatus.videoId}" (no re-upload required)`,
@@ -718,6 +759,40 @@ export class PipelineService {
           error_details: retryGate.reason,
         });
         throw new Error(retryGate.reason);
+      }
+
+      // 2b. Atomic duplicate & reconciliation claim across upload_registry before re-uploading
+      const retryShortcode = job.shortcode || job.reel_id.replace(/^reel_/, '');
+      try {
+        const claim = await GlobalDuplicatePreventionService.claimOrRegisterReelAtomic({
+          inputUrl: job.original_reel_url || `https://www.instagram.com/reel/${retryShortcode}/`,
+          source: 'RETRY',
+          jobId: job.id,
+          driveFileId: job.drive_file_id || undefined,
+        });
+        if (!claim.claimed) {
+          if (claim.status === 'DUPLICATE_ALREADY_PUBLISHED' && claim.youtubeVideoId) {
+            const existingCompleted = await Repository.updateUploadJob(jobId, {
+              status: 'COMPLETED',
+              youtube_video_id: claim.youtubeVideoId,
+              youtube_video_url:
+                claim.youtubeVideoUrl || `https://youtube.com/shorts/${claim.youtubeVideoId}`,
+              error_details: null,
+            });
+            return existingCompleted || job;
+          }
+          if (claim.status === 'RECONCILIATION_REQUIRED') {
+            await Repository.updateUploadJob(jobId, {
+              status: 'AMBIGUOUS_UPLOAD',
+              error_details: `RECONCILIATION_REQUIRED: ${claim.error || 'Upload locked pending reconciliation.'}`,
+            });
+          }
+          throw new Error(claim.error || `Retry blocked by registry lock (${claim.status}).`);
+        }
+      } catch (claimErr) {
+        if (!(claimErr instanceof Error && claimErr.message.includes('no such table'))) {
+          throw claimErr;
+        }
       }
 
       // 3. Determine video stream source:
@@ -956,7 +1031,14 @@ export class PipelineService {
         }
       }
 
-      await GlobalPublishingGateService.recordConfirmedGlobalPublish({ nowMs: options?.nowMs });
+      await GlobalPublishingGateService.recordConfirmedGlobalPublish({
+        nowMs: options?.nowMs,
+        youtubeVideoId: ytResult.videoId,
+        shortcode: retriedShortcode,
+        reelId: job.reel_id,
+        driveFileId: job.drive_file_id || undefined,
+        jobId: job.id,
+      });
 
       await Repository.logActivity(
         'YOUTUBE_UPLOAD',
@@ -977,6 +1059,25 @@ export class PipelineService {
         encrypted_youtube_upload_session_uri: enc,
         error_details: errMsg,
       });
+
+      const catchShortcode = job.shortcode || job.reel_id.replace(/^reel_/, '');
+      try {
+        if (newStatus === 'AMBIGUOUS_UPLOAD') {
+          await GlobalDuplicatePreventionService.markReconciliationRequired(
+            catchShortcode,
+            errMsg,
+            job.id,
+            job.drive_file_id || undefined
+          );
+        } else {
+          await Repository.upsertUploadRegistry({
+            shortcode: catchShortcode,
+            reel_id: job.reel_id,
+            publishing_status: 'FAILED',
+            job_id: job.id,
+          });
+        }
+      } catch {}
 
       await Repository.logActivity(
         'UPLOAD_FAILED',
@@ -1006,6 +1107,14 @@ export class PipelineService {
       queueContext?: { itemId: string; leaseToken: string };
     }
   ): Promise<UploadJob> {
+    // 0. Forbid sandbox bypass in production mode
+    const isProductionEnvTop =
+      process.env.ENVIRONMENT === 'production' ||
+      process.env.AUTOSHORTS_PRODUCTION_MODE === 'true';
+    if (isProductionEnvTop && options?.sandbox) {
+      throw new Error('[PRODUCTION_GUARD] Sandbox execution bypass is strictly forbidden in production.');
+    }
+
     // 1. Mandatory Rights Confirmation Check (standing account-level declaration OR per-request confirmation)
     const standingRightsActive = await Repository.hasActiveRightsDeclaration();
     if (!payload.confirmedRights && !standingRightsActive) {
@@ -1542,7 +1651,14 @@ export class PipelineService {
       });
 
       if (!options?.sandbox) {
-        await GlobalPublishingGateService.recordConfirmedGlobalPublish({ nowMs: options?.nowMs });
+        await GlobalPublishingGateService.recordConfirmedGlobalPublish({
+          nowMs: options?.nowMs,
+          youtubeVideoId: ytResult.videoId,
+          shortcode,
+          reelId: job.reel_id,
+          driveFileId: driveResult.fileId,
+          jobId: job.id,
+        });
       }
 
       await Repository.logActivity(

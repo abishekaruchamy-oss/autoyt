@@ -1,6 +1,6 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { requireAdminApi } from '@/lib/auth';
-import { NO_STORE_HEADERS, sanitizeErrorMessage } from '@/lib/security';
+import { NO_STORE_HEADERS, isProductionRuntime, sanitizeErrorMessage } from '@/lib/security';
 import { BulkQueueService } from '@/server/queue/BulkQueueService';
 import { BulkSubmissionPayload } from '@/types';
 
@@ -14,6 +14,13 @@ export async function POST(request: NextRequest) {
     };
 
     const { rawUrlsText, batchName, confirmedRights, sandbox } = body;
+
+    if (isProductionRuntime() && sandbox) {
+      return NextResponse.json(
+        { success: false, error: 'Sandbox bypass is strictly forbidden in production.' },
+        { status: 403, headers: NO_STORE_HEADERS }
+      );
+    }
 
     if (!rawUrlsText || typeof rawUrlsText !== 'string') {
       return NextResponse.json(

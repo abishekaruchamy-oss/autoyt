@@ -1,6 +1,6 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { requireAdminApi } from '@/lib/auth';
-import { NO_STORE_HEADERS, sanitizeErrorMessage } from '@/lib/security';
+import { NO_STORE_HEADERS, isProductionRuntime, sanitizeErrorMessage } from '@/lib/security';
 import { BulkQueueService } from '@/server/queue/BulkQueueService';
 
 export async function POST(request: NextRequest) {
@@ -16,6 +16,13 @@ export async function POST(request: NextRequest) {
     const sandbox = Boolean(body?.sandbox);
     const mockStream = Boolean(body?.mockStream);
     const force = Boolean(body?.force);
+
+    if (isProductionRuntime() && (sandbox || mockStream)) {
+      return NextResponse.json(
+        { success: false, error: 'Sandbox and mock stream bypasses are strictly forbidden in production.' },
+        { status: 403, headers: NO_STORE_HEADERS }
+      );
+    }
 
     if (
       (process.env.DISABLE_AUTOMATIC_UPLOADS === 'true' ||

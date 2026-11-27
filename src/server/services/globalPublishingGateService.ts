@@ -1,6 +1,7 @@
 import { Repository } from '../db/repository';
 import { DriveShortsSchedulerService, PublishingSlot } from '../queue/DriveShortsSchedulerService';
-import { AutomationSettings, PublishingScheduleSettings } from '../../types';
+import { GlobalDuplicatePreventionService } from './globalDuplicatePreventionService';
+import { AutomationSettings, DailyPublishingQuota, PublishingScheduleSettings } from '../../types';
 
 export type PublishingSource =
   | 'DRIVE_SCHEDULER'
@@ -79,8 +80,9 @@ export class GlobalPublishingGateService {
 
   /**
    * Computes unified daily/weekly publish counts and most recent upload timestamp across
-   * Drive upload records, upload_jobs, daily_publishing_quota, and Instagram backfill tables,
-   * deduplicating by youtube_video_id so a single upload recorded in multiple tables counts once.
+   * daily_publishing_quota, drive_upload_records, upload_jobs, ig_backfill_reels,
+   * ig_backfill_daily_usage, upload_registry, and drive_video_queue using canonical
+   * equivalence deduplication across shortcode, reel_id, youtube_video_id, drive_file_id, and job_id.
    */
   static async getCombinedPublishingUsage(options?: {
     nowMs?: number;
@@ -93,8 +95,6 @@ export class GlobalPublishingGateService {
     const dateStr = options?.dateStrOverride || ctx.istDate;
     const weeklyDates = this.getTrailingDates(dateStr, 7);
 
-    const todayKeys = new Set<string>();
-    const weekKeys = new Set<string>();
     let latestMs: number | null = null;
 
     const considerTimestamp = (iso: string | null | undefined): string | null => {
@@ -107,49 +107,164 @@ export class GlobalPublishingGateService {
       return DriveShortsSchedulerService.getTimeContext(ms, timezone).istDate;
     };
 
-    const quotaRow = await Repository.getDailyPublishingQuota(dateStr);
+    const normalizeSc = (raw?: string | null): string | null => {
+      if (!raw || !raw.trim()) return null;
+      const stripped = raw.trim().replace(/^reel_/, '');
+      const parsed = GlobalDuplicatePreventionService.normalizeReel(stripped);
+      return parsed.isValid ? parsed.shortcode : stripped;
+    };
+
+    // Disjoint-set equivalence mapper to unify all aliases of a single publication
+    const parent = new Map<string, string>();
+    const find = (x: string): string => {
+      let cur = x;
+      while (parent.has(cur) && parent.get(cur) !== cur) {
+        const p = parent.get(cur)!;
+        parent.set(cur, parent.get(p) ?? p);
+        cur = p;
+      }
+      if (!parent.has(cur)) parent.set(cur, cur);
+      return cur;
+    };
+    const unionAll = (tokens: string[]): string => {
+      const clean = tokens.filter(Boolean);
+      const firstRoot = find(clean[0]);
+      for (let i = 1; i < clean.length; i++) {
+        const r = find(clean[i]);
+        if (r !== firstRoot) parent.set(r, firstRoot);
+      }
+      return firstRoot;
+    };
+
+    const buildTokens = (fields: {
+      yt?: string | null;
+      shortcode?: string | null;
+      reelId?: string | null;
+      driveFileId?: string | null;
+      jobId?: string | null;
+      fallbackKey: string;
+    }): string[] => {
+      const tokens: string[] = [];
+      const yt = fields.yt?.trim();
+      const sc = normalizeSc(fields.shortcode) || normalizeSc(fields.reelId);
+      const reel = fields.reelId?.trim() || (sc ? `reel_${sc}` : '');
+      const drv = fields.driveFileId?.trim();
+      const job = fields.jobId?.trim();
+      if (yt) tokens.push(`yt:${yt}`);
+      if (sc) tokens.push(`sc:${sc}`);
+      if (reel) tokens.push(`reel:${reel}`);
+      if (drv) tokens.push(`drv:${drv}`);
+      if (job) tokens.push(`job:${job}`);
+      if (tokens.length === 0) tokens.push(fields.fallbackKey);
+      return tokens;
+    };
+
+    const [quotaRow, quotaWeekCount, jobs, backfillSnapshot, registryRows, driveQueueItems, lastDriveIso] =
+      await Promise.all([
+        Repository.getDailyPublishingQuota(dateStr),
+        Repository.getWeeklyPublishingCount(dateStr),
+        Repository.getUploadJobs(),
+        Repository.getBackfillPublishingStats(dateStr, Array.from(weeklyDates)),
+        Repository.getUploadRegistryBridgeRecords(),
+        Repository.getDriveQueueItems(),
+        Repository.getLastDriveUploadTimestamp(),
+      ]);
+
     const quotaTodayCount = quotaRow?.successful_uploads_count || 0;
-    const quotaWeekCount = await Repository.getWeeklyPublishingCount(dateStr);
+
+    // Map drive_file_id -> filename shortcode for bridging partial drive_upload_records
+    const driveShortcodeByFileId = new Map<string, string>();
+    for (const dq of driveQueueItems) {
+      if (dq.drive_file_id && dq.drive_filename) {
+        const derived = GlobalDuplicatePreventionService.extractShortcodeFromDriveFilename(
+          dq.drive_filename,
+          dq.drive_file_id
+        );
+        if (derived && !derived.startsWith('drv_')) {
+          driveShortcodeByFileId.set(dq.drive_file_id, derived);
+        }
+      }
+    }
+
+    // Bridge aliases from PUBLISHED rows in upload_registry
+    for (const reg of registryRows) {
+      if (reg.publishing_status !== 'PUBLISHED') continue;
+      const tokens = buildTokens({
+        yt: reg.youtube_video_id,
+        shortcode: reg.shortcode,
+        reelId: reg.reel_id,
+        driveFileId: reg.drive_file_id,
+        jobId: reg.job_id,
+        fallbackKey: `reg:${reg.shortcode}`,
+      });
+      unionAll(tokens);
+    }
+
+    const todayPrimaryTokens: string[] = [];
+    const weekPrimaryTokens: string[] = [];
 
     // 1. Drive upload records across trailing 7 days
     for (const d of weeklyDates) {
       const recs = await Repository.getDriveUploadRecords(d);
       for (const r of recs) {
-        const key = r.youtube_video_id ? `yt:${r.youtube_video_id}` : `drv:${r.id}`;
-        weekKeys.add(key);
-        if (d === dateStr) todayKeys.add(key);
         considerTimestamp(r.published_at);
+        const derivedSc = r.drive_file_id ? driveShortcodeByFileId.get(r.drive_file_id) : null;
+        const tokens = buildTokens({
+          yt: r.youtube_video_id,
+          shortcode: derivedSc,
+          driveFileId: r.drive_file_id,
+          fallbackKey: `drvrcpt:${r.id}`,
+        });
+        const rep = unionAll(tokens);
+        weekPrimaryTokens.push(rep);
+        if (d === dateStr) todayPrimaryTokens.push(rep);
       }
     }
 
     // 2. Fallback check against last Drive upload timestamp (for custom date tests)
-    const lastDriveIso = await Repository.getLastDriveUploadTimestamp();
     considerTimestamp(lastDriveIso);
 
-    // 3. Completed upload_jobs (Manual submit, Retry, Bulk queue, Sequential scheduler, Sync)
-    const jobs = await Repository.getUploadJobs();
+    // 3. Strictly COMPLETED upload_jobs (never count FAILED or AMBIGUOUS_UPLOAD)
     for (const job of jobs) {
       if (job.status !== 'COMPLETED') continue;
       const jobDate = considerTimestamp(job.completed_at || job.updated_at);
       if (!jobDate) continue;
-      const key = job.youtube_video_id ? `yt:${job.youtube_video_id}` : `job:${job.id}`;
-      if (weeklyDates.has(jobDate)) weekKeys.add(key);
-      if (jobDate === dateStr) todayKeys.add(key);
+      const tokens = buildTokens({
+        yt: job.youtube_video_id,
+        shortcode: job.shortcode,
+        reelId: job.reel_id,
+        driveFileId: job.drive_file_id,
+        jobId: job.id,
+        fallbackKey: `job:${job.id}`,
+      });
+      const rep = unionAll(tokens);
+      if (weeklyDates.has(jobDate)) weekPrimaryTokens.push(rep);
+      if (jobDate === dateStr) todayPrimaryTokens.push(rep);
     }
 
-    // 4. Instagram Backfill completed uploads & daily usage rows (optional table in older schemas)
-    const backfillSnapshot = await Repository.getBackfillPublishingStats(dateStr, Array.from(weeklyDates));
+    // 4. Strictly COMPLETED ig_backfill_reels (never count FAILED/PENDING/PROCESSING)
     for (const item of backfillSnapshot.completedReels) {
       const reelDate = considerTimestamp(item.processed_at || item.updated_at);
       const effectiveDate = reelDate || dateStr;
-      const key = item.youtube_video_id ? `yt:${item.youtube_video_id}` : `bf:${item.id}`;
-      if (weeklyDates.has(effectiveDate)) weekKeys.add(key);
-      if (effectiveDate === dateStr) todayKeys.add(key);
+      const tokens = buildTokens({
+        yt: item.youtube_video_id,
+        shortcode: item.shortcode,
+        reelId: item.shortcode ? `reel_${item.shortcode}` : null,
+        driveFileId: item.drive_file_id,
+        fallbackKey: `bf:${item.id}`,
+      });
+      const rep = unionAll(tokens);
+      if (weeklyDates.has(effectiveDate)) weekPrimaryTokens.push(rep);
+      if (effectiveDate === dateStr) todayPrimaryTokens.push(rep);
     }
 
-    // Take max so test-seeded quota rows AND real upload rows across any table are always honored.
-    const publishedToday = Math.max(quotaTodayCount, todayKeys.size, backfillSnapshot.todayUsageCount);
-    const publishedThisWeek = Math.max(quotaWeekCount, weekKeys.size, backfillSnapshot.weeklyUsageCount);
+    const todayRoots = new Set(todayPrimaryTokens.map((t) => find(t)));
+    const weekRoots = new Set(weekPrimaryTokens.map((t) => find(t)));
+
+    // Take max so test-seeded quota rows AND real upload rows across any table are always honored,
+    // while identical Reel representations across tables collapse into a single canonical root.
+    const publishedToday = Math.max(quotaTodayCount, todayRoots.size, backfillSnapshot.todayUsageCount);
+    const publishedThisWeek = Math.max(quotaWeekCount, weekRoots.size, backfillSnapshot.weeklyUsageCount);
 
     return {
       dateStr,
@@ -362,18 +477,32 @@ export class GlobalPublishingGateService {
   }
 
   /**
-   * Synchronizes confirmed non-Drive-pipeline YouTube uploads into the shared daily_publishing_quota table.
+   * Synchronizes confirmed YouTube uploads idempotently into the shared daily_publishing_quota table.
+   * Deduplicates across YouTube video ID, shortcode, reel ID, Drive file ID, and job ID even under concurrency.
    */
   static async recordConfirmedGlobalPublish(options?: {
     nowMs?: number;
     dateStrOverride?: string;
     dailyLimit?: number;
-  }): Promise<void> {
+    youtubeVideoId?: string | null;
+    shortcode?: string | null;
+    reelId?: string | null;
+    driveFileId?: string | null;
+    jobId?: string | null;
+  }): Promise<{ credited: boolean; quota: DailyPublishingQuota }> {
     const nowMs = options?.nowMs ?? Date.now();
     const { dailyLimit, schedule } = await this.getEffectiveDailyLimit();
     const timezone = schedule.timezone || 'Asia/Kolkata';
     const ctx = DriveShortsSchedulerService.getTimeContext(nowMs, timezone);
     const dateStr = options?.dateStrOverride || ctx.istDate;
-    await Repository.incrementDailyPublishingQuota(dateStr, options?.dailyLimit ?? dailyLimit);
+    return Repository.recordConfirmedQuotaPublication({
+      istDate: dateStr,
+      maxLimit: options?.dailyLimit ?? dailyLimit,
+      youtubeVideoId: options?.youtubeVideoId,
+      shortcode: options?.shortcode,
+      reelId: options?.reelId,
+      driveFileId: options?.driveFileId,
+      jobId: options?.jobId,
+    });
   }
 }

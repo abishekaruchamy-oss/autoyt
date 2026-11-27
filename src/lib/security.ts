@@ -9,6 +9,16 @@ export const NO_STORE_HEADERS: Record<string, string> = {
 };
 
 /**
+ * Returns true when running in production environment/mode where test/sandbox/mock bypasses are forbidden.
+ */
+export function isProductionRuntime(): boolean {
+  return (
+    process.env.ENVIRONMENT === 'production' ||
+    process.env.AUTOSHORTS_PRODUCTION_MODE === 'true'
+  );
+}
+
+/**
  * Redacts OAuth tokens, signed CDN parameters, bearer credentials, and
  * encrypted ciphertext payloads before logging or displaying error messages.
  */

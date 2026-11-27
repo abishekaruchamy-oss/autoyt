@@ -364,9 +364,20 @@ async function runBackfillTestSuite() {
   // Test 11: Free-Tier Enforcement (No Paid Fallbacks)
   // ==========================================================================
   console.log('\n[Test 11] Testing Free-Tier Quota Enforcement...');
+  const freeTierCandidates: DiscoveredReelCandidate[] = Array.from({ length: 7 }, (_, idx) => {
+    const numStr = String(idx + 1).padStart(2, '0');
+    return {
+      shortcode: `FreeTier_${numStr}`,
+      canonicalUrl: `https://www.instagram.com/reel/FreeTier_${numStr}/`,
+      publishedAt: baseTime + (10 - idx) * 86400000,
+      caption: `Free tier test reel #${numStr}`,
+      mediaUrl: `https://cdn.example.com/freetier_${numStr}.mp4`,
+      durationSeconds: 30,
+    };
+  });
   const profileDRes = await InstagramBackfillService.submitProfile(
     { profileUrl: 'https://www.instagram.com/free_tier_user/', confirmedRights: true },
-    { customCandidates: synthetic25Reels.slice(0, 7) }
+    { customCandidates: freeTierCandidates }
   );
   const profileD = profileDRes.profile!;
 

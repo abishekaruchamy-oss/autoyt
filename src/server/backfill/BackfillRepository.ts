@@ -692,25 +692,39 @@ export class BackfillRepository {
 
       if (nextHistorical.processing_status === 'FAILED') {
         if (options?.allowRetryFailed && nextHistorical.retry_count < nextHistorical.max_retries) {
-          // Claim for retry
+          // Atomic compare-and-set claim for retry
           const leaseToken = crypto.randomUUID();
-          await d1
+          const claimedRetry = await d1
             .prepare(`
               UPDATE ig_backfill_reels
               SET processing_status = 'PROCESSING', lease_token = ?, lease_expires_at = ?,
                   retry_count = retry_count + 1, updated_at = ?
-              WHERE id = ?
+              WHERE id = ? AND processing_status = 'FAILED'
+                AND NOT EXISTS (
+                  SELECT 1 FROM ig_backfill_reels
+                  WHERE profile_id = ? AND processing_status = 'PROCESSING'
+                    AND (lease_expires_at IS NULL OR lease_expires_at > ?)
+                )
+              RETURNING *
             `)
-            .bind(leaseToken, nowEpoch + leaseDuration, nowIso, nextHistorical.id)
-            .run();
+            .bind(leaseToken, nowEpoch + leaseDuration, nowIso, nextHistorical.id, profileId, nowEpoch)
+            .first<any>();
+
+          if (!claimedRetry) {
+            return {
+              claimed: false,
+              reel: null,
+              queueType: null,
+              reason: 'Concurrent claim prevented double processing for failed historical Reel.',
+            };
+          }
 
           await this.updateCheckpoint(profileId, {
             current_processing_reel_id: nextHistorical.id,
             status: 'PROCESSING',
           });
 
-          const updated = await this.getReelById(nextHistorical.id);
-          return { claimed: true, reel: updated, queueType: 'HISTORICAL' };
+          return { claimed: true, reel: this.mapReel(claimedRetry), queueType: 'HISTORICAL' };
         }
 
         // Failed and cannot retry without explicit approval: do not skip silently!
@@ -724,22 +738,36 @@ export class BackfillRepository {
 
       if (nextHistorical.processing_status === 'PENDING') {
         const leaseToken = crypto.randomUUID();
-        await d1
+        const claimedHist = await d1
           .prepare(`
             UPDATE ig_backfill_reels
             SET processing_status = 'PROCESSING', lease_token = ?, lease_expires_at = ?, updated_at = ?
-            WHERE id = ?
+            WHERE id = ? AND processing_status = 'PENDING'
+              AND NOT EXISTS (
+                SELECT 1 FROM ig_backfill_reels
+                WHERE profile_id = ? AND processing_status = 'PROCESSING'
+                  AND (lease_expires_at IS NULL OR lease_expires_at > ?)
+              )
+            RETURNING *
           `)
-          .bind(leaseToken, nowEpoch + leaseDuration, nowIso, nextHistorical.id)
-          .run();
+          .bind(leaseToken, nowEpoch + leaseDuration, nowIso, nextHistorical.id, profileId, nowEpoch)
+          .first<any>();
+
+        if (!claimedHist) {
+          return {
+            claimed: false,
+            reel: null,
+            queueType: null,
+            reason: 'Concurrent claim prevented double processing for historical Reel.',
+          };
+        }
 
         await this.updateCheckpoint(profileId, {
           current_processing_reel_id: nextHistorical.id,
           status: 'PROCESSING',
         });
 
-        const updated = await this.getReelById(nextHistorical.id);
-        return { claimed: true, reel: updated, queueType: 'HISTORICAL' };
+        return { claimed: true, reel: this.mapReel(claimedHist), queueType: 'HISTORICAL' };
       }
     }
 
@@ -756,17 +784,31 @@ export class BackfillRepository {
 
     if (nextNewArrival) {
       const leaseToken = crypto.randomUUID();
-      await d1
+      const claimedNew = await d1
         .prepare(`
           UPDATE ig_backfill_reels
           SET processing_status = 'PROCESSING', lease_token = ?, lease_expires_at = ?, updated_at = ?
-          WHERE id = ?
+          WHERE id = ? AND processing_status = 'PENDING'
+            AND NOT EXISTS (
+              SELECT 1 FROM ig_backfill_reels
+              WHERE profile_id = ? AND processing_status = 'PROCESSING'
+                AND (lease_expires_at IS NULL OR lease_expires_at > ?)
+            )
+          RETURNING *
         `)
-        .bind(leaseToken, nowEpoch + leaseDuration, nowIso, nextNewArrival.id)
-        .run();
+        .bind(leaseToken, nowEpoch + leaseDuration, nowIso, nextNewArrival.id, profileId, nowEpoch)
+        .first<any>();
 
-      const updated = await this.getReelById(nextNewArrival.id);
-      return { claimed: true, reel: updated, queueType: 'NEW_ARRIVAL' };
+      if (!claimedNew) {
+        return {
+          claimed: false,
+          reel: null,
+          queueType: null,
+          reason: 'Concurrent claim prevented double processing for new arrival Reel.',
+        };
+      }
+
+      return { claimed: true, reel: this.mapReel(claimedNew), queueType: 'NEW_ARRIVAL' };
     }
 
     // No pending reels in either queue

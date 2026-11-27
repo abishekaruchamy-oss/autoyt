@@ -89,6 +89,18 @@ export class DriveShortsPipeline {
       publishedAtIso,
     } = options;
 
+    const isProductionEnv =
+      process.env.ENVIRONMENT === 'production' ||
+      process.env.AUTOSHORTS_PRODUCTION_MODE === 'true';
+
+    if (mock && isProductionEnv) {
+      return {
+        success: false,
+        driveFileId: queueItem.drive_file_id,
+        error: '[PRODUCTION_GUARD] Mock publishing bypass is strictly forbidden in production.',
+      };
+    }
+
     if (queueItem.error_details?.startsWith('RECONCILIATION_REQUIRED:')) {
       return {
         success: false,
@@ -253,7 +265,7 @@ export class DriveShortsPipeline {
       let activeSessionUri: string | undefined = options.sessionUri;
 
       if (mock) {
-        const vid = mockVideoId || `mock-yt-${queueItem.drive_file_id.slice(0, 10)}`;
+        const vid = mockVideoId || `mock-yt-${queueItem.drive_file_id}`;
         uploadResult = {
           videoId: vid,
           videoUrl: `https://youtube.com/shorts/${vid}`,

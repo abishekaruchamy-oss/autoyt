@@ -1,6 +1,6 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { requireAdminApi } from '@/lib/auth';
-import { NO_STORE_HEADERS, sanitizeErrorMessage } from '@/lib/security';
+import { NO_STORE_HEADERS, isProductionRuntime, sanitizeErrorMessage } from '@/lib/security';
 import { PipelineService } from '@/server/services/pipelineService';
 
 export async function POST(request: NextRequest) {
@@ -17,6 +17,13 @@ export async function POST(request: NextRequest) {
       profileId = body.profileId;
     } catch {
       // Empty body is acceptable for simple manual sync trigger
+    }
+
+    if (isProductionRuntime() && sandbox) {
+      return NextResponse.json(
+        { success: false, error: 'Sandbox bypass is strictly forbidden in production.' },
+        { status: 403, headers: NO_STORE_HEADERS }
+      );
     }
 
     const result = await PipelineService.runSync({

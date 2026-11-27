@@ -219,6 +219,7 @@ async function runTests() {
       })
     );
     assert.strictEqual(apiBlockedPaused.status, 409, 'POST /api/backfill/process-next must block with 409 when paused');
+    process.env.ENVIRONMENT = 'development';
     await Repository.updatePublishingScheduleSettings({ is_enabled: true });
 
     // Slot 1 at 14:00 IST (catch-up): Backfill publishes 1 reel -> same batch run CANNOT burst a 2nd reel because 6h interval hasn't elapsed!

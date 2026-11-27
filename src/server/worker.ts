@@ -199,6 +199,16 @@ export default {
           // empty body ok
         }
 
+        if (
+          sandbox &&
+          (process.env.ENVIRONMENT === 'production' || process.env.AUTOSHORTS_PRODUCTION_MODE === 'true')
+        ) {
+          return new Response(
+            JSON.stringify({ success: false, error: 'Sandbox bypass is strictly forbidden in production.' }),
+            { status: 403, headers: jsonHeaders }
+          );
+        }
+
         const result = await PipelineService.runSync({ force: true, sandbox });
         return new Response(
           JSON.stringify({
@@ -429,6 +439,16 @@ export default {
               error: 'Compliance requirement: Activate your standing content-rights declaration in Settings or confirm rights.',
             }),
             { status: 400, headers: jsonHeaders }
+          );
+        }
+
+        if (
+          body.sandbox &&
+          (process.env.ENVIRONMENT === 'production' || process.env.AUTOSHORTS_PRODUCTION_MODE === 'true')
+        ) {
+          return new Response(
+            JSON.stringify({ success: false, error: 'Sandbox bypass is strictly forbidden in production.' }),
+            { status: 403, headers: jsonHeaders }
           );
         }
 

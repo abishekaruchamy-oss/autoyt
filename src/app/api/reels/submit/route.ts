@@ -1,6 +1,6 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { requireAdminApi } from '@/lib/auth';
-import { NO_STORE_HEADERS, sanitizeErrorMessage, sanitizeUploadJobForApi } from '@/lib/security';
+import { NO_STORE_HEADERS, isProductionRuntime, sanitizeErrorMessage, sanitizeUploadJobForApi } from '@/lib/security';
 import { PipelineService } from '@/server/services/pipelineService';
 import { Repository } from '@/server/db/repository';
 import { ReelSubmissionPayload } from '@/types';
@@ -22,6 +22,13 @@ export async function POST(request: NextRequest) {
       confirmedRights,
       sandbox,
     } = body;
+
+    if (isProductionRuntime() && sandbox) {
+      return NextResponse.json(
+        { success: false, error: 'Sandbox bypass is strictly forbidden in production.' },
+        { status: 403, headers: NO_STORE_HEADERS }
+      );
+    }
 
     // 1. URL Presence & Format Validation
     if (!reelUrl || typeof reelUrl !== 'string') {

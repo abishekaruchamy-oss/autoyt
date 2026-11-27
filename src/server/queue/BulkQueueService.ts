@@ -265,6 +265,14 @@ export class BulkQueueService {
       process.env.ENVIRONMENT === 'production' ||
       process.env.AUTOSHORTS_PRODUCTION_MODE === 'true';
 
+    if (isProductionEnv && (options?.sandbox || options?.mockStream)) {
+      return {
+        processed: false,
+        status: 'PAUSED',
+        message: '[PRODUCTION_GUARD] Sandbox and mock stream bypasses are forbidden in production.',
+      };
+    }
+
     // 0. Enforce global publishing gatekeeper BEFORE claiming a queue lease in live execution
     if (!options?.sandbox || isProductionEnv) {
       const gate = await GlobalPublishingGateService.evaluatePublishGate({
@@ -332,7 +340,8 @@ export class BulkQueueService {
 
       const isCompleted = job.status === 'COMPLETED';
       const isDeferred = job.status === 'MEDIA_AVAILABLE';
-      const isFailed = job.status === 'FAILED' || job.status === 'WAITING_FOR_AUTHORIZED_MEDIA';
+      const isAmbiguous = job.status === 'AMBIGUOUS_UPLOAD';
+      const isFailed = job.status === 'FAILED' || job.status === 'WAITING_FOR_AUTHORIZED_MEDIA' || isAmbiguous;
 
       let itemStatus: BulkQueueItemStatus = 'PROCESSING';
       let resultSummary: string | null = null;
@@ -348,7 +357,9 @@ export class BulkQueueService {
         errorDetails = job.error_details || 'Held by publishing schedule gate.';
       } else if (isFailed) {
         itemStatus = 'FAILED';
-        errorDetails = job.error_details || 'Processing failed.';
+        errorDetails = isAmbiguous
+          ? job.error_details || 'RECONCILIATION_REQUIRED: Ambiguous upload held pending reconciliation.'
+          : job.error_details || 'Processing failed.';
       }
 
       const releaseLease = isCompleted || isFailed || isDeferred;

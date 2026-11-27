@@ -1,6 +1,6 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { requireAdminApi } from '@/lib/auth';
-import { NO_STORE_HEADERS, sanitizeErrorMessage } from '@/lib/security';
+import { NO_STORE_HEADERS, isProductionRuntime, sanitizeErrorMessage } from '@/lib/security';
 import { DriveShortsSchedulerService } from '@/server/queue/DriveShortsSchedulerService';
 
 export const runtime = 'nodejs';
@@ -14,6 +14,16 @@ export async function POST(req: NextRequest) {
     const body = (await req.json().catch(() => ({}))) as { forceSlot?: boolean; mock?: boolean };
     const forceSlot = Boolean(body.forceSlot);
     const mock = Boolean(body.mock);
+
+    if (isProductionRuntime() && (forceSlot || mock)) {
+      return NextResponse.json(
+        {
+          success: false,
+          error: 'forceSlot and mock bypass flags are strictly forbidden in production.',
+        },
+        { status: 403, headers: NO_STORE_HEADERS }
+      );
+    }
 
     const result = await DriveShortsSchedulerService.processSchedulerTick({
       forceSlot,

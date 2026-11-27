@@ -161,6 +161,7 @@ class DataStore {
     updated_at: new Date().toISOString(),
   };
   uploadRegistry: Map<string, UploadRegistryRecord> = new Map();
+  globalQuotaClaimedKeys: Map<string, string> = new Map();
   memoryGlobalSlotMs: number = 0;
   memoryDispatchGate: {
     activeToken: string | null;
@@ -220,6 +221,7 @@ class DataStore {
       updated_at: new Date().toISOString(),
     };
     this.uploadRegistry.clear();
+    this.globalQuotaClaimedKeys.clear();
     this.memoryGlobalSlotMs = 0;
     this.memoryDispatchGate = null;
   }
@@ -4912,6 +4914,162 @@ export class Repository {
     }
   }
 
+  private static quotaClaimQueue: Promise<void> = Promise.resolve();
+
+  private static withQuotaClaimLock<T>(fn: () => Promise<T>): Promise<T> {
+    const prev = this.quotaClaimQueue;
+    let release!: () => void;
+    this.quotaClaimQueue = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    return prev.then(fn).finally(() => release());
+  }
+
+  /**
+   * Atomically credits daily publishing quota AT MOST ONCE per canonical publication
+   * across YouTube video ID, Instagram shortcode, Reel ID, Drive file ID, and Job ID.
+   * Safe under concurrent callers and retries without advancing quota twice.
+   */
+  static async recordConfirmedQuotaPublication(params: {
+    istDate: string;
+    maxLimit?: number;
+    youtubeVideoId?: string | null;
+    shortcode?: string | null;
+    reelId?: string | null;
+    driveFileId?: string | null;
+    jobId?: string | null;
+  }): Promise<{ credited: boolean; quota: DailyPublishingQuota }> {
+    const maxLimit = Math.max(1, params.maxLimit ?? 2);
+    const aliasKeys = new Set<string>();
+    const yt = params.youtubeVideoId?.trim();
+    const rawSc = params.shortcode?.trim();
+    const cleanSc = rawSc ? rawSc.replace(/^reel_/, '') : '';
+    const rawReel = params.reelId?.trim();
+    const reelSc = rawReel ? rawReel.replace(/^reel_/, '') : '';
+    const drv = params.driveFileId?.trim();
+    const job = params.jobId?.trim();
+
+    if (yt) aliasKeys.add(`yt:${yt}`);
+    if (cleanSc) {
+      aliasKeys.add(`sc:${cleanSc}`);
+      aliasKeys.add(`reel:reel_${cleanSc}`);
+    }
+    if (rawReel) {
+      aliasKeys.add(`reel:${rawReel}`);
+      if (reelSc) aliasKeys.add(`sc:${reelSc}`);
+    }
+    if (drv) aliasKeys.add(`drv:${drv}`);
+    if (job) aliasKeys.add(`job:${job}`);
+
+    const keys = Array.from(aliasKeys);
+    if (keys.length === 0) {
+      const quota = await this.incrementDailyPublishingQuota(params.istDate, maxLimit);
+      return { credited: true, quota };
+    }
+
+    const rootKey = keys[0];
+    const nowIso = new Date().toISOString();
+
+    return this.withQuotaClaimLock(async () => {
+      const d1 = getD1Database();
+      if (d1) {
+        await d1
+          .prepare(`
+            CREATE TABLE IF NOT EXISTS global_publishing_quota_receipts (
+              canonical_key TEXT PRIMARY KEY,
+              root_key TEXT NOT NULL,
+              ist_date TEXT NOT NULL,
+              created_at TEXT NOT NULL
+            )
+          `)
+          .run();
+
+        const placeholders = keys.map(() => '?').join(', ');
+        const existingClaim = await d1
+          .prepare(
+            `SELECT root_key FROM global_publishing_quota_receipts WHERE canonical_key IN (${placeholders}) LIMIT 1`
+          )
+          .bind(...keys)
+          .first<{ root_key: string }>();
+
+        if (existingClaim?.root_key) {
+          for (const k of keys) {
+            await d1
+              .prepare(
+                `INSERT OR IGNORE INTO global_publishing_quota_receipts (canonical_key, root_key, ist_date, created_at) VALUES (?, ?, ?, ?)`
+              )
+              .bind(k, existingClaim.root_key, params.istDate, nowIso)
+              .run();
+            store.globalQuotaClaimedKeys.set(k, existingClaim.root_key);
+          }
+          const existingQuota = (await this.getDailyPublishingQuota(params.istDate)) || {
+            ist_date: params.istDate,
+            successful_uploads_count: 0,
+            max_limit: maxLimit,
+            updated_at: nowIso,
+          };
+          return { credited: false, quota: existingQuota };
+        }
+
+        const primaryInsert = await d1
+          .prepare(`
+            INSERT INTO global_publishing_quota_receipts (canonical_key, root_key, ist_date, created_at)
+            VALUES (?, ?, ?, ?)
+            ON CONFLICT(canonical_key) DO NOTHING
+            RETURNING canonical_key
+          `)
+          .bind(rootKey, rootKey, params.istDate, nowIso)
+          .first<{ canonical_key: string }>();
+
+        if (!primaryInsert) {
+          const existingQuota = (await this.getDailyPublishingQuota(params.istDate)) || {
+            ist_date: params.istDate,
+            successful_uploads_count: 0,
+            max_limit: maxLimit,
+            updated_at: nowIso,
+          };
+          return { credited: false, quota: existingQuota };
+        }
+
+        for (const k of keys) {
+          store.globalQuotaClaimedKeys.set(k, rootKey);
+          if (k !== rootKey) {
+            await d1
+              .prepare(
+                `INSERT OR IGNORE INTO global_publishing_quota_receipts (canonical_key, root_key, ist_date, created_at) VALUES (?, ?, ?, ?)`
+              )
+              .bind(k, rootKey, params.istDate, nowIso)
+              .run();
+          }
+        }
+
+        const quota = await this.incrementDailyPublishingQuota(params.istDate, maxLimit);
+        return { credited: true, quota };
+      }
+
+      const existingInMemoryRoot = keys.find((k) => store.globalQuotaClaimedKeys.has(k));
+      if (existingInMemoryRoot) {
+        const resolvedRoot = store.globalQuotaClaimedKeys.get(existingInMemoryRoot)!;
+        for (const k of keys) {
+          store.globalQuotaClaimedKeys.set(k, resolvedRoot);
+        }
+        const existingQuota = (await this.getDailyPublishingQuota(params.istDate)) || {
+          ist_date: params.istDate,
+          successful_uploads_count: 0,
+          max_limit: maxLimit,
+          updated_at: nowIso,
+        };
+        return { credited: false, quota: existingQuota };
+      }
+
+      for (const k of keys) {
+        store.globalQuotaClaimedKeys.set(k, rootKey);
+      }
+      const quota = await this.incrementDailyPublishingQuota(params.istDate, maxLimit);
+      return { credited: true, quota };
+    });
+  }
+
   /**
    * Atomically increments the daily publishing quota count upon confirmed publication.
    */
@@ -6131,7 +6289,14 @@ export class Repository {
     dateStr: string,
     trailingDates: string[]
   ): Promise<{
-    completedReels: Array<{ id: string; youtube_video_id: string | null; processed_at: string | null; updated_at: string }>;
+    completedReels: Array<{
+      id: string;
+      shortcode: string | null;
+      drive_file_id: string | null;
+      youtube_video_id: string | null;
+      processed_at: string | null;
+      updated_at: string;
+    }>;
     todayUsageCount: number;
     weeklyUsageCount: number;
   }> {
@@ -6140,14 +6305,21 @@ export class Repository {
       return { completedReels: [], todayUsageCount: 0, weeklyUsageCount: 0 };
     }
 
-    let completedReels: Array<{ id: string; youtube_video_id: string | null; processed_at: string | null; updated_at: string }> = [];
+    let completedReels: Array<{
+      id: string;
+      shortcode: string | null;
+      drive_file_id: string | null;
+      youtube_video_id: string | null;
+      processed_at: string | null;
+      updated_at: string;
+    }> = [];
     let todayUsageCount = 0;
     let weeklyUsageCount = 0;
 
     try {
       const reelsRes = await d1
         .prepare(`
-          SELECT id, youtube_video_id, processed_at, updated_at
+          SELECT id, shortcode, drive_file_id, youtube_video_id, processed_at, updated_at
           FROM ig_backfill_reels
           WHERE processing_status = 'COMPLETED'
           ORDER BY COALESCE(processed_at, updated_at) DESC
@@ -6156,6 +6328,8 @@ export class Repository {
         .all<any>();
       completedReels = (reelsRes.results || []).map((r: any) => ({
         id: r.id,
+        shortcode: r.shortcode || null,
+        drive_file_id: r.drive_file_id || null,
         youtube_video_id: r.youtube_video_id || null,
         processed_at: r.processed_at || null,
         updated_at: r.updated_at,
@@ -6192,6 +6366,50 @@ export class Repository {
     }
 
     return { completedReels, todayUsageCount, weeklyUsageCount };
+  }
+
+  static async getUploadRegistryBridgeRecords(): Promise<
+    Array<{
+      shortcode: string;
+      reel_id: string;
+      drive_file_id: string | null;
+      youtube_video_id: string | null;
+      publishing_status: string;
+      job_id: string | null;
+      upload_timestamp: string | null;
+    }>
+  > {
+    const d1 = getD1Database();
+    if (d1) {
+      try {
+        const res = await d1
+          .prepare(
+            `SELECT shortcode, reel_id, drive_file_id, youtube_video_id, publishing_status, job_id, upload_timestamp
+             FROM upload_registry`
+          )
+          .all<any>();
+        return (res.results || []).map((r: any) => ({
+          shortcode: r.shortcode,
+          reel_id: r.reel_id,
+          drive_file_id: r.drive_file_id || null,
+          youtube_video_id: r.youtube_video_id || null,
+          publishing_status: r.publishing_status,
+          job_id: r.job_id || null,
+          upload_timestamp: r.upload_timestamp || null,
+        }));
+      } catch {
+        return [];
+      }
+    }
+    return Array.from(store.uploadRegistry.values()).map((r) => ({
+      shortcode: r.shortcode,
+      reel_id: r.reel_id,
+      drive_file_id: r.drive_file_id || null,
+      youtube_video_id: r.youtube_video_id || null,
+      publishing_status: r.publishing_status,
+      job_id: r.job_id || null,
+      upload_timestamp: r.upload_timestamp || null,
+    }));
   }
 
   // --- Read-Only Legacy Registry Conflict Audit & Insert-Only Seeding ---

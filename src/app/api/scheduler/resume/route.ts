@@ -12,7 +12,9 @@ export async function POST(req: Request) {
 
   try {
     const body = (await req.json().catch(() => ({}))) as any;
-    const result = await SequentialSchedulerService.resumeBatch(body.batchId, body.options);
+    const isTest = process.env.NODE_ENV === 'test';
+    const options = isTest ? body.options : undefined;
+    const result = await SequentialSchedulerService.resumeBatch(body.batchId, options);
     if (!result.success) {
       return NextResponse.json(
         { success: false, error: result.error },

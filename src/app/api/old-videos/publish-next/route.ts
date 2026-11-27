@@ -1,6 +1,6 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { requireAdminApi } from '@/lib/auth';
-import { NO_STORE_HEADERS, sanitizeErrorMessage } from '@/lib/security';
+import { NO_STORE_HEADERS, isProductionRuntime, sanitizeErrorMessage } from '@/lib/security';
 import { OldVideosManagerService } from '@/server/services/oldVideosManagerService';
 
 export const runtime = 'nodejs';
@@ -19,6 +19,13 @@ export async function POST(req: NextRequest) {
       body = await req.json();
     } catch {
       body = {};
+    }
+
+    if (isProductionRuntime() && body.mock) {
+      return NextResponse.json(
+        { success: false, error: 'Mock publishing bypass is strictly forbidden in production.' },
+        { status: 403, headers: NO_STORE_HEADERS }
+      );
     }
 
     const result = await OldVideosManagerService.publishNextVideo({

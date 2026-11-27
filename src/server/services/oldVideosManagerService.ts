@@ -173,6 +173,16 @@ export class OldVideosManagerService {
     nowMs?: number;
   } = {}): Promise<{ success: boolean; shortcode?: string; youtubeVideoId?: string; error?: string }> {
     const nowMs = options.nowMs ?? Date.now();
+    const isProductionEnv =
+      process.env.ENVIRONMENT === 'production' ||
+      process.env.AUTOSHORTS_PRODUCTION_MODE === 'true';
+    if (isProductionEnv && options.mock) {
+      return {
+        success: false,
+        error: '[PRODUCTION_GUARD] Mock publishing bypass is strictly forbidden in production.',
+      };
+    }
+
     const oldSettings = await this.getSettings();
     const gate = await GlobalPublishingGateService.evaluatePublishGate({
       nowMs,
@@ -319,6 +329,12 @@ export class OldVideosManagerService {
         publishing_status: 'FAILED',
         last_error: err.message,
         retry_count: (candidate.retry_count || 0) + 1,
+      });
+
+      await Repository.upsertUploadRegistry({
+        shortcode: candidate.shortcode,
+        reel_id: `reel_${candidate.shortcode}`,
+        publishing_status: 'FAILED',
       });
 
       return {

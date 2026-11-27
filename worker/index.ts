@@ -48,6 +48,7 @@ export interface CloudflareEnv {
   ENABLE_STAGING_SCHEDULER_CRON?: string;
   ENABLE_DRIVE_SHORTS_SCHEDULER?: string;
   ENABLE_APIFY_MONITOR_CRON?: string;
+  ENABLE_ACCEPTANCE_ENDPOINT?: string;
   APIFY_API_TOKEN?: string;
   GEMINI_API_KEY?: string;
   GEMINI_MODEL?: string;
@@ -114,18 +115,23 @@ export default {
 
     const url = new URL(request.url);
 
-    // Acceptance Test Execution Endpoint (Cloudflare Worker Native)
+    // Acceptance Test Execution Endpoint (Disabled unless explicitly opted in with valid operator secret outside staging/prod)
     if (url.pathname === '/api/acceptance/execute-phase11' && request.method === 'POST') {
-      if (
+      const acceptanceEnabled = env.ENABLE_ACCEPTANCE_ENDPOINT === 'true' || process.env.ENABLE_ACCEPTANCE_ENDPOINT === 'true';
+      const isNonProdLocked =
+        !acceptanceEnabled ||
+        env.ENVIRONMENT === 'production' ||
+        process.env.ENVIRONMENT === 'production' ||
         env.ENVIRONMENT === 'staging' ||
         process.env.ENVIRONMENT === 'staging' ||
         env.PASSIVE_STAGING_MODE === 'true' ||
-        process.env.PASSIVE_STAGING_MODE === 'true'
-      ) {
+        process.env.PASSIVE_STAGING_MODE === 'true';
+
+      if (isNonProdLocked) {
         return new Response(
           JSON.stringify({
             success: false,
-            message: 'Passive staging mode: automated live job execution is disabled in staging.',
+            message: 'Forbidden: acceptance execution endpoint is disabled.',
           }),
           { status: 403, headers: { 'Content-Type': 'application/json' } }
         );

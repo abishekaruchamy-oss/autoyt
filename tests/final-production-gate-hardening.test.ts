@@ -451,6 +451,8 @@ async function runSuite() {
     });
 
     // forceSlot MUST NOT bypass BEFORE_FIRST_SLOT (11:00 IST < 12:00 IST)
+    const prevEnvForForceSlot = process.env.ENVIRONMENT;
+    process.env.ENVIRONMENT = 'development';
     const tickBefore = await DriveShortsSchedulerService.processSchedulerTick({
       nowMs: istTimeToUtcMs('2026-11-25', '11:00'),
       forceSlot: true,
@@ -476,6 +478,7 @@ async function runSuite() {
       skipDriveSync: true,
     });
     assert.strictEqual(tickBetween.status, 'IDLE', 'forceSlot cannot bypass WAITING_FOR_NEXT_SLOT');
+    process.env.ENVIRONMENT = prevEnvForForceSlot;
 
     // Even if custom slots allow an earlier slot, 6.0h min_interval_hours blocks at 15:00 IST (only 3h elapsed since 12:00)
     await Repository.updatePublishingScheduleSettings({

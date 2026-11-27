@@ -7,6 +7,8 @@ import {
 } from '@/types';
 import { GoogleDriveService, DriveFileMetadata } from '../services/googleDriveService';
 import { Repository } from '../db/repository';
+import { GlobalPublishingGateService } from '../services/globalPublishingGateService';
+import { GlobalDuplicatePreventionService } from '../services/globalDuplicatePreventionService';
 
 export interface DriveFolderSyncResult {
   success: boolean;
@@ -161,7 +163,7 @@ export class DriveFifoQueueService {
   }
 
   /**
-   * Marks a video as successfully published, records publication receipt, and increments the daily IST quota.
+   * Marks a video as successfully published, records publication receipt, and idempotently credits daily IST quota.
    */
   static async recordPublicationSuccess(params: {
     driveFileId: string;
@@ -172,6 +174,7 @@ export class DriveFifoQueueService {
     istDate: string;
     slotTimeIst?: string;
     publishedAtIso?: string;
+    shortcode?: string;
   }): Promise<{ success: boolean; quota: DailyPublishingQuota }> {
     const {
       driveFileId,
@@ -207,14 +210,35 @@ export class DriveFifoQueueService {
     };
     await Repository.recordDriveUpload(uploadRecord);
 
-    // 3. Atomically increment daily publishing quota respecting configured daily_target
+    // 3. Idempotently credit daily publishing quota respecting configured daily_target & canonical aliases
     const scheduleSettings = await Repository.getPublishingScheduleSettings();
     const dailyLimit = Math.max(1, scheduleSettings.daily_target || 2);
-    const quota = await Repository.incrementDailyPublishingQuota(istDate, dailyLimit);
+    let resolvedShortcode = params.shortcode;
+    if (!resolvedShortcode) {
+      const qItems = await Repository.getDriveQueueItems();
+      const matched = qItems.find((i) => i.drive_file_id === driveFileId);
+      if (matched?.drive_filename) {
+        const extracted = GlobalDuplicatePreventionService.extractShortcodeFromDriveFilename(
+          matched.drive_filename,
+          driveFileId
+        );
+        if (!extracted.startsWith('drv_')) {
+          resolvedShortcode = extracted;
+        }
+      }
+    }
+
+    const creditRes = await GlobalPublishingGateService.recordConfirmedGlobalPublish({
+      dateStrOverride: istDate,
+      dailyLimit,
+      youtubeVideoId,
+      driveFileId,
+      shortcode: resolvedShortcode || null,
+    });
 
     return {
       success: true,
-      quota,
+      quota: creditRes.quota,
     };
   }
 
