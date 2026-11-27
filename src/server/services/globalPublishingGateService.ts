@@ -20,7 +20,8 @@ export type PublishingGateBlockCode =
   | 'WEEKLY_CAP_REACHED'
   | 'MIN_INTERVAL_NOT_ELAPSED'
   | 'BEFORE_FIRST_SLOT'
-  | 'WAITING_FOR_NEXT_SLOT';
+  | 'WAITING_FOR_NEXT_SLOT'
+  | 'DUPLICATE_REEL_RESERVATION';
 
 export interface GlobalPublishingGateDecision {
   allowed: boolean;
@@ -38,6 +39,8 @@ export interface GlobalPublishingGateDecision {
   nextAllowedAt: string | null;
   currentDueSlot: PublishingSlot | null;
   nextSlotTime: string | null;
+  reservationId?: string;
+  reservedSlotIndex?: number;
   schedule: PublishingScheduleSettings;
   automation: AutomationSettings;
 }
@@ -49,6 +52,11 @@ export interface CombinedPublishingUsage {
   publishedToday: number;
   publishedThisWeek: number;
   lastPublishedAt: string | null;
+  reservationTodayCount: number;
+  reservationWeekCount: number;
+  unmatchedExternalToday: number;
+  unmatchedExternalWeek: number;
+  occupiedSlotIndices: Set<number>;
 }
 
 /**
@@ -159,7 +167,7 @@ export class GlobalPublishingGateService {
       return tokens;
     };
 
-    const [quotaRow, quotaWeekCount, jobs, backfillSnapshot, registryRows, driveQueueItems, lastDriveIso] =
+    const [quotaRow, quotaWeekCount, jobs, backfillSnapshot, registryRows, driveQueueItems, lastDriveIso, reservations] =
       await Promise.all([
         Repository.getDailyPublishingQuota(dateStr),
         Repository.getWeeklyPublishingCount(dateStr),
@@ -168,6 +176,7 @@ export class GlobalPublishingGateService {
         Repository.getUploadRegistryBridgeRecords(),
         Repository.getDriveQueueItems(),
         Repository.getLastDriveUploadTimestamp(),
+        Repository.getGlobalSlotReservations({ istDates: Array.from(weeklyDates), nowMs }),
       ]);
 
     const quotaTodayCount = quotaRow?.successful_uploads_count || 0;
@@ -202,6 +211,36 @@ export class GlobalPublishingGateService {
 
     const todayPrimaryTokens: string[] = [];
     const weekPrimaryTokens: string[] = [];
+    const resTodayTokens: string[] = [];
+    const resWeekTokens: string[] = [];
+    const occupiedSlotIndices = new Set<number>();
+
+    // 0. Active RESERVED, AMBIGUOUS, and CONFIRMED slot reservations across trailing 7 days
+    for (const res of reservations) {
+      const tsMs = res.confirmed_at_ms ?? res.reserved_at_ms;
+      if (tsMs <= nowMs && (latestMs === null || tsMs > latestMs)) {
+        latestMs = tsMs;
+      }
+      const rk = res.reel_key?.trim() || '';
+      const scFromKey = rk.startsWith('sc:') ? rk.slice(3) : undefined;
+      const drvFromKey = rk.startsWith('drv:') ? rk.slice(4) : undefined;
+      const tokens = buildTokens({
+        yt: res.youtube_video_id,
+        shortcode: scFromKey,
+        driveFileId: drvFromKey,
+        fallbackKey: `res:${res.reservation_id}`,
+      });
+      const rep = unionAll(tokens);
+      if (weeklyDates.has(res.ist_date)) {
+        weekPrimaryTokens.push(rep);
+        resWeekTokens.push(rep);
+      }
+      if (res.ist_date === dateStr) {
+        todayPrimaryTokens.push(rep);
+        resTodayTokens.push(rep);
+        occupiedSlotIndices.add(res.slot_index);
+      }
+    }
 
     // 1. Drive upload records across trailing 7 days
     for (const d of weeklyDates) {
@@ -260,11 +299,18 @@ export class GlobalPublishingGateService {
 
     const todayRoots = new Set(todayPrimaryTokens.map((t) => find(t)));
     const weekRoots = new Set(weekPrimaryTokens.map((t) => find(t)));
+    const todayResRoots = new Set(resTodayTokens.map((t) => find(t)));
+    const weekResRoots = new Set(resWeekTokens.map((t) => find(t)));
 
     // Take max so test-seeded quota rows AND real upload rows across any table are always honored,
-    // while identical Reel representations across tables collapse into a single canonical root.
+    // while identical Reel representations across tables (including active/confirmed reservations) collapse into 1 canonical root.
     const publishedToday = Math.max(quotaTodayCount, todayRoots.size, backfillSnapshot.todayUsageCount);
     const publishedThisWeek = Math.max(quotaWeekCount, weekRoots.size, backfillSnapshot.weeklyUsageCount);
+
+    const reservationTodayCount = todayResRoots.size;
+    const reservationWeekCount = weekResRoots.size;
+    const unmatchedExternalToday = Math.max(0, publishedToday - reservationTodayCount);
+    const unmatchedExternalWeek = Math.max(0, publishedThisWeek - reservationWeekCount);
 
     return {
       dateStr,
@@ -273,6 +319,11 @@ export class GlobalPublishingGateService {
       publishedToday,
       publishedThisWeek,
       lastPublishedAt: latestMs !== null ? new Date(latestMs).toISOString() : null,
+      reservationTodayCount,
+      reservationWeekCount,
+      unmatchedExternalToday,
+      unmatchedExternalWeek,
+      occupiedSlotIndices,
     };
   }
 
@@ -301,15 +352,47 @@ export class GlobalPublishingGateService {
     return { dailyLimit, schedule, automation };
   }
 
+  static normalizeReservationReelKey(options: {
+    shortcode?: string | null;
+    reelId?: string | null;
+    driveFileId?: string | null;
+    reelKey?: string | null;
+  }): string | null {
+    const explicit = options.reelKey?.trim();
+    if (explicit) {
+      if (explicit.startsWith('sc:') || explicit.startsWith('drv:')) return explicit;
+      return `sc:${explicit.replace(/^reel_/, '')}`;
+    }
+    const rawSc = options.shortcode?.trim();
+    if (rawSc) return `sc:${rawSc.replace(/^reel_/, '')}`;
+    const rawReel = options.reelId?.trim();
+    if (rawReel) return `sc:${rawReel.replace(/^reel_/, '')}`;
+    const drv = options.driveFileId?.trim();
+    if (drv) return `drv:${drv}`;
+    return null;
+  }
+
   /**
-   * Evaluates whether a new YouTube publication is permitted right now under the global schedule.
+   * Read-only evaluation of whether a new YouTube publication is permitted right now under the global schedule.
+   * For actual uploads, call `evaluateAndReservePublishGate()` (or pass `{ reserve: true }`) so quota checking
+   * and slot reservation are performed atomically in D1 across concurrent Worker isolates.
    */
   static async evaluatePublishGate(options?: {
     nowMs?: number;
     source?: PublishingSource;
     maxDailyOverride?: number;
     dateStrOverride?: string;
+    reserve?: boolean;
+    shortcode?: string | null;
+    reelId?: string | null;
+    driveFileId?: string | null;
+    reelKey?: string | null;
+    leaseTtlMs?: number;
   }): Promise<GlobalPublishingGateDecision> {
+    if (options?.reserve) {
+      return this.evaluateAndReservePublishGate(options);
+    }
+
     const nowMs = options?.nowMs ?? Date.now();
     const { dailyLimit, schedule, automation } = await this.getEffectiveDailyLimit(options?.maxDailyOverride);
     const timezone = schedule.timezone || 'Asia/Kolkata';
@@ -322,6 +405,19 @@ export class GlobalPublishingGateService {
       dateStrOverride: options?.dateStrOverride,
     });
 
+    return this.buildGateDecision(nowMs, usage, schedule, automation, dailyLimit, weeklyLimit, minIntervalHours, timezone);
+  }
+
+  private static buildGateDecision(
+    nowMs: number,
+    usage: CombinedPublishingUsage,
+    schedule: PublishingScheduleSettings,
+    automation: AutomationSettings,
+    dailyLimit: number,
+    weeklyLimit: number,
+    minIntervalHours: number,
+    timezone: string
+  ): GlobalPublishingGateDecision {
     const effectiveSchedule: PublishingScheduleSettings = {
       ...schedule,
       daily_target: dailyLimit,
@@ -477,8 +573,243 @@ export class GlobalPublishingGateService {
   }
 
   /**
+   * Atomically evaluates global publishing policy AND acquires a cross-isolate D1 publishing slot
+   * reservation before any upload begins. Prevents two concurrent Reels/isolates from oversubscribing
+   * remaining daily/weekly slots or violating the minimum cross-pipeline interval.
+   */
+  static async evaluateAndReservePublishGate(options?: {
+    nowMs?: number;
+    source?: PublishingSource;
+    maxDailyOverride?: number;
+    dateStrOverride?: string;
+    shortcode?: string | null;
+    reelId?: string | null;
+    driveFileId?: string | null;
+    reelKey?: string | null;
+    leaseTtlMs?: number;
+  }): Promise<GlobalPublishingGateDecision> {
+    const nowMs = options?.nowMs ?? Date.now();
+    const { dailyLimit, schedule, automation } = await this.getEffectiveDailyLimit(options?.maxDailyOverride);
+    const timezone = schedule.timezone || 'Asia/Kolkata';
+    const weeklyLimit = Math.max(dailyLimit, Number(schedule.weekly_target || dailyLimit * 7 || 14));
+    const minIntervalHours = Math.max(0, Number(schedule.min_interval_hours ?? 6.0));
+    const minIntervalMs = minIntervalHours * 3_600_000;
+
+    const usage = await this.getCombinedPublishingUsage({
+      nowMs,
+      timezone,
+      dateStrOverride: options?.dateStrOverride,
+    });
+
+    const preflight = this.buildGateDecision(
+      nowMs,
+      usage,
+      schedule,
+      automation,
+      dailyLimit,
+      weeklyLimit,
+      minIntervalHours,
+      timezone
+    );
+    if (!preflight.allowed) {
+      return preflight;
+    }
+
+    const slots = preflight.schedule.slots && preflight.schedule.slots.length > 0
+      ? preflight.schedule.slots
+      : ['12:00', '18:30'];
+    const ctx = DriveShortsSchedulerService.getTimeContext(nowMs, timezone);
+    const eligibleSlots = DriveShortsSchedulerService.getEligibleSlots(ctx.timeInMinutes, slots);
+    const maxAllowedSlotIndex = Math.min(dailyLimit, eligibleSlots.length);
+
+    // Build unoccupied slot candidates (skipping slots already consumed by unreserved external records)
+    const unoccupied: Array<{ slotIndex: number; slotTime: string }> = [];
+    for (let idx = 0; idx < maxAllowedSlotIndex; idx++) {
+      if (!usage.occupiedSlotIndices.has(idx)) {
+        unoccupied.push({ slotIndex: idx, slotTime: eligibleSlots[idx] || slots[idx] || '12:00' });
+      }
+    }
+    const candidateSlots = unoccupied.slice(usage.unmatchedExternalToday);
+    if (candidateSlots.length === 0) {
+      return {
+        ...preflight,
+        allowed: false,
+        code: 'DAILY_CAP_REACHED',
+        reason: `All eligible daily publishing slots for ${usage.dateStr} (${timezone}) are reserved or consumed (${usage.publishedToday}/${dailyLimit}).`,
+        currentDueSlot: null,
+      };
+    }
+
+    const weeklyDates = Array.from(this.getTrailingDates(usage.dateStr, 7));
+    const normalizedReelKey = this.normalizeReservationReelKey({
+      shortcode: options?.shortcode,
+      reelId: options?.reelId,
+      driveFileId: options?.driveFileId,
+      reelKey: options?.reelKey,
+    });
+
+    const reserveRes = await Repository.tryReserveGlobalPublishingSlot({
+      istDate: usage.dateStr,
+      weeklyDates,
+      nowMs,
+      dailyLimit,
+      weeklyLimit,
+      minIntervalMs,
+      unmatchedExternalToday: usage.unmatchedExternalToday,
+      unmatchedExternalWeek: usage.unmatchedExternalWeek,
+      candidateSlots,
+      source: options?.source || 'MANUAL_SUBMISSION',
+      reelKey: normalizedReelKey,
+      leaseTtlMs: options?.leaseTtlMs,
+    });
+
+    if (!reserveRes.acquired || !reserveRes.reservation) {
+      const code =
+        reserveRes.code === 'DUPLICATE_REEL_RESERVATION'
+          ? 'DUPLICATE_REEL_RESERVATION'
+          : reserveRes.code === 'MIN_INTERVAL_NOT_ELAPSED'
+          ? 'MIN_INTERVAL_NOT_ELAPSED'
+          : reserveRes.code === 'WEEKLY_CAP_REACHED'
+          ? 'WEEKLY_CAP_REACHED'
+          : 'DAILY_CAP_REACHED';
+      const nextAllowedAt =
+        reserveRes.retryAfterMs !== undefined ? new Date(nowMs + reserveRes.retryAfterMs).toISOString() : null;
+      const reason =
+        code === 'DUPLICATE_REEL_RESERVATION'
+          ? `Reel reservation blocked: ${normalizedReelKey} is already reserved, uploaded, or pending reconciliation (${reserveRes.existing?.status || 'ACTIVE'}).`
+          : code === 'MIN_INTERVAL_NOT_ELAPSED'
+          ? `Minimum publishing interval (${minIntervalHours}h) held by concurrent/recent reservation or upload.`
+          : code === 'WEEKLY_CAP_REACHED'
+          ? `Weekly publishing limit (${weeklyLimit}) reached under concurrent reservations.`
+          : `Daily publishing slot limit (${dailyLimit}) reached or claimed by a concurrent upload.`;
+      return {
+        ...preflight,
+        allowed: false,
+        code,
+        reason,
+        nextAllowedAt,
+        currentDueSlot: null,
+      };
+    }
+
+    return {
+      ...preflight,
+      allowed: true,
+      code: 'ALLOWED',
+      reservationId: reserveRes.reservation.reservation_id,
+      reservedSlotIndex: reserveRes.reservation.slot_index,
+      currentDueSlot: reserveRes.reservation.slot_time,
+    };
+  }
+
+  static async bindPublishReservationReelKey(
+    reservationId: string | undefined,
+    params: {
+      shortcode?: string | null;
+      reelId?: string | null;
+      driveFileId?: string | null;
+      reelKey?: string | null;
+    }
+  ): Promise<{ bound: boolean }> {
+    if (!reservationId) return { bound: false };
+    const reelKey = this.normalizeReservationReelKey(params);
+    if (!reelKey) return { bound: true };
+    const res = await Repository.bindGlobalPublishingSlotReelKey(reservationId, reelKey);
+    if (!res.bound) {
+      await Repository.releaseGlobalPublishingSlotReservation(reservationId);
+    }
+    return { bound: res.bound };
+  }
+
+  static async releasePublishReservation(reservationId?: string): Promise<boolean> {
+    if (!reservationId) return false;
+    return Repository.releaseGlobalPublishingSlotReservation(reservationId);
+  }
+
+  static async markPublishReservationAmbiguous(
+    reservationId: string | undefined,
+    params?: {
+      reason?: string | null;
+      shortcode?: string | null;
+      reelId?: string | null;
+      driveFileId?: string | null;
+      nowMs?: number;
+    }
+  ): Promise<boolean> {
+    if (!reservationId) return false;
+    const reelKey = this.normalizeReservationReelKey({
+      shortcode: params?.shortcode,
+      reelId: params?.reelId,
+      driveFileId: params?.driveFileId,
+    });
+    return Repository.markGlobalPublishingSlotAmbiguous(reservationId, {
+      reason: params?.reason,
+      reelKey,
+      nowMs: params?.nowMs,
+    });
+  }
+
+  static async confirmPublishReservation(
+    reservationId: string | undefined,
+    params?: {
+      youtubeVideoId?: string | null;
+      shortcode?: string | null;
+      reelId?: string | null;
+      driveFileId?: string | null;
+      confirmedAtMs?: number;
+    }
+  ): Promise<boolean> {
+    if (!reservationId) return false;
+    const reelKey = this.normalizeReservationReelKey({
+      shortcode: params?.shortcode,
+      reelId: params?.reelId,
+      driveFileId: params?.driveFileId,
+    });
+    return Repository.confirmGlobalPublishingSlotReservation(reservationId, {
+      youtubeVideoId: params?.youtubeVideoId,
+      reelKey,
+      confirmedAtMs: params?.confirmedAtMs,
+    });
+  }
+
+  static async reconcileConfirmAmbiguousReservation(params: {
+    shortcode?: string | null;
+    reelId?: string | null;
+    driveFileId?: string | null;
+    youtubeVideoId?: string | null;
+    confirmedAtMs?: number;
+  }): Promise<boolean> {
+    const keys: string[] = [];
+    if (params.shortcode) keys.push(`sc:${params.shortcode.trim().replace(/^reel_/, '')}`);
+    if (params.reelId) keys.push(`sc:${params.reelId.trim().replace(/^reel_/, '')}`);
+    if (params.driveFileId) keys.push(`drv:${params.driveFileId.trim()}`);
+    if (keys.length === 0) return false;
+    return Repository.reconcileConfirmAmbiguousSlotReservation({
+      reelKeys: keys,
+      youtubeVideoId: params.youtubeVideoId,
+      confirmedAtMs: params.confirmedAtMs,
+    });
+  }
+
+  static async reconcileReleaseAmbiguousReservation(params: {
+    reservationId?: string;
+    shortcode?: string | null;
+    reelId?: string | null;
+    driveFileId?: string | null;
+  }): Promise<boolean> {
+    const keys: string[] = [];
+    if (params.shortcode) keys.push(`sc:${params.shortcode.trim().replace(/^reel_/, '')}`);
+    if (params.reelId) keys.push(`sc:${params.reelId.trim().replace(/^reel_/, '')}`);
+    if (params.driveFileId) keys.push(`drv:${params.driveFileId.trim()}`);
+    return Repository.reconcileReleaseAmbiguousSlotReservation({
+      reservationId: params.reservationId,
+      reelKeys: keys,
+    });
+  }
+
+  /**
    * Synchronizes confirmed YouTube uploads idempotently into the shared daily_publishing_quota table.
-   * Deduplicates across YouTube video ID, shortcode, reel ID, Drive file ID, and job ID even under concurrency.
+   * Deduplicates across YouTube video ID, shortcode, reel ID, Drive file ID, and job ID across Worker isolates.
    */
   static async recordConfirmedGlobalPublish(options?: {
     nowMs?: number;
@@ -489,6 +820,7 @@ export class GlobalPublishingGateService {
     reelId?: string | null;
     driveFileId?: string | null;
     jobId?: string | null;
+    reservationId?: string | null;
   }): Promise<{ credited: boolean; quota: DailyPublishingQuota }> {
     const nowMs = options?.nowMs ?? Date.now();
     const { dailyLimit, schedule } = await this.getEffectiveDailyLimit();
@@ -503,6 +835,8 @@ export class GlobalPublishingGateService {
       reelId: options?.reelId,
       driveFileId: options?.driveFileId,
       jobId: options?.jobId,
+      reservationId: options?.reservationId,
+      nowMs,
     });
   }
 }

@@ -10,6 +10,7 @@
  * 5. Provides comprehensive telemetry (discovered, archived, published, remaining backlog).
  */
 
+import { randomUUID } from 'node:crypto';
 import { Repository } from '../db/repository';
 import { DriveShortsPipeline, PublishVideoResult } from '../pipeline/DriveShortsPipeline';
 import { DriveShortsSchedulerService } from '../queue/DriveShortsSchedulerService';
@@ -184,7 +185,7 @@ export class OldVideosManagerService {
     }
 
     const oldSettings = await this.getSettings();
-    const gate = await GlobalPublishingGateService.evaluatePublishGate({
+    const gate = await GlobalPublishingGateService.evaluateAndReservePublishGate({
       nowMs,
       source: 'OLD_VIDEOS',
       maxDailyOverride: oldSettings.max_historical_per_day,
@@ -200,148 +201,214 @@ export class OldVideosManagerService {
       };
     }
 
-    const ctxTime = { istDate: gate.dateStr, istTime: gate.timeStr };
+    const reservationId = gate.reservationId;
+    let reservationSettled = false;
 
-    const candidate = await this.selectNextPublishingCandidate();
-    if (!candidate || !candidate.drive_file_id) {
-      return { success: false, error: 'No eligible archived video ready for publication.' };
-    }
-
-    // Pre-flight duplicate & reconciliation check against Global Upload Registry
-    const dupCheck = await GlobalDuplicatePreventionService.checkGlobalDuplicate(candidate.shortcode);
-    if (dupCheck.isDuplicate && dupCheck.status === 'DUPLICATE_ALREADY_PUBLISHED' && dupCheck.youtubeVideoId) {
-      await Repository.updateMasterReelStatus(candidate.shortcode, {
-        publishing_status: 'PUBLISHED',
-        youtube_video_id: dupCheck.youtubeVideoId,
-        youtube_video_url: dupCheck.youtubeVideoUrl,
-        published_at: new Date().toISOString(),
-      });
-      return {
-        success: true,
-        shortcode: candidate.shortcode,
-        youtubeVideoId: dupCheck.youtubeVideoId,
-      };
-    }
-
-    if (dupCheck.isDuplicate && dupCheck.status === 'RECONCILIATION_REQUIRED') {
-      await Repository.updateMasterReelStatus(candidate.shortcode, {
-        publishing_status: 'BLOCKED',
-        last_error: dupCheck.message,
-      });
-      return {
-        success: false,
-        shortcode: candidate.shortcode,
-        error: dupCheck.message,
-      };
-    }
-
-    const claim = await GlobalDuplicatePreventionService.claimOrRegisterReelAtomic({
-      inputUrl: `https://www.instagram.com/reel/${candidate.shortcode}/`,
-      source: 'HISTORICAL_BACKFILL',
-      driveFileId: candidate.drive_file_id,
-    });
-    if (!claim.claimed) {
-      return {
-        success: false,
-        shortcode: candidate.shortcode,
-        youtubeVideoId: claim.youtubeVideoId || undefined,
-        error: claim.error || `Upload blocked by duplicate/reconciliation lock (${claim.status}).`,
-      };
-    }
-
-    // Mark as PROCESSING
-    await Repository.updateMasterReelStatus(candidate.shortcode, {
-      publishing_status: 'PROCESSING',
-    });
-
-    // Resolve Drive Queue Item for existing DriveShortsPipeline
-    const queueItem: DriveQueueItem = {
-      id: `pub_${candidate.shortcode}`,
-      drive_file_id: candidate.drive_file_id,
-      drive_filename: `${candidate.source_username}_${candidate.shortcode}.mp4`,
-      drive_created_time: candidate.original_published_at || new Date().toISOString(),
-      mime_type: 'video/mp4',
-      size_bytes: 0,
-      position: 1,
-      queue_status: 'PENDING',
-      retry_count: candidate.retry_count || 0,
-      max_retries: 3,
-      discovered_at: candidate.created_at,
-      created_at: candidate.created_at,
-      updated_at: new Date().toISOString(),
+    const releaseIfUnsettled = async () => {
+      if (reservationId && !reservationSettled) {
+        reservationSettled = true;
+        await GlobalPublishingGateService.releasePublishReservation(reservationId);
+      }
     };
 
     try {
-      // Dispatch to existing verified pipeline
-      const publishResult = await DriveShortsPipeline.publishVideo(queueItem, {
-        mock: options.mock,
-        mockVideoId: options.mockVideoId,
-        fetchFn: options.fetchFn,
-        istDate: ctxTime.istDate,
-        publishedAtIso: new Date(nowMs).toISOString(),
-      });
+      const ctxTime = { istDate: gate.dateStr, istTime: gate.timeStr };
 
-      if (publishResult.success && publishResult.youtubeVideoId) {
-        await Repository.updateMasterReelStatus(candidate.shortcode, {
-          publishing_status: 'PUBLISHED',
-          youtube_video_id: publishResult.youtubeVideoId,
-          youtube_video_url: publishResult.youtubeVideoUrl,
-          published_at: new Date().toISOString(),
-          last_error: null,
-        });
+      const candidate = await this.selectNextPublishingCandidate();
+      if (!candidate || !candidate.drive_file_id) {
+        await releaseIfUnsettled();
+        return { success: false, error: 'No eligible archived video ready for publication.' };
+      }
 
-        // Record in Global Master Upload Registry
-        await GlobalDuplicatePreventionService.recordSuccessfulPublication({
+      if (reservationId) {
+        const { bound } = await GlobalPublishingGateService.bindPublishReservationReelKey(reservationId, {
           shortcode: candidate.shortcode,
-          youtubeVideoId: publishResult.youtubeVideoId,
-          youtubeVideoUrl: publishResult.youtubeVideoUrl || `https://youtube.com/shorts/${publishResult.youtubeVideoId}`,
           driveFileId: candidate.drive_file_id,
         });
+        if (!bound) {
+          reservationSettled = true;
+          return {
+            success: false,
+            shortcode: candidate.shortcode,
+            error: `Upload blocked by concurrent/ambiguous global slot reservation (${candidate.shortcode}).`,
+          };
+        }
+      }
 
+      // Pre-flight duplicate & reconciliation check against Global Upload Registry
+      const dupCheck = await GlobalDuplicatePreventionService.checkGlobalDuplicate(candidate.shortcode);
+      if (dupCheck.isDuplicate && dupCheck.status === 'DUPLICATE_ALREADY_PUBLISHED' && dupCheck.youtubeVideoId) {
+        await releaseIfUnsettled();
+        await Repository.updateMasterReelStatus(candidate.shortcode, {
+          publishing_status: 'PUBLISHED',
+          youtube_video_id: dupCheck.youtubeVideoId,
+          youtube_video_url: dupCheck.youtubeVideoUrl,
+          published_at: new Date().toISOString(),
+        });
         return {
           success: true,
           shortcode: candidate.shortcode,
-          youtubeVideoId: publishResult.youtubeVideoId,
+          youtubeVideoId: dupCheck.youtubeVideoId,
         };
-      } else {
+      }
+
+      if (dupCheck.isDuplicate && dupCheck.status === 'RECONCILIATION_REQUIRED') {
+        await releaseIfUnsettled();
         await Repository.updateMasterReelStatus(candidate.shortcode, {
-          publishing_status: publishResult.reconciliationRequired ? 'BLOCKED' : 'FAILED',
-          last_error: publishResult.error || 'YouTube publishing failed',
+          publishing_status: 'BLOCKED',
+          last_error: dupCheck.message,
+        });
+        return {
+          success: false,
+          shortcode: candidate.shortcode,
+          error: dupCheck.message,
+        };
+      }
+
+      const claim = await GlobalDuplicatePreventionService.claimOrRegisterReelAtomic({
+        inputUrl: `https://www.instagram.com/reel/${candidate.shortcode}/`,
+        source: 'HISTORICAL_BACKFILL',
+        driveFileId: candidate.drive_file_id,
+      });
+      if (!claim.claimed) {
+        await releaseIfUnsettled();
+        return {
+          success: false,
+          shortcode: candidate.shortcode,
+          youtubeVideoId: claim.youtubeVideoId || undefined,
+          error: claim.error || `Upload blocked by duplicate/reconciliation lock (${claim.status}).`,
+        };
+      }
+
+      // Mark as PROCESSING
+      await Repository.updateMasterReelStatus(candidate.shortcode, {
+        publishing_status: 'PROCESSING',
+      });
+
+      // Resolve Drive Queue Item for existing DriveShortsPipeline (required by video_ai_metadata & drive_upload_records FK constraints)
+      const nowIso = new Date().toISOString();
+      const preLeaseToken = `oldv-${randomUUID()}`;
+      const queueItem: DriveQueueItem = {
+        id: `pub_${candidate.shortcode}`,
+        drive_file_id: candidate.drive_file_id,
+        drive_filename: `${candidate.source_username}_${candidate.shortcode}.mp4`,
+        drive_created_time: candidate.original_published_at || nowIso,
+        mime_type: 'video/mp4',
+        size_bytes: 0,
+        position: 1,
+        queue_status: 'PENDING',
+        retry_count: candidate.retry_count || 0,
+        max_retries: 3,
+        discovered_at: candidate.created_at,
+        created_at: candidate.created_at,
+        updated_at: nowIso,
+      };
+      const queueInserted = await Repository.addDriveQueueItem({
+        ...queueItem,
+        queue_status: 'PROCESSING',
+        lease_token: preLeaseToken,
+        lease_expires_at: Date.now() + 300_000,
+        started_at: nowIso,
+      });
+
+      try {
+        // Dispatch to existing verified pipeline
+        const publishResult = await DriveShortsPipeline.publishVideo(queueItem, {
+          mock: options.mock,
+          mockVideoId: options.mockVideoId,
+          fetchFn: options.fetchFn,
+          istDate: ctxTime.istDate,
+          publishedAtIso: new Date(nowMs).toISOString(),
+          reservationId,
+          leaseToken: queueInserted ? preLeaseToken : undefined,
+          shortcode: candidate.shortcode,
+        });
+
+        if (publishResult.success && publishResult.youtubeVideoId) {
+          await GlobalPublishingGateService.confirmPublishReservation(reservationId, {
+            youtubeVideoId: publishResult.youtubeVideoId,
+            shortcode: candidate.shortcode,
+            driveFileId: candidate.drive_file_id,
+            confirmedAtMs: nowMs,
+          });
+          reservationSettled = true;
+
+          await Repository.updateMasterReelStatus(candidate.shortcode, {
+            publishing_status: 'PUBLISHED',
+            youtube_video_id: publishResult.youtubeVideoId,
+            youtube_video_url: publishResult.youtubeVideoUrl,
+            published_at: new Date().toISOString(),
+            last_error: null,
+          });
+
+          // Record in Global Master Upload Registry
+          await GlobalDuplicatePreventionService.recordSuccessfulPublication({
+            shortcode: candidate.shortcode,
+            youtubeVideoId: publishResult.youtubeVideoId,
+            youtubeVideoUrl: publishResult.youtubeVideoUrl || `https://youtube.com/shorts/${publishResult.youtubeVideoId}`,
+            driveFileId: candidate.drive_file_id,
+          });
+
+          return {
+            success: true,
+            shortcode: candidate.shortcode,
+            youtubeVideoId: publishResult.youtubeVideoId,
+          };
+        } else {
+          if (publishResult.reconciliationRequired) {
+            await GlobalPublishingGateService.markPublishReservationAmbiguous(reservationId, {
+              reason: publishResult.error,
+              shortcode: candidate.shortcode,
+              driveFileId: candidate.drive_file_id,
+              nowMs,
+            });
+            reservationSettled = true;
+          } else {
+            await releaseIfUnsettled();
+          }
+
+          await Repository.updateMasterReelStatus(candidate.shortcode, {
+            publishing_status: publishResult.reconciliationRequired ? 'BLOCKED' : 'FAILED',
+            last_error: publishResult.error || 'YouTube publishing failed',
+            retry_count: (candidate.retry_count || 0) + 1,
+          });
+
+          if (!publishResult.reconciliationRequired) {
+            await Repository.upsertUploadRegistry({
+              shortcode: candidate.shortcode,
+              reel_id: `reel_${candidate.shortcode}`,
+              publishing_status: 'FAILED',
+            });
+          }
+
+          return {
+            success: false,
+            shortcode: candidate.shortcode,
+            error: publishResult.error,
+          };
+        }
+      } catch (err: any) {
+        await releaseIfUnsettled();
+        await Repository.updateMasterReelStatus(candidate.shortcode, {
+          publishing_status: 'FAILED',
+          last_error: err.message,
           retry_count: (candidate.retry_count || 0) + 1,
         });
 
-        if (!publishResult.reconciliationRequired) {
-          await Repository.upsertUploadRegistry({
-            shortcode: candidate.shortcode,
-            reel_id: `reel_${candidate.shortcode}`,
-            publishing_status: 'FAILED',
-          });
-        }
+        await Repository.upsertUploadRegistry({
+          shortcode: candidate.shortcode,
+          reel_id: `reel_${candidate.shortcode}`,
+          publishing_status: 'FAILED',
+        });
 
         return {
           success: false,
           shortcode: candidate.shortcode,
-          error: publishResult.error,
+          error: err.message,
         };
       }
-    } catch (err: any) {
-      await Repository.updateMasterReelStatus(candidate.shortcode, {
-        publishing_status: 'FAILED',
-        last_error: err.message,
-        retry_count: (candidate.retry_count || 0) + 1,
-      });
-
-      await Repository.upsertUploadRegistry({
-        shortcode: candidate.shortcode,
-        reel_id: `reel_${candidate.shortcode}`,
-        publishing_status: 'FAILED',
-      });
-
-      return {
-        success: false,
-        shortcode: candidate.shortcode,
-        error: err.message,
-      };
+    } finally {
+      await releaseIfUnsettled();
     }
   }
 }

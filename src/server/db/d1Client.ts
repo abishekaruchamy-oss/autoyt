@@ -121,11 +121,59 @@ export function isD1Connected(): boolean {
   }
 }
 
+const sqliteDbWriteQueues = new WeakMap<object, Promise<void>>();
+
+function runSerializedSqliteOp<T>(sqliteDb: object, fn: () => T): Promise<T> {
+  const prev = sqliteDbWriteQueues.get(sqliteDb) || Promise.resolve();
+  let release!: () => void;
+  const gate = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  sqliteDbWriteQueues.set(sqliteDb, prev.then(() => gate));
+
+  return prev.then(() => {
+    try {
+      return fn();
+    } finally {
+      release();
+    }
+  });
+}
+
+function executePreparedAllSync<T = unknown>(
+  sqliteDb: any,
+  query: string,
+  boundValues: unknown[]
+): D1Result<T> {
+  const prepared = sqliteDb.prepare(query);
+  const isMutation = /^\s*(?:INSERT|UPDATE|DELETE|REPLACE)/i.test(query);
+  const hasReturning = /\bRETURNING\b/i.test(query);
+  let changes = 0;
+  let rows: any[] = [];
+  if (isMutation && !hasReturning) {
+    const res = prepared.run(...boundValues);
+    changes = typeof res?.changes === 'number' ? res.changes : 0;
+  } else {
+    rows = prepared.all(...boundValues) as any[];
+  }
+  return {
+    results: rows.map((r) => ({ ...r })) as T[],
+    success: true,
+    meta: { changes, duration: 0 },
+  };
+}
+
 /**
  * Creates a standard Cloudflare D1Database adapter wrapping a Node.js SQLite DatabaseSync instance.
- * Enables zero-dependency local verification against the exact SQLite schema.
+ * Enables zero-dependency local verification against the exact SQLite schema, including serialized
+ * atomic batch() transactions matching Cloudflare D1 single-writer Durable Object semantics.
  */
 export function createSqliteD1Adapter(sqliteDb: any): D1Database {
+  const boundStmtMeta = new WeakMap<
+    D1PreparedStatement,
+    { query: string; getBoundValues: () => unknown[] }
+  >();
+
   return {
     prepare(query: string): D1PreparedStatement {
       let boundValues: unknown[] = [];
@@ -137,75 +185,75 @@ export function createSqliteD1Adapter(sqliteDb: any): D1Database {
         },
 
         async first<T = unknown>(colName?: string): Promise<T | null> {
-          const prepared = sqliteDb.prepare(query);
-          const row = prepared.get(...boundValues) as any;
-          if (!row) return null;
-          if (colName) return row[colName] ?? null;
-          // Return clone without null prototype
-          return { ...row } as T;
+          return runSerializedSqliteOp(sqliteDb, () => {
+            const prepared = sqliteDb.prepare(query);
+            const row = prepared.get(...boundValues) as any;
+            if (!row) return null;
+            if (colName) return row[colName] ?? null;
+            return { ...row } as T;
+          });
         },
 
         async all<T = unknown>(): Promise<D1Result<T>> {
-          const prepared = sqliteDb.prepare(query);
-          const isMutation = /^\s*(?:INSERT|UPDATE|DELETE|REPLACE)/i.test(query);
-          const hasReturning = /\bRETURNING\b/i.test(query);
-          let changes = 0;
-          let rows: any[] = [];
-          if (isMutation && !hasReturning) {
-            const res = prepared.run(...boundValues);
-            changes = typeof res?.changes === 'number' ? res.changes : 0;
-          } else {
-            rows = prepared.all(...boundValues) as any[];
-          }
-          return {
-            results: rows.map((r) => ({ ...r })) as T[],
-            success: true,
-            meta: { changes, duration: 0 },
-          };
+          return runSerializedSqliteOp(sqliteDb, () =>
+            executePreparedAllSync<T>(sqliteDb, query, boundValues)
+          );
         },
 
         async run<T = unknown>(): Promise<D1Response> {
-          const prepared = sqliteDb.prepare(query);
-          const res = prepared.run(...boundValues);
-          return {
-            success: true,
-            meta: {
-              changes: res.changes,
-              last_row_id: Number(res.lastInsertRowid),
-              duration: 0,
-            },
-          };
+          return runSerializedSqliteOp(sqliteDb, () => {
+            const prepared = sqliteDb.prepare(query);
+            const res = prepared.run(...boundValues);
+            return {
+              success: true,
+              meta: {
+                changes: res.changes,
+                last_row_id: Number(res.lastInsertRowid),
+                duration: 0,
+              },
+            };
+          });
         },
 
         async raw<T = unknown>(): Promise<T[]> {
-          const prepared = sqliteDb.prepare(query);
-          const rows = prepared.all(...boundValues) as any[];
-          return rows.map((r) => Object.values(r)) as unknown as T[];
+          return runSerializedSqliteOp(sqliteDb, () => {
+            const prepared = sqliteDb.prepare(query);
+            const rows = prepared.all(...boundValues) as any[];
+            return rows.map((r) => Object.values(r)) as unknown as T[];
+          });
         },
       };
 
+      boundStmtMeta.set(stmt, { query, getBoundValues: () => boundValues });
       return stmt;
     },
 
     async batch<T = unknown>(statements: D1PreparedStatement[]): Promise<D1Result<T>[]> {
-      const results: D1Result<T>[] = [];
-      sqliteDb.exec('BEGIN TRANSACTION;');
-      try {
-        for (const s of statements) {
-          const r = await s.all<T>();
-          results.push(r);
+      return runSerializedSqliteOp(sqliteDb, () => {
+        const results: D1Result<T>[] = [];
+        sqliteDb.exec('BEGIN IMMEDIATE;');
+        try {
+          for (const s of statements) {
+            const meta = boundStmtMeta.get(s);
+            if (!meta) {
+              throw new Error('Prepared statement does not belong to this D1 adapter instance.');
+            }
+            results.push(executePreparedAllSync<T>(sqliteDb, meta.query, meta.getBoundValues()));
+          }
+          sqliteDb.exec('COMMIT;');
+        } catch (e) {
+          sqliteDb.exec('ROLLBACK;');
+          throw e;
         }
-        sqliteDb.exec('COMMIT;');
-      } catch (e) {
-        sqliteDb.exec('ROLLBACK;');
-        throw e;
-      }
-      return results;
+        return results;
+      });
     },
 
     async exec(sql: string): Promise<{ count: number; duration: number }> {
-      sqliteDb.exec(sql);
-      return { count: 1, duration: 0 };
+      return runSerializedSqliteOp(sqliteDb, () => {
+        sqliteDb.exec(sql);
+        return { count: 1, duration: 0 };
+      });
     },
 
     async dump(): Promise<ArrayBuffer> {

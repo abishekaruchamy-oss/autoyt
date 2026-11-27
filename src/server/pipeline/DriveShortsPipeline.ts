@@ -46,6 +46,8 @@ export interface PublishVideoOptions {
   fetchFn?: typeof fetch;
   enforcePrivate?: boolean;
   leaseToken?: string;
+  reservationId?: string;
+  shortcode?: string;
 }
 
 export interface PublishVideoResult {
@@ -110,10 +112,12 @@ export class DriveShortsPipeline {
       };
     }
 
-    const derivedShortcode = GlobalDuplicatePreventionService.extractShortcodeFromDriveFilename(
-      queueItem.drive_filename,
-      queueItem.drive_file_id
-    );
+    const derivedShortcode =
+      options.shortcode ||
+      GlobalDuplicatePreventionService.extractShortcodeFromDriveFilename(
+        queueItem.drive_filename,
+        queueItem.drive_file_id
+      );
     const dupCheck = await GlobalDuplicatePreventionService.checkGlobalDuplicate(derivedShortcode);
     if (dupCheck.isDuplicate) {
       if (dupCheck.status === 'RECONCILIATION_REQUIRED') {
@@ -318,6 +322,8 @@ export class DriveShortsPipeline {
         istDate,
         slotTimeIst,
         publishedAtIso,
+        shortcode: derivedShortcode,
+        reservationId: options.reservationId,
       });
 
       return {

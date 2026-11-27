@@ -511,136 +511,172 @@ export class InstagramBackfillService {
     const availableSlots = Math.min(maxItems, dailyUsage.max_daily_limit - dailyUsage.upload_count);
 
     for (let i = 0; i < availableSlots; i++) {
-      if (i > 0) {
-        const iterationGate = await GlobalPublishingGateService.evaluatePublishGate({
-          nowMs,
-          source: 'BACKFILL',
-          dateStrOverride: options?.dateStr,
-        });
-        if (!iterationGate.allowed) {
-          stopReason = iterationGate.reason;
-          if (
-            iterationGate.code === 'DAILY_CAP_REACHED' ||
-            iterationGate.code === 'WEEKLY_CAP_REACHED'
-          ) {
-            pausedQuota = true;
-          }
-          break;
-        }
-      }
-
-      // 1. Claim next reel in line
-      const claim = await BackfillRepository.claimNextReel(profileId, {
-        dateStr,
-        allowRetryFailed: options?.allowRetryFailed ?? false,
+      // Reserve an atomic D1 publishing slot BEFORE claiming or uploading the next Reel
+      const reserveGate = await GlobalPublishingGateService.evaluateAndReservePublishGate({
+        nowMs,
+        source: 'BACKFILL',
+        dateStrOverride: options?.dateStr,
       });
-
-      if (!claim.claimed || !claim.reel) {
-        stopReason = claim.reason || 'No further claimable Reels.';
-        if (claim.reason?.includes('Daily upload limit reached')) {
+      if (!reserveGate.allowed) {
+        stopReason = reserveGate.reason;
+        if (
+          reserveGate.code === 'DAILY_CAP_REACHED' ||
+          reserveGate.code === 'WEEKLY_CAP_REACHED'
+        ) {
           pausedQuota = true;
         }
         break;
       }
 
-      const reel = claim.reel;
+      const reservationId = reserveGate.reservationId;
+      let reservationSettled = false;
 
+      let claimedReel: BackfillReel | null = null;
       let registryClaimed = false;
-      try {
-        const inputTarget = reel.canonical_url || `https://www.instagram.com/reel/${reel.shortcode}/`;
-        const norm = GlobalDuplicatePreventionService.normalizeReel(inputTarget);
-
-        if (norm.isValid) {
-          const dupClaim = await GlobalDuplicatePreventionService.claimOrRegisterReelAtomic({
-            inputUrl: norm.canonicalUrl,
-            source: 'HISTORICAL_BACKFILL',
-            driveFileId: reel.drive_file_id || undefined,
-          });
-
-          if (!dupClaim.claimed) {
-            if (dupClaim.status === 'DUPLICATE_ALREADY_PUBLISHED' && dupClaim.youtubeVideoId) {
-              await BackfillRepository.confirmReelUploadSuccess({
-                reelId: reel.id,
-                profileId,
-                youtubeVideoId: dupClaim.youtubeVideoId,
-                youtubeVideoUrl:
-                  dupClaim.youtubeVideoUrl || `https://youtube.com/shorts/${dupClaim.youtubeVideoId}`,
-                driveFileId: reel.drive_file_id || undefined,
-                dateStr,
-                processedAtIso: new Date(nowMs).toISOString(),
-              });
-              stopReason = dupClaim.error || `Reel ${reel.shortcode} already published (${dupClaim.youtubeVideoId}).`;
-            } else {
-              await BackfillRepository.recordReelFailure({
-                reelId: reel.id,
-                profileId,
-                errorMessage:
-                  dupClaim.error || `Cross-pipeline duplicate/reconciliation lock (${dupClaim.status}).`,
-              });
-              failedCount++;
-              results.push({
-                reelId: reel.id,
-                shortcode: reel.shortcode,
-                historicalPosition: reel.historical_position,
-                outcome: 'FAILED',
-                error: dupClaim.error,
-              });
-              stopReason = dupClaim.error || `Upload blocked by cross-pipeline lock (${dupClaim.status}).`;
-            }
-            break;
-          }
-          registryClaimed = true;
-        } else {
-          // Short synthetic fixture shortcodes (<9 chars) still enforce atomic upload_registry locking
-          const directClaim = await Repository.tryClaimUploadRegistry({
-            shortcode: reel.shortcode,
-            reel_id: `reel_${reel.shortcode}`,
-            acquisition_source: 'HISTORICAL_BACKFILL',
-            publishing_status: 'PROCESSING',
-            drive_file_id: reel.drive_file_id || null,
-          });
-          if (!directClaim.claimed) {
-            const existing = directClaim.record;
-            if (existing.publishing_status === 'PUBLISHED' && existing.youtube_video_id) {
-              await BackfillRepository.confirmReelUploadSuccess({
-                reelId: reel.id,
-                profileId,
-                youtubeVideoId: existing.youtube_video_id,
-                youtubeVideoUrl:
-                  existing.youtube_video_url || `https://youtube.com/shorts/${existing.youtube_video_id}`,
-                driveFileId: reel.drive_file_id || undefined,
-                dateStr,
-                processedAtIso: new Date(nowMs).toISOString(),
-              });
-              stopReason = `Reel ${reel.shortcode} already published (${existing.youtube_video_id}).`;
-            } else {
-              const lockErr = `Upload blocked by cross-pipeline lock (${existing.publishing_status}).`;
-              await BackfillRepository.recordReelFailure({
-                reelId: reel.id,
-                profileId,
-                errorMessage: lockErr,
-              });
-              failedCount++;
-              results.push({
-                reelId: reel.id,
-                shortcode: reel.shortcode,
-                historicalPosition: reel.historical_position,
-                outcome: 'FAILED',
-                error: lockErr,
-              });
-              stopReason = lockErr;
-            }
-            break;
-          }
-          registryClaimed = true;
-        }
-      } catch (claimErr) {
-        if (!(claimErr instanceof Error && claimErr.message.includes('no such table'))) {
-          throw claimErr;
-        }
-      }
 
       try {
+        // 1. Claim next reel in line
+        const claim = await BackfillRepository.claimNextReel(profileId, {
+          dateStr,
+          allowRetryFailed: options?.allowRetryFailed ?? false,
+        });
+
+        if (!claim.claimed || !claim.reel) {
+          await GlobalPublishingGateService.releasePublishReservation(reservationId);
+          reservationSettled = true;
+          stopReason = claim.reason || 'No further claimable Reels.';
+          if (claim.reason?.includes('Daily upload limit reached')) {
+            pausedQuota = true;
+          }
+          break;
+        }
+
+        const reel = claim.reel;
+        claimedReel = reel;
+
+        if (reservationId) {
+          const { bound } = await GlobalPublishingGateService.bindPublishReservationReelKey(
+            reservationId,
+            { shortcode: reel.shortcode }
+          );
+          if (!bound) {
+            await BackfillRepository.recordReelFailure({
+              reelId: reel.id,
+              profileId,
+              errorMessage: `Upload blocked by concurrent/ambiguous global slot reservation for ${reel.shortcode}.`,
+            });
+            reservationSettled = true;
+            failedCount++;
+            results.push({
+              reelId: reel.id,
+              shortcode: reel.shortcode,
+              historicalPosition: reel.historical_position,
+              outcome: 'FAILED',
+              error: `Reel ${reel.shortcode} is already reserved or held for reconciliation.`,
+            });
+            stopReason = `Reel ${reel.shortcode} blocked by global slot reservation lock.`;
+            break;
+          }
+        }
+
+        try {
+          const inputTarget = reel.canonical_url || `https://www.instagram.com/reel/${reel.shortcode}/`;
+          const norm = GlobalDuplicatePreventionService.normalizeReel(inputTarget);
+
+          if (norm.isValid) {
+            const dupClaim = await GlobalDuplicatePreventionService.claimOrRegisterReelAtomic({
+              inputUrl: norm.canonicalUrl,
+              source: 'HISTORICAL_BACKFILL',
+              driveFileId: reel.drive_file_id || undefined,
+            });
+
+            if (!dupClaim.claimed) {
+              await GlobalPublishingGateService.releasePublishReservation(reservationId);
+              reservationSettled = true;
+              if (dupClaim.status === 'DUPLICATE_ALREADY_PUBLISHED' && dupClaim.youtubeVideoId) {
+                await BackfillRepository.confirmReelUploadSuccess({
+                  reelId: reel.id,
+                  profileId,
+                  youtubeVideoId: dupClaim.youtubeVideoId,
+                  youtubeVideoUrl:
+                    dupClaim.youtubeVideoUrl || `https://youtube.com/shorts/${dupClaim.youtubeVideoId}`,
+                  driveFileId: reel.drive_file_id || undefined,
+                  dateStr,
+                  processedAtIso: new Date(nowMs).toISOString(),
+                });
+                stopReason = dupClaim.error || `Reel ${reel.shortcode} already published (${dupClaim.youtubeVideoId}).`;
+              } else {
+                await BackfillRepository.recordReelFailure({
+                  reelId: reel.id,
+                  profileId,
+                  errorMessage:
+                    dupClaim.error || `Cross-pipeline duplicate/reconciliation lock (${dupClaim.status}).`,
+                });
+                failedCount++;
+                results.push({
+                  reelId: reel.id,
+                  shortcode: reel.shortcode,
+                  historicalPosition: reel.historical_position,
+                  outcome: 'FAILED',
+                  error: dupClaim.error,
+                });
+                stopReason = dupClaim.error || `Upload blocked by cross-pipeline lock (${dupClaim.status}).`;
+              }
+              break;
+            }
+            registryClaimed = true;
+          } else {
+            // Short synthetic fixture shortcodes (<9 chars) still enforce atomic upload_registry locking
+            const directClaim = await Repository.tryClaimUploadRegistry({
+              shortcode: reel.shortcode,
+              reel_id: `reel_${reel.shortcode}`,
+              acquisition_source: 'HISTORICAL_BACKFILL',
+              publishing_status: 'PROCESSING',
+              drive_file_id: reel.drive_file_id || null,
+            });
+            if (!directClaim.claimed) {
+              await GlobalPublishingGateService.releasePublishReservation(reservationId);
+              reservationSettled = true;
+              const existing = directClaim.record;
+              if (existing.publishing_status === 'PUBLISHED' && existing.youtube_video_id) {
+                await BackfillRepository.confirmReelUploadSuccess({
+                  reelId: reel.id,
+                  profileId,
+                  youtubeVideoId: existing.youtube_video_id,
+                  youtubeVideoUrl:
+                    existing.youtube_video_url || `https://youtube.com/shorts/${existing.youtube_video_id}`,
+                  driveFileId: reel.drive_file_id || undefined,
+                  dateStr,
+                  processedAtIso: new Date(nowMs).toISOString(),
+                });
+                stopReason = `Reel ${reel.shortcode} already published (${existing.youtube_video_id}).`;
+              } else {
+                const lockErr = `Upload blocked by cross-pipeline lock (${existing.publishing_status}).`;
+                await BackfillRepository.recordReelFailure({
+                  reelId: reel.id,
+                  profileId,
+                  errorMessage: lockErr,
+                });
+                failedCount++;
+                results.push({
+                  reelId: reel.id,
+                  shortcode: reel.shortcode,
+                  historicalPosition: reel.historical_position,
+                  outcome: 'FAILED',
+                  error: lockErr,
+                });
+                stopReason = lockErr;
+              }
+              break;
+            }
+            registryClaimed = true;
+          }
+        } catch (claimErr) {
+          if (!(claimErr instanceof Error && claimErr.message.includes('no such table'))) {
+            throw claimErr;
+          }
+        }
+
         // 2. Perform upload via provided adapter or default YouTube pipeline
         let uploadOutcome: UploadResult;
 
@@ -694,8 +730,15 @@ export class InstagramBackfillService {
                 shortcode: reel.shortcode,
                 reelId: reel.id,
                 driveFileId: uploadOutcome.driveFileId || reel.drive_file_id || undefined,
+                reservationId,
               });
             } catch {}
+            await GlobalPublishingGateService.confirmPublishReservation(reservationId, {
+              youtubeVideoId: uploadOutcome.videoId,
+              shortcode: reel.shortcode,
+              confirmedAtMs: nowMs,
+            });
+            reservationSettled = true;
           } else {
             const reconErr = `RECONCILIATION_REQUIRED: ${uploadOutcome.error || 'Uncertain upload status requires verification before retry.'}`;
             await BackfillRepository.recordReelFailure({
@@ -713,6 +756,12 @@ export class InstagramBackfillService {
                 );
               } catch {}
             }
+            await GlobalPublishingGateService.markPublishReservationAmbiguous(reservationId, {
+              reason: reconErr,
+              shortcode: reel.shortcode,
+              nowMs,
+            });
+            reservationSettled = true;
             failedCount++;
             results.push({
               reelId: reel.id,
@@ -756,8 +805,15 @@ export class InstagramBackfillService {
               shortcode: reel.shortcode,
               reelId: reel.id,
               driveFileId: uploadOutcome.driveFileId || reel.drive_file_id || undefined,
+              reservationId,
             });
           } catch {}
+          await GlobalPublishingGateService.confirmPublishReservation(reservationId, {
+            youtubeVideoId: uploadOutcome.videoId,
+            shortcode: reel.shortcode,
+            confirmedAtMs: nowMs,
+          });
+          reservationSettled = true;
 
           processedCount++;
           results.push({
@@ -768,7 +824,9 @@ export class InstagramBackfillService {
             videoId: uploadOutcome.videoId,
           });
         } else {
-          // Upload failed: do not advance checkpoint!
+          // Upload failed: do not advance checkpoint and release slot reservation safely
+          await GlobalPublishingGateService.releasePublishReservation(reservationId);
+          reservationSettled = true;
           await BackfillRepository.recordReelFailure({
             reelId: reel.id,
             profileId,
@@ -799,32 +857,41 @@ export class InstagramBackfillService {
         }
       } catch (execErr) {
         const errorMsg = (execErr as Error).message || String(execErr);
-        await BackfillRepository.recordReelFailure({
-          reelId: reel.id,
-          profileId,
-          errorMessage: errorMsg,
-        });
-        if (registryClaimed) {
-          try {
-            await Repository.upsertUploadRegistry({
-              shortcode: reel.shortcode,
-              reel_id: `reel_${reel.shortcode}`,
-              publishing_status: 'FAILED',
-            });
-          } catch {}
+        await GlobalPublishingGateService.releasePublishReservation(reservationId);
+        reservationSettled = true;
+        if (claimedReel) {
+          await BackfillRepository.recordReelFailure({
+            reelId: claimedReel.id,
+            profileId,
+            errorMessage: errorMsg,
+          });
+          if (registryClaimed) {
+            try {
+              await Repository.upsertUploadRegistry({
+                shortcode: claimedReel.shortcode,
+                reel_id: `reel_${claimedReel.shortcode}`,
+                publishing_status: 'FAILED',
+              });
+            } catch {}
+          }
+          failedCount++;
+          results.push({
+            reelId: claimedReel.id,
+            shortcode: claimedReel.shortcode,
+            historicalPosition: claimedReel.historical_position,
+            outcome: 'FAILED',
+            error: errorMsg,
+          });
+          stopReason = `Execution error at Reel ${claimedReel.shortcode}: ${errorMsg}`;
+        } else {
+          failedCount++;
+          stopReason = `Execution error: ${errorMsg}`;
         }
-
-        failedCount++;
-        results.push({
-          reelId: reel.id,
-          shortcode: reel.shortcode,
-          historicalPosition: reel.historical_position,
-          outcome: 'FAILED',
-          error: errorMsg,
-        });
-
-        stopReason = `Execution error at Reel ${reel.shortcode}: ${errorMsg}`;
         break;
+      } finally {
+        if (reservationId && !reservationSettled) {
+          await GlobalPublishingGateService.releasePublishReservation(reservationId);
+        }
       }
     }
 

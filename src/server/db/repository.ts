@@ -8,6 +8,37 @@ export interface SlotReservationResult {
   source: 'D1_ATOMIC' | 'IN_MEMORY_FALLBACK';
 }
 
+export interface GlobalSlotReservationRecord {
+  reservation_id: string;
+  ist_date: string;
+  slot_index: number;
+  slot_time: string;
+  source: string;
+  reel_key: string | null;
+  youtube_video_id: string | null;
+  status: 'RESERVED' | 'CONFIRMED' | 'AMBIGUOUS';
+  lease_expires_at: number;
+  reserved_at_ms: number;
+  confirmed_at_ms: number | null;
+  reason: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface TryReserveSlotResult {
+  acquired: boolean;
+  code:
+    | 'RESERVED'
+    | 'DAILY_CAP_REACHED'
+    | 'WEEKLY_CAP_REACHED'
+    | 'MIN_INTERVAL_NOT_ELAPSED'
+    | 'DUPLICATE_REEL_RESERVATION'
+    | 'NO_ELIGIBLE_SLOT';
+  reservation?: GlobalSlotReservationRecord;
+  existing?: GlobalSlotReservationRecord | null;
+  retryAfterMs?: number;
+}
+
 export interface DispatchGateResult {
   acquired: boolean;
   actualDispatchMs?: number;
@@ -162,6 +193,7 @@ class DataStore {
   };
   uploadRegistry: Map<string, UploadRegistryRecord> = new Map();
   globalQuotaClaimedKeys: Map<string, string> = new Map();
+  globalSlotReservations: Map<string, GlobalSlotReservationRecord> = new Map();
   memoryGlobalSlotMs: number = 0;
   memoryDispatchGate: {
     activeToken: string | null;
@@ -222,6 +254,7 @@ class DataStore {
     };
     this.uploadRegistry.clear();
     this.globalQuotaClaimedKeys.clear();
+    this.globalSlotReservations.clear();
     this.memoryGlobalSlotMs = 0;
     this.memoryDispatchGate = null;
   }
@@ -4914,21 +4947,872 @@ export class Repository {
     }
   }
 
-  private static quotaClaimQueue: Promise<void> = Promise.resolve();
+  private static ensuredQuotaSchemaD1 = new WeakSet<object>();
 
-  private static withQuotaClaimLock<T>(fn: () => Promise<T>): Promise<T> {
-    const prev = this.quotaClaimQueue;
-    let release!: () => void;
-    this.quotaClaimQueue = new Promise<void>((resolve) => {
-      release = resolve;
+  private static async ensureGlobalQuotaSchema(d1: D1Database): Promise<void> {
+    if (this.ensuredQuotaSchemaD1.has(d1)) return;
+    await d1.batch([
+      d1.prepare(`
+        CREATE TABLE IF NOT EXISTS global_publishing_slot_reservations (
+          reservation_id TEXT PRIMARY KEY,
+          ist_date TEXT NOT NULL,
+          slot_index INTEGER NOT NULL,
+          slot_time TEXT NOT NULL,
+          source TEXT NOT NULL,
+          reel_key TEXT,
+          youtube_video_id TEXT,
+          status TEXT NOT NULL DEFAULT 'RESERVED' CHECK (status IN ('RESERVED', 'CONFIRMED', 'AMBIGUOUS')),
+          lease_expires_at INTEGER NOT NULL,
+          reserved_at_ms INTEGER NOT NULL,
+          confirmed_at_ms INTEGER,
+          reason TEXT,
+          created_at TEXT NOT NULL DEFAULT (datetime('now')),
+          updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+        )
+      `),
+      d1.prepare(
+        `CREATE UNIQUE INDEX IF NOT EXISTS idx_global_res_date_slot ON global_publishing_slot_reservations(ist_date, slot_index)`
+      ),
+      d1.prepare(
+        `CREATE UNIQUE INDEX IF NOT EXISTS idx_global_res_reel_key ON global_publishing_slot_reservations(reel_key) WHERE reel_key IS NOT NULL`
+      ),
+      d1.prepare(
+        `CREATE INDEX IF NOT EXISTS idx_global_res_status_time ON global_publishing_slot_reservations(status, ist_date, reserved_at_ms)`
+      ),
+      d1.prepare(`
+        CREATE TABLE IF NOT EXISTS global_publishing_quota_receipts (
+          canonical_key TEXT PRIMARY KEY,
+          root_key TEXT NOT NULL,
+          ist_date TEXT NOT NULL,
+          created_at TEXT NOT NULL DEFAULT (datetime('now'))
+        )
+      `),
+      d1.prepare(
+        `CREATE INDEX IF NOT EXISTS idx_global_quota_receipts_root ON global_publishing_quota_receipts(root_key)`
+      ),
+      d1.prepare(
+        `CREATE INDEX IF NOT EXISTS idx_global_quota_receipts_date ON global_publishing_quota_receipts(ist_date)`
+      ),
+    ]);
+    this.ensuredQuotaSchemaD1.add(d1);
+  }
+
+  private static mapSlotReservationRow(row: any): GlobalSlotReservationRecord {
+    return {
+      reservation_id: row.reservation_id,
+      ist_date: row.ist_date,
+      slot_index: Number(row.slot_index),
+      slot_time: row.slot_time,
+      source: row.source,
+      reel_key: row.reel_key ?? null,
+      youtube_video_id: row.youtube_video_id ?? null,
+      status: row.status as 'RESERVED' | 'CONFIRMED' | 'AMBIGUOUS',
+      lease_expires_at: Number(row.lease_expires_at),
+      reserved_at_ms: Number(row.reserved_at_ms),
+      confirmed_at_ms: row.confirmed_at_ms !== null && row.confirmed_at_ms !== undefined ? Number(row.confirmed_at_ms) : null,
+      reason: row.reason ?? null,
+      created_at: row.created_at,
+      updated_at: row.updated_at,
+    };
+  }
+
+  private static async pruneExpiredSlotReservationsD1(d1: D1Database, nowMs: number): Promise<void> {
+    try {
+      await d1
+        .prepare(`
+          DELETE FROM global_publishing_slot_reservations
+          WHERE status = 'RESERVED'
+            AND lease_expires_at <= ?
+            AND (
+              reel_key IS NULL OR (
+                NOT EXISTS (
+                  SELECT 1 FROM upload_registry ur
+                  WHERE ('sc:' || ur.shortcode = reel_key OR 'reel:' || ur.reel_id = reel_key OR 'drv:' || ur.drive_file_id = reel_key)
+                    AND ur.publishing_status IN ('PUBLISHED', 'RECONCILIATION_REQUIRED')
+                )
+                AND NOT EXISTS (
+                  SELECT 1 FROM upload_jobs uj
+                  WHERE ('sc:' || uj.shortcode = reel_key OR 'reel:' || uj.reel_id = reel_key OR 'drv:' || uj.drive_file_id = reel_key OR 'job:' || uj.id = reel_key)
+                    AND uj.status = 'AMBIGUOUS_UPLOAD'
+                )
+              )
+            )
+        `)
+        .bind(nowMs)
+        .run();
+    } catch {
+      // Fallback for pre-0015 schemas without upload_registry
+      await d1
+        .prepare(`DELETE FROM global_publishing_slot_reservations WHERE status = 'RESERVED' AND lease_expires_at <= ?`)
+        .bind(nowMs)
+        .run();
+    }
+  }
+
+  static async getGlobalSlotReservations(options?: {
+    istDates?: string[];
+    nowMs?: number;
+  }): Promise<GlobalSlotReservationRecord[]> {
+    const nowMs = options?.nowMs ?? Date.now();
+    const d1 = getD1Database();
+    if (d1) {
+      await this.ensureGlobalQuotaSchema(d1);
+      await this.pruneExpiredSlotReservationsD1(d1, nowMs);
+      let sql = `
+        SELECT * FROM global_publishing_slot_reservations
+        WHERE (status IN ('CONFIRMED', 'AMBIGUOUS') OR (status = 'RESERVED' AND lease_expires_at > ?))
+      `;
+      const binds: any[] = [nowMs];
+      if (options?.istDates && options.istDates.length > 0) {
+        const placeholders = options.istDates.map(() => '?').join(', ');
+        sql += ` AND ist_date IN (${placeholders})`;
+        binds.push(...options.istDates);
+      }
+      sql += ' ORDER BY COALESCE(confirmed_at_ms, reserved_at_ms) DESC';
+      const res = await d1.prepare(sql).bind(...binds).all<any>();
+      return res.results.map((r) => this.mapSlotReservationRow(r));
+    }
+
+    const datesSet = options?.istDates ? new Set(options.istDates) : null;
+    for (const [id, rec] of store.globalSlotReservations.entries()) {
+      if (rec.status === 'RESERVED' && rec.lease_expires_at <= nowMs) {
+        store.globalSlotReservations.delete(id);
+      }
+    }
+    return Array.from(store.globalSlotReservations.values())
+      .filter((r) => !datesSet || datesSet.has(r.ist_date))
+      .map((r) => ({ ...r }));
+  }
+
+  static async getGlobalSlotReservationByReelKey(reelKey: string): Promise<GlobalSlotReservationRecord | null> {
+    const clean = reelKey.trim();
+    if (!clean) return null;
+    const d1 = getD1Database();
+    if (d1) {
+      await this.ensureGlobalQuotaSchema(d1);
+      const row = await d1
+        .prepare('SELECT * FROM global_publishing_slot_reservations WHERE reel_key = ? LIMIT 1')
+        .bind(clean)
+        .first<any>();
+      return row ? this.mapSlotReservationRow(row) : null;
+    }
+    for (const r of store.globalSlotReservations.values()) {
+      if (r.reel_key === clean) return { ...r };
+    }
+    return null;
+  }
+
+  /**
+   * Atomically reserves a daily publishing slot inside D1 using SQLite single-statement
+   * conditional INSERT + UNIQUE(ist_date, slot_index) + UNIQUE(reel_key) constraints.
+   * Prevents concurrent Worker isolates from oversubscribing remaining daily/weekly slots
+   * or violating the minimum cross-pipeline interval.
+   */
+  static async tryReserveGlobalPublishingSlot(params: {
+    istDate: string;
+    weeklyDates: string[];
+    nowMs: number;
+    dailyLimit: number;
+    weeklyLimit: number;
+    minIntervalMs: number;
+    unmatchedExternalToday: number;
+    unmatchedExternalWeek: number;
+    candidateSlots: Array<{ slotIndex: number; slotTime: string }>;
+    source: string;
+    reelKey?: string | null;
+    leaseTtlMs?: number;
+  }): Promise<TryReserveSlotResult> {
+    const nowIso = new Date(params.nowMs).toISOString();
+    const leaseTtlMs = Math.max(30_000, params.leaseTtlMs ?? 600_000);
+    const leaseExpiresAt = params.nowMs + leaseTtlMs;
+    const cutoffMs = params.minIntervalMs > 0 ? params.nowMs - params.minIntervalMs : params.nowMs;
+    const cleanReelKey = params.reelKey?.trim() || null;
+
+    if (params.candidateSlots.length === 0) {
+      return { acquired: false, code: 'NO_ELIGIBLE_SLOT' };
+    }
+
+    const d1 = getD1Database();
+    if (d1) {
+      await this.ensureGlobalQuotaSchema(d1);
+      await this.pruneExpiredSlotReservationsD1(d1, params.nowMs);
+
+      if (cleanReelKey) {
+        const existingForReel = await d1
+          .prepare(`
+            SELECT * FROM global_publishing_slot_reservations
+            WHERE reel_key = ?
+              AND (status IN ('CONFIRMED', 'AMBIGUOUS') OR (status = 'RESERVED' AND lease_expires_at > ?))
+            LIMIT 1
+          `)
+          .bind(cleanReelKey, params.nowMs)
+          .first<any>();
+        if (existingForReel) {
+          return {
+            acquired: false,
+            code: 'DUPLICATE_REEL_RESERVATION',
+            existing: this.mapSlotReservationRow(existingForReel),
+          };
+        }
+      }
+
+      const weeklyPlaceholders = params.weeklyDates.map(() => '?').join(', ');
+
+      for (const candidate of params.candidateSlots) {
+        const reservationId = `res_${crypto.randomUUID()}`;
+        const inserted = await d1
+          .prepare(`
+            INSERT INTO global_publishing_slot_reservations (
+              reservation_id, ist_date, slot_index, slot_time, source, reel_key,
+              status, lease_expires_at, reserved_at_ms, created_at, updated_at
+            )
+            SELECT ?, ?, ?, ?, ?, ?, 'RESERVED', ?, ?, ?, ?
+            WHERE
+              (
+                SELECT COUNT(*) FROM global_publishing_slot_reservations
+                WHERE ist_date = ?
+                  AND (status IN ('CONFIRMED', 'AMBIGUOUS') OR (status = 'RESERVED' AND lease_expires_at > ?))
+              ) + ? < ?
+              AND (
+                SELECT COUNT(*) FROM global_publishing_slot_reservations
+                WHERE ist_date IN (${weeklyPlaceholders})
+                  AND (status IN ('CONFIRMED', 'AMBIGUOUS') OR (status = 'RESERVED' AND lease_expires_at > ?))
+              ) + ? < ?
+              AND NOT EXISTS (
+                SELECT 1 FROM global_publishing_slot_reservations r_int
+                WHERE (
+                  r_int.status IN ('CONFIRMED', 'AMBIGUOUS')
+                  OR (r_int.status = 'RESERVED' AND r_int.lease_expires_at > ?)
+                )
+                  AND COALESCE(r_int.confirmed_at_ms, r_int.reserved_at_ms) <= ?
+                  AND COALESCE(r_int.confirmed_at_ms, r_int.reserved_at_ms) > ?
+              )
+              AND (
+                ? IS NULL OR NOT EXISTS (
+                  SELECT 1 FROM global_publishing_slot_reservations r_dup
+                  WHERE r_dup.reel_key = ?
+                )
+              )
+            ON CONFLICT DO NOTHING
+            RETURNING *
+          `)
+          .bind(
+            reservationId,
+            params.istDate,
+            candidate.slotIndex,
+            candidate.slotTime,
+            params.source,
+            cleanReelKey,
+            leaseExpiresAt,
+            params.nowMs,
+            nowIso,
+            nowIso,
+            params.istDate,
+            params.nowMs,
+            params.unmatchedExternalToday,
+            params.dailyLimit,
+            ...params.weeklyDates,
+            params.nowMs,
+            params.unmatchedExternalWeek,
+            params.weeklyLimit,
+            params.nowMs,
+            params.nowMs,
+            cutoffMs,
+            cleanReelKey,
+            cleanReelKey
+          )
+          .first<any>();
+
+        if (inserted) {
+          return {
+            acquired: true,
+            code: 'RESERVED',
+            reservation: this.mapSlotReservationRow(inserted),
+          };
+        }
+      }
+
+      // Diagnose exact denial reason after atomic race failure
+      if (cleanReelKey) {
+        const dupRow = await this.getGlobalSlotReservationByReelKey(cleanReelKey);
+        if (dupRow && (dupRow.status !== 'RESERVED' || dupRow.lease_expires_at > params.nowMs)) {
+          return { acquired: false, code: 'DUPLICATE_REEL_RESERVATION', existing: dupRow };
+        }
+      }
+
+      const activeTodayRow = await d1
+        .prepare(`
+          SELECT COUNT(*) AS cnt FROM global_publishing_slot_reservations
+          WHERE ist_date = ? AND (status IN ('CONFIRMED', 'AMBIGUOUS') OR (status = 'RESERVED' AND lease_expires_at > ?))
+        `)
+        .bind(params.istDate, params.nowMs)
+        .first<{ cnt: number }>();
+      if (Number(activeTodayRow?.cnt || 0) + params.unmatchedExternalToday >= params.dailyLimit) {
+        return { acquired: false, code: 'DAILY_CAP_REACHED' };
+      }
+
+      const activeWeekRow = await d1
+        .prepare(`
+          SELECT COUNT(*) AS cnt FROM global_publishing_slot_reservations
+          WHERE ist_date IN (${weeklyPlaceholders})
+            AND (status IN ('CONFIRMED', 'AMBIGUOUS') OR (status = 'RESERVED' AND lease_expires_at > ?))
+        `)
+        .bind(...params.weeklyDates, params.nowMs)
+        .first<{ cnt: number }>();
+      if (Number(activeWeekRow?.cnt || 0) + params.unmatchedExternalWeek >= params.weeklyLimit) {
+        return { acquired: false, code: 'WEEKLY_CAP_REACHED' };
+      }
+
+      if (params.minIntervalMs > 0) {
+        const recentIntervalRow = await d1
+          .prepare(`
+            SELECT COALESCE(confirmed_at_ms, reserved_at_ms) AS ts FROM global_publishing_slot_reservations
+            WHERE (status IN ('CONFIRMED', 'AMBIGUOUS') OR (status = 'RESERVED' AND lease_expires_at > ?))
+              AND COALESCE(confirmed_at_ms, reserved_at_ms) <= ?
+              AND COALESCE(confirmed_at_ms, reserved_at_ms) > ?
+            ORDER BY ts DESC LIMIT 1
+          `)
+          .bind(params.nowMs, params.nowMs, cutoffMs)
+          .first<{ ts: number }>();
+        if (recentIntervalRow) {
+          const retryAfterMs = Math.max(0, Number(recentIntervalRow.ts) + params.minIntervalMs - params.nowMs);
+          return { acquired: false, code: 'MIN_INTERVAL_NOT_ELAPSED', retryAfterMs };
+        }
+      }
+
+      return { acquired: false, code: 'DAILY_CAP_REACHED' };
+    }
+
+    // Synchronous in-memory fallback store enforcement
+    for (const [id, r] of store.globalSlotReservations.entries()) {
+      if (r.status === 'RESERVED' && r.lease_expires_at <= params.nowMs) {
+        store.globalSlotReservations.delete(id);
+      }
+    }
+    const allActive = Array.from(store.globalSlotReservations.values());
+    if (cleanReelKey) {
+      const dup = allActive.find((r) => r.reel_key === cleanReelKey);
+      if (dup) {
+        return { acquired: false, code: 'DUPLICATE_REEL_RESERVATION', existing: { ...dup } };
+      }
+    }
+    const activeToday = allActive.filter((r) => r.ist_date === params.istDate);
+    if (activeToday.length + params.unmatchedExternalToday >= params.dailyLimit) {
+      return { acquired: false, code: 'DAILY_CAP_REACHED' };
+    }
+    const weekSet = new Set(params.weeklyDates);
+    const activeWeek = allActive.filter((r) => weekSet.has(r.ist_date));
+    if (activeWeek.length + params.unmatchedExternalWeek >= params.weeklyLimit) {
+      return { acquired: false, code: 'WEEKLY_CAP_REACHED' };
+    }
+    if (params.minIntervalMs > 0) {
+      const blocking = allActive.find((r) => {
+        const ts = r.confirmed_at_ms ?? r.reserved_at_ms;
+        return ts <= params.nowMs && ts > cutoffMs;
+      });
+      if (blocking) {
+        const ts = blocking.confirmed_at_ms ?? blocking.reserved_at_ms;
+        return {
+          acquired: false,
+          code: 'MIN_INTERVAL_NOT_ELAPSED',
+          retryAfterMs: Math.max(0, ts + params.minIntervalMs - params.nowMs),
+        };
+      }
+    }
+    for (const candidate of params.candidateSlots) {
+      const slotTaken = activeToday.some((r) => r.slot_index === candidate.slotIndex);
+      if (!slotTaken) {
+        const created: GlobalSlotReservationRecord = {
+          reservation_id: `res_${crypto.randomUUID()}`,
+          ist_date: params.istDate,
+          slot_index: candidate.slotIndex,
+          slot_time: candidate.slotTime,
+          source: params.source,
+          reel_key: cleanReelKey,
+          youtube_video_id: null,
+          status: 'RESERVED',
+          lease_expires_at: leaseExpiresAt,
+          reserved_at_ms: params.nowMs,
+          confirmed_at_ms: null,
+          reason: null,
+          created_at: nowIso,
+          updated_at: nowIso,
+        };
+        store.globalSlotReservations.set(created.reservation_id, created);
+        return { acquired: true, code: 'RESERVED', reservation: { ...created } };
+      }
+    }
+    return { acquired: false, code: 'DAILY_CAP_REACHED' };
+  }
+
+  static async bindGlobalPublishingSlotReelKey(
+    reservationId: string,
+    reelKey: string
+  ): Promise<{ bound: boolean; existing?: GlobalSlotReservationRecord | null }> {
+    const cleanKey = reelKey.trim();
+    if (!reservationId || !cleanKey) return { bound: false };
+    const nowIso = new Date().toISOString();
+    const d1 = getD1Database();
+    if (d1) {
+      await this.ensureGlobalQuotaSchema(d1);
+      try {
+        const updated = await d1
+          .prepare(`
+            UPDATE global_publishing_slot_reservations
+            SET reel_key = ?, updated_at = ?
+            WHERE reservation_id = ? AND status = 'RESERVED'
+            RETURNING *
+          `)
+          .bind(cleanKey, nowIso, reservationId)
+          .first<any>();
+        return { bound: Boolean(updated) };
+      } catch (err: any) {
+        if (String(err?.message || '').toUpperCase().includes('CONSTRAINT') || String(err?.message || '').toUpperCase().includes('UNIQUE')) {
+          const existing = await this.getGlobalSlotReservationByReelKey(cleanKey);
+          return { bound: false, existing };
+        }
+        throw err;
+      }
+    }
+    const existing = Array.from(store.globalSlotReservations.values()).find(
+      (r) => r.reel_key === cleanKey && r.reservation_id !== reservationId
+    );
+    if (existing) return { bound: false, existing: { ...existing } };
+    const row = store.globalSlotReservations.get(reservationId);
+    if (!row || row.status !== 'RESERVED') return { bound: false };
+    row.reel_key = cleanKey;
+    row.updated_at = nowIso;
+    return { bound: true };
+  }
+
+  static async confirmGlobalPublishingSlotReservation(
+    reservationId: string,
+    params?: { youtubeVideoId?: string | null; reelKey?: string | null; confirmedAtMs?: number }
+  ): Promise<boolean> {
+    if (!reservationId) return false;
+    const nowMs = params?.confirmedAtMs ?? Date.now();
+    const nowIso = new Date(nowMs).toISOString();
+    const d1 = getD1Database();
+    if (d1) {
+      await this.ensureGlobalQuotaSchema(d1);
+      try {
+        const res = await d1
+          .prepare(`
+            UPDATE global_publishing_slot_reservations
+            SET status = 'CONFIRMED',
+                youtube_video_id = COALESCE(youtube_video_id, ?),
+                reel_key = COALESCE(reel_key, ?),
+                confirmed_at_ms = COALESCE(confirmed_at_ms, ?),
+                updated_at = ?
+            WHERE reservation_id = ? AND status IN ('RESERVED', 'AMBIGUOUS', 'CONFIRMED')
+          `)
+          .bind(params?.youtubeVideoId || null, params?.reelKey || null, nowMs, nowIso, reservationId)
+          .run();
+        return (res.meta?.changes ?? 0) > 0;
+      } catch {
+        // Fallback if reel_key already belongs to a sibling confirmed row: still confirm without overwriting reel_key
+        const res = await d1
+          .prepare(`
+            UPDATE global_publishing_slot_reservations
+            SET status = 'CONFIRMED',
+                youtube_video_id = COALESCE(youtube_video_id, ?),
+                confirmed_at_ms = COALESCE(confirmed_at_ms, ?),
+                updated_at = ?
+            WHERE reservation_id = ? AND status IN ('RESERVED', 'AMBIGUOUS', 'CONFIRMED')
+          `)
+          .bind(params?.youtubeVideoId || null, nowMs, nowIso, reservationId)
+          .run();
+        return (res.meta?.changes ?? 0) > 0;
+      }
+    }
+    const row = store.globalSlotReservations.get(reservationId);
+    if (!row) return false;
+    row.status = 'CONFIRMED';
+    if (params?.youtubeVideoId) row.youtube_video_id = row.youtube_video_id || params.youtubeVideoId;
+    if (params?.reelKey && !Array.from(store.globalSlotReservations.values()).some((r) => r.reel_key === params.reelKey && r.reservation_id !== reservationId)) {
+      row.reel_key = row.reel_key || params.reelKey;
+    }
+    row.confirmed_at_ms = row.confirmed_at_ms ?? nowMs;
+    row.updated_at = nowIso;
+    return true;
+  }
+
+  static async markGlobalPublishingSlotAmbiguous(
+    reservationId: string,
+    params?: { reason?: string | null; reelKey?: string | null; nowMs?: number }
+  ): Promise<boolean> {
+    if (!reservationId) return false;
+    const nowMs = params?.nowMs ?? Date.now();
+    const nowIso = new Date(nowMs).toISOString();
+    const durableHorizonMs = nowMs + 365 * 24 * 3600_000;
+    const d1 = getD1Database();
+    if (d1) {
+      await this.ensureGlobalQuotaSchema(d1);
+      const res = await d1
+        .prepare(`
+          UPDATE global_publishing_slot_reservations
+          SET status = 'AMBIGUOUS',
+              reason = COALESCE(?, reason),
+              reel_key = COALESCE(reel_key, ?),
+              lease_expires_at = ?,
+              updated_at = ?
+          WHERE reservation_id = ? AND status IN ('RESERVED', 'AMBIGUOUS')
+        `)
+        .bind(params?.reason || null, params?.reelKey || null, durableHorizonMs, nowIso, reservationId)
+        .run();
+      return (res.meta?.changes ?? 0) > 0;
+    }
+    const row = store.globalSlotReservations.get(reservationId);
+    if (!row || row.status === 'CONFIRMED') return false;
+    row.status = 'AMBIGUOUS';
+    if (params?.reason) row.reason = params.reason;
+    if (params?.reelKey) row.reel_key = row.reel_key || params.reelKey;
+    row.lease_expires_at = durableHorizonMs;
+    row.updated_at = nowIso;
+    return true;
+  }
+
+  static async releaseGlobalPublishingSlotReservation(reservationId: string): Promise<boolean> {
+    if (!reservationId) return false;
+    const d1 = getD1Database();
+    if (d1) {
+      await this.ensureGlobalQuotaSchema(d1);
+      // Strictly ONLY release non-ambiguous, unconfirmed RESERVED leases
+      const res = await d1
+        .prepare(`DELETE FROM global_publishing_slot_reservations WHERE reservation_id = ? AND status = 'RESERVED'`)
+        .bind(reservationId)
+        .run();
+      return (res.meta?.changes ?? 0) > 0;
+    }
+    const row = store.globalSlotReservations.get(reservationId);
+    if (row && row.status === 'RESERVED') {
+      store.globalSlotReservations.delete(reservationId);
+      return true;
+    }
+    return false;
+  }
+
+  static async reconcileConfirmAmbiguousSlotReservation(params: {
+    reelKeys: string[];
+    youtubeVideoId?: string | null;
+    confirmedAtMs?: number;
+  }): Promise<boolean> {
+    const keys = params.reelKeys.map((k) => k.trim()).filter(Boolean);
+    if (keys.length === 0) return false;
+    const nowMs = params.confirmedAtMs ?? Date.now();
+    const nowIso = new Date(nowMs).toISOString();
+    const d1 = getD1Database();
+    if (d1) {
+      await this.ensureGlobalQuotaSchema(d1);
+      const placeholders = keys.map(() => '?').join(', ');
+      const res = await d1
+        .prepare(`
+          UPDATE global_publishing_slot_reservations
+          SET status = 'CONFIRMED',
+              youtube_video_id = COALESCE(youtube_video_id, ?),
+              confirmed_at_ms = COALESCE(confirmed_at_ms, ?),
+              updated_at = ?
+          WHERE reel_key IN (${placeholders}) AND status IN ('RESERVED', 'AMBIGUOUS')
+        `)
+        .bind(params.youtubeVideoId || null, nowMs, nowIso, ...keys)
+        .run();
+      return (res.meta?.changes ?? 0) > 0;
+    }
+    const keySet = new Set(keys);
+    let updated = false;
+    for (const r of store.globalSlotReservations.values()) {
+      if (r.reel_key && keySet.has(r.reel_key) && r.status !== 'CONFIRMED') {
+        r.status = 'CONFIRMED';
+        r.youtube_video_id = r.youtube_video_id || params.youtubeVideoId || null;
+        r.confirmed_at_ms = r.confirmed_at_ms ?? nowMs;
+        r.updated_at = nowIso;
+        updated = true;
+      }
+    }
+    return updated;
+  }
+
+  static async reconcileResetUploadRegistryFromReconciliation(shortcode: string): Promise<boolean> {
+    const clean = shortcode.trim();
+    if (!clean) return false;
+    const nowIso = new Date().toISOString();
+    const d1 = getD1Database();
+    if (d1) {
+      try {
+        const res = await d1
+          .prepare(`
+            UPDATE upload_registry
+            SET publishing_status = 'FAILED', updated_at = ?
+            WHERE shortcode = ? AND publishing_status = 'RECONCILIATION_REQUIRED'
+          `)
+          .bind(nowIso, clean)
+          .run();
+        const reg = store.uploadRegistry.get(clean);
+        if (reg && reg.publishing_status === 'RECONCILIATION_REQUIRED') {
+          reg.publishing_status = 'FAILED';
+          reg.updated_at = nowIso;
+        }
+        return (res.meta?.changes ?? 0) > 0;
+      } catch {
+        return false;
+      }
+    }
+    const existing = store.uploadRegistry.get(clean);
+    if (existing && existing.publishing_status === 'RECONCILIATION_REQUIRED') {
+      existing.publishing_status = 'FAILED';
+      existing.updated_at = nowIso;
+      return true;
+    }
+    return false;
+  }
+
+  static async reconcileReleaseAmbiguousSlotReservation(params: {
+    reservationId?: string;
+    reelKeys?: string[];
+  }): Promise<boolean> {
+    const keys = (params.reelKeys || []).map((k) => k.trim()).filter(Boolean);
+    const d1 = getD1Database();
+    if (d1) {
+      await this.ensureGlobalQuotaSchema(d1);
+      let changes = 0;
+      if (params.reservationId) {
+        const res = await d1
+          .prepare(`DELETE FROM global_publishing_slot_reservations WHERE reservation_id = ? AND status = 'AMBIGUOUS'`)
+          .bind(params.reservationId)
+          .run();
+        changes += res.meta?.changes ?? 0;
+      }
+      if (keys.length > 0) {
+        const placeholders = keys.map(() => '?').join(', ');
+        const res = await d1
+          .prepare(`DELETE FROM global_publishing_slot_reservations WHERE reel_key IN (${placeholders}) AND status = 'AMBIGUOUS'`)
+          .bind(...keys)
+          .run();
+        changes += res.meta?.changes ?? 0;
+      }
+      return changes > 0;
+    }
+    const keySet = new Set(keys);
+    let deleted = false;
+    for (const [id, r] of store.globalSlotReservations.entries()) {
+      if (r.status === 'AMBIGUOUS' && (id === params.reservationId || (r.reel_key && keySet.has(r.reel_key)))) {
+        store.globalSlotReservations.delete(id);
+        deleted = true;
+      }
+    }
+    return deleted;
+  }
+
+  private static sortCanonicalQuotaKeys(keys: Iterable<string>): string[] {
+    const rank = (k: string): number => {
+      if (k.startsWith('sc:')) return 1;
+      if (k.startsWith('reel:')) return 2;
+      if (k.startsWith('yt:')) return 3;
+      if (k.startsWith('drv:')) return 4;
+      if (k.startsWith('job:')) return 5;
+      return 6;
+    };
+    return Array.from(new Set(Array.from(keys).filter(Boolean))).sort((a, b) => {
+      const diff = rank(a) - rank(b);
+      return diff !== 0 ? diff : a.localeCompare(b);
     });
-    return prev.then(fn).finally(() => release());
+  }
+
+  private static async discoverCanonicalQuotaAliasesD1(
+    d1: D1Database,
+    aliasKeys: Set<string>
+  ): Promise<string[]> {
+    const addTokensFromValues = (vals: {
+      yt?: string | null;
+      sc?: string | null;
+      reelId?: string | null;
+      drv?: string | null;
+      jobId?: string | null;
+    }) => {
+      const yt = vals.yt?.trim();
+      const rawSc = vals.sc?.trim();
+      const cleanSc = rawSc ? rawSc.replace(/^reel_/, '') : '';
+      const rawReel = vals.reelId?.trim();
+      const reelSc = rawReel ? rawReel.replace(/^reel_/, '') : '';
+      const drv = vals.drv?.trim();
+      const job = vals.jobId?.trim();
+      if (cleanSc) {
+        aliasKeys.add(`sc:${cleanSc}`);
+        aliasKeys.add(`reel:reel_${cleanSc}`);
+      }
+      if (rawReel) {
+        aliasKeys.add(`reel:${rawReel}`);
+        if (reelSc) aliasKeys.add(`sc:${reelSc}`);
+      }
+      if (yt) aliasKeys.add(`yt:${yt}`);
+      if (drv) aliasKeys.add(`drv:${drv}`);
+      if (job) aliasKeys.add(`job:${job}`);
+    };
+
+    const extractByPrefix = (prefix: string): string[] =>
+      Array.from(aliasKeys)
+        .filter((k) => k.startsWith(prefix))
+        .map((k) => k.slice(prefix.length))
+        .filter(Boolean);
+
+    // Iteratively resolve up to 2 hops across bridge tables so disjoint IDs converge cleanly
+    for (let pass = 0; pass < 2; pass++) {
+      const sizeBefore = aliasKeys.size;
+      const scVals = extractByPrefix('sc:');
+      const reelVals = extractByPrefix('reel:');
+      const ytVals = extractByPrefix('yt:');
+      const drvVals = extractByPrefix('drv:');
+      const jobVals = extractByPrefix('job:');
+
+      const tryQuery = async (sql: string, binds: any[], mapRowFn: (row: any) => void) => {
+        if (binds.length === 0) return;
+        try {
+          const res = await d1.prepare(sql).bind(...binds).all<any>();
+          for (const row of res.results) mapRowFn(row);
+        } catch {
+          // Ignore tables not present in older migration test schemas
+        }
+      };
+
+      const buildOrClauses = (
+        pairs: Array<{ col: string; vals: string[] }>
+      ): { where: string; binds: string[] } => {
+        const clauses: string[] = [];
+        const binds: string[] = [];
+        for (const p of pairs) {
+          if (p.vals.length > 0) {
+            clauses.push(`${p.col} IN (${p.vals.map(() => '?').join(', ')})`);
+            binds.push(...p.vals);
+          }
+        }
+        return { where: clauses.join(' OR '), binds };
+      };
+
+      const regQ = buildOrClauses([
+        { col: 'shortcode', vals: scVals },
+        { col: 'reel_id', vals: reelVals },
+        { col: 'youtube_video_id', vals: ytVals },
+        { col: 'drive_file_id', vals: drvVals },
+        { col: 'job_id', vals: jobVals },
+      ]);
+      if (regQ.binds.length > 0) {
+        await tryQuery(
+          `SELECT shortcode, reel_id, youtube_video_id, drive_file_id, job_id FROM upload_registry WHERE ${regQ.where}`,
+          regQ.binds,
+          (r) =>
+            addTokensFromValues({
+              sc: r.shortcode,
+              reelId: r.reel_id,
+              yt: r.youtube_video_id,
+              drv: r.drive_file_id,
+              jobId: r.job_id,
+            })
+        );
+      }
+
+      const jobQ = buildOrClauses([
+        { col: 'shortcode', vals: scVals },
+        { col: 'reel_id', vals: reelVals },
+        { col: 'youtube_video_id', vals: ytVals },
+        { col: 'drive_file_id', vals: drvVals },
+        { col: 'id', vals: jobVals },
+      ]);
+      if (jobQ.binds.length > 0) {
+        await tryQuery(
+          `SELECT id, shortcode, reel_id, youtube_video_id, drive_file_id FROM upload_jobs WHERE ${jobQ.where}`,
+          jobQ.binds,
+          (r) =>
+            addTokensFromValues({
+              sc: r.shortcode,
+              reelId: r.reel_id,
+              yt: r.youtube_video_id,
+              drv: r.drive_file_id,
+              jobId: r.id,
+            })
+        );
+      }
+
+      const bfQ = buildOrClauses([
+        { col: 'shortcode', vals: scVals },
+        { col: 'youtube_video_id', vals: ytVals },
+        { col: 'drive_file_id', vals: drvVals },
+      ]);
+      if (bfQ.binds.length > 0) {
+        await tryQuery(
+          `SELECT id, shortcode, youtube_video_id, drive_file_id FROM ig_backfill_reels WHERE ${bfQ.where}`,
+          bfQ.binds,
+          (r) =>
+            addTokensFromValues({
+              sc: r.shortcode,
+              yt: r.youtube_video_id,
+              drv: r.drive_file_id,
+            })
+        );
+      }
+
+      const drvRecQ = buildOrClauses([
+        { col: 'youtube_video_id', vals: ytVals },
+        { col: 'drive_file_id', vals: drvVals },
+      ]);
+      if (drvRecQ.binds.length > 0) {
+        await tryQuery(
+          `SELECT drive_file_id, youtube_video_id FROM drive_upload_records WHERE ${drvRecQ.where}`,
+          drvRecQ.binds,
+          (r) => addTokensFromValues({ drv: r.drive_file_id, yt: r.youtube_video_id })
+        );
+      }
+
+      const resKeysToMatch = Array.from(aliasKeys).filter((k) => k.startsWith('sc:') || k.startsWith('drv:'));
+      const resQ = buildOrClauses([
+        { col: 'reel_key', vals: resKeysToMatch },
+        { col: 'youtube_video_id', vals: ytVals },
+      ]);
+      if (resQ.binds.length > 0) {
+        await tryQuery(
+          `SELECT reel_key, youtube_video_id FROM global_publishing_slot_reservations WHERE ${resQ.where}`,
+          resQ.binds,
+          (r) => {
+            if (typeof r.reel_key === 'string') {
+              if (r.reel_key.startsWith('sc:')) addTokensFromValues({ sc: r.reel_key.slice(3) });
+              else if (r.reel_key.startsWith('drv:')) addTokensFromValues({ drv: r.reel_key.slice(4) });
+            }
+            if (r.youtube_video_id) addTokensFromValues({ yt: r.youtube_video_id });
+          }
+        );
+      }
+
+      const allCurrentKeys = Array.from(aliasKeys);
+      if (allCurrentKeys.length > 0) {
+        const keyPlaceholders = allCurrentKeys.map(() => '?').join(', ');
+        await tryQuery(
+          `SELECT canonical_key FROM global_publishing_quota_receipts
+           WHERE root_key IN (
+             SELECT root_key FROM global_publishing_quota_receipts
+             WHERE canonical_key IN (${keyPlaceholders})
+           )`,
+          allCurrentKeys,
+          (r) => {
+            const ck = typeof r.canonical_key === 'string' ? r.canonical_key : '';
+            if (ck.startsWith('sc:')) addTokensFromValues({ sc: ck.slice(3) });
+            else if (ck.startsWith('reel:')) addTokensFromValues({ reelId: ck.slice(5) });
+            else if (ck.startsWith('yt:')) addTokensFromValues({ yt: ck.slice(3) });
+            else if (ck.startsWith('drv:')) addTokensFromValues({ drv: ck.slice(4) });
+            else if (ck.startsWith('job:')) addTokensFromValues({ jobId: ck.slice(4) });
+          }
+        );
+      }
+
+      if (aliasKeys.size === sizeBefore) break;
+    }
+
+    return this.sortCanonicalQuotaKeys(aliasKeys);
   }
 
   /**
    * Atomically credits daily publishing quota AT MOST ONCE per canonical publication
    * across YouTube video ID, Instagram shortcode, Reel ID, Drive file ID, and Job ID.
-   * Safe under concurrent callers and retries without advancing quota twice.
+   * Safe across separate Worker isolates via D1 atomic batch transactions and UNIQUE constraints,
+   * without relying solely on an in-memory mutex.
    */
   static async recordConfirmedQuotaPublication(params: {
     istDate: string;
@@ -4938,6 +5822,8 @@ export class Repository {
     reelId?: string | null;
     driveFileId?: string | null;
     jobId?: string | null;
+    reservationId?: string | null;
+    nowMs?: number;
   }): Promise<{ credited: boolean; quota: DailyPublishingQuota }> {
     const maxLimit = Math.max(1, params.maxLimit ?? 2);
     const aliasKeys = new Set<string>();
@@ -4949,7 +5835,6 @@ export class Repository {
     const drv = params.driveFileId?.trim();
     const job = params.jobId?.trim();
 
-    if (yt) aliasKeys.add(`yt:${yt}`);
     if (cleanSc) {
       aliasKeys.add(`sc:${cleanSc}`);
       aliasKeys.add(`reel:reel_${cleanSc}`);
@@ -4958,116 +5843,236 @@ export class Repository {
       aliasKeys.add(`reel:${rawReel}`);
       if (reelSc) aliasKeys.add(`sc:${reelSc}`);
     }
+    if (yt) aliasKeys.add(`yt:${yt}`);
     if (drv) aliasKeys.add(`drv:${drv}`);
     if (job) aliasKeys.add(`job:${job}`);
 
-    const keys = Array.from(aliasKeys);
-    if (keys.length === 0) {
-      const quota = await this.incrementDailyPublishingQuota(params.istDate, maxLimit);
-      return { credited: true, quota };
-    }
+    const nowMs = params.nowMs ?? Date.now();
+    const nowIso = new Date(nowMs).toISOString();
+    const d1 = getD1Database();
 
-    const rootKey = keys[0];
-    const nowIso = new Date().toISOString();
+    if (d1) {
+      await this.ensureGlobalQuotaSchema(d1);
 
-    return this.withQuotaClaimLock(async () => {
-      const d1 = getD1Database();
-      if (d1) {
-        await d1
-          .prepare(`
-            CREATE TABLE IF NOT EXISTS global_publishing_quota_receipts (
-              canonical_key TEXT PRIMARY KEY,
-              root_key TEXT NOT NULL,
-              ist_date TEXT NOT NULL,
-              created_at TEXT NOT NULL
-            )
-          `)
-          .run();
-
-        const placeholders = keys.map(() => '?').join(', ');
-        const existingClaim = await d1
-          .prepare(
-            `SELECT root_key FROM global_publishing_quota_receipts WHERE canonical_key IN (${placeholders}) LIMIT 1`
-          )
-          .bind(...keys)
-          .first<{ root_key: string }>();
-
-        if (existingClaim?.root_key) {
-          for (const k of keys) {
-            await d1
-              .prepare(
-                `INSERT OR IGNORE INTO global_publishing_quota_receipts (canonical_key, root_key, ist_date, created_at) VALUES (?, ?, ?, ?)`
-              )
-              .bind(k, existingClaim.root_key, params.istDate, nowIso)
-              .run();
-            store.globalQuotaClaimedKeys.set(k, existingClaim.root_key);
-          }
-          const existingQuota = (await this.getDailyPublishingQuota(params.istDate)) || {
-            ist_date: params.istDate,
-            successful_uploads_count: 0,
-            max_limit: maxLimit,
-            updated_at: nowIso,
-          };
-          return { credited: false, quota: existingQuota };
-        }
-
-        const primaryInsert = await d1
-          .prepare(`
-            INSERT INTO global_publishing_quota_receipts (canonical_key, root_key, ist_date, created_at)
-            VALUES (?, ?, ?, ?)
-            ON CONFLICT(canonical_key) DO NOTHING
-            RETURNING canonical_key
-          `)
-          .bind(rootKey, rootKey, params.istDate, nowIso)
-          .first<{ canonical_key: string }>();
-
-        if (!primaryInsert) {
-          const existingQuota = (await this.getDailyPublishingQuota(params.istDate)) || {
-            ist_date: params.istDate,
-            successful_uploads_count: 0,
-            max_limit: maxLimit,
-            updated_at: nowIso,
-          };
-          return { credited: false, quota: existingQuota };
-        }
-
-        for (const k of keys) {
-          store.globalQuotaClaimedKeys.set(k, rootKey);
-          if (k !== rootKey) {
-            await d1
-              .prepare(
-                `INSERT OR IGNORE INTO global_publishing_quota_receipts (canonical_key, root_key, ist_date, created_at) VALUES (?, ?, ?, ?)`
-              )
-              .bind(k, rootKey, params.istDate, nowIso)
-              .run();
-          }
-        }
-
-        const quota = await this.incrementDailyPublishingQuota(params.istDate, maxLimit);
-        return { credited: true, quota };
+      if (aliasKeys.size === 0) {
+        const batchRes = await d1.batch([
+          ...(params.reservationId
+            ? [
+                d1
+                  .prepare(`
+                    UPDATE global_publishing_slot_reservations
+                    SET status = 'CONFIRMED',
+                        youtube_video_id = COALESCE(youtube_video_id, ?),
+                        confirmed_at_ms = COALESCE(confirmed_at_ms, ?),
+                        updated_at = ?
+                    WHERE reservation_id = ? AND status IN ('RESERVED', 'AMBIGUOUS', 'CONFIRMED')
+                  `)
+                  .bind(yt || null, nowMs, nowIso, params.reservationId),
+              ]
+            : []),
+          d1
+            .prepare(`
+              INSERT INTO daily_publishing_quota (ist_date, successful_uploads_count, max_limit, updated_at)
+              VALUES (?, 1, ?, ?)
+              ON CONFLICT(ist_date) DO UPDATE SET
+                max_limit = excluded.max_limit,
+                successful_uploads_count = MIN(excluded.max_limit, successful_uploads_count + 1),
+                updated_at = excluded.updated_at
+              RETURNING *
+            `)
+            .bind(params.istDate, maxLimit, nowIso),
+        ]);
+        const quotaRow = batchRes[batchRes.length - 1]?.results?.[0] as any;
+        return {
+          credited: true,
+          quota: quotaRow
+            ? {
+                ist_date: quotaRow.ist_date,
+                successful_uploads_count: Number(quotaRow.successful_uploads_count || 0),
+                max_limit: Number(quotaRow.max_limit || maxLimit),
+                updated_at: quotaRow.updated_at,
+              }
+            : { ist_date: params.istDate, successful_uploads_count: 1, max_limit: maxLimit, updated_at: nowIso },
+        };
       }
 
-      const existingInMemoryRoot = keys.find((k) => store.globalQuotaClaimedKeys.has(k));
-      if (existingInMemoryRoot) {
-        const resolvedRoot = store.globalQuotaClaimedKeys.get(existingInMemoryRoot)!;
-        for (const k of keys) {
-          store.globalQuotaClaimedKeys.set(k, resolvedRoot);
+      const keys = await this.discoverCanonicalQuotaAliasesD1(d1, aliasKeys);
+      const rootKey = keys[0];
+
+      const attachExtraAliasesToRoot = async (winningRoot: string) => {
+        const stmts = keys.map((k) =>
+          d1
+            .prepare(
+              `INSERT OR IGNORE INTO global_publishing_quota_receipts (canonical_key, root_key, ist_date, created_at) VALUES (?, ?, ?, ?)`
+            )
+            .bind(k, winningRoot, params.istDate, nowIso)
+        );
+        if (params.reservationId) {
+          stmts.push(
+            d1
+              .prepare(`
+                UPDATE global_publishing_slot_reservations
+                SET status = 'CONFIRMED',
+                    youtube_video_id = COALESCE(youtube_video_id, ?),
+                    confirmed_at_ms = COALESCE(confirmed_at_ms, ?),
+                    updated_at = ?
+                WHERE reservation_id = ? AND status IN ('RESERVED', 'AMBIGUOUS', 'CONFIRMED')
+              `)
+              .bind(yt || null, nowMs, nowIso, params.reservationId)
+          );
         }
-        const existingQuota = (await this.getDailyPublishingQuota(params.istDate)) || {
+        await d1.batch(stmts);
+        for (const k of keys) {
+          store.globalQuotaClaimedKeys.set(k, winningRoot);
+        }
+        return (await this.getDailyPublishingQuota(params.istDate)) || {
           ist_date: params.istDate,
           successful_uploads_count: 0,
           max_limit: maxLimit,
           updated_at: nowIso,
         };
-        return { credited: false, quota: existingQuota };
+      };
+
+      const placeholders = keys.map(() => '?').join(', ');
+      const existingClaim = await d1
+        .prepare(
+          `SELECT root_key FROM global_publishing_quota_receipts WHERE canonical_key IN (${placeholders}) LIMIT 1`
+        )
+        .bind(...keys)
+        .first<{ root_key: string }>();
+
+      if (existingClaim?.root_key) {
+        const quota = await attachExtraAliasesToRoot(existingClaim.root_key);
+        return { credited: false, quota };
       }
 
-      for (const k of keys) {
-        store.globalQuotaClaimedKeys.set(k, rootKey);
+      // Single atomic SQLite batch transaction: insert ALL canonical alias keys STRICTLY
+      // (without OR IGNORE so any cross-isolate duplicate rolls back the entire transaction),
+      // confirm reservation if supplied, and increment daily_publishing_quota atomically.
+      try {
+        const atomicBatch = [
+          ...keys.map((k) =>
+            d1
+              .prepare(
+                `INSERT INTO global_publishing_quota_receipts (canonical_key, root_key, ist_date, created_at) VALUES (?, ?, ?, ?)`
+              )
+              .bind(k, rootKey, params.istDate, nowIso)
+          ),
+          ...(params.reservationId
+            ? [
+                d1
+                  .prepare(`
+                    UPDATE global_publishing_slot_reservations
+                    SET status = 'CONFIRMED',
+                        youtube_video_id = COALESCE(youtube_video_id, ?),
+                        confirmed_at_ms = COALESCE(confirmed_at_ms, ?),
+                        updated_at = ?
+                    WHERE reservation_id = ? AND status IN ('RESERVED', 'AMBIGUOUS', 'CONFIRMED')
+                  `)
+                  .bind(yt || null, nowMs, nowIso, params.reservationId),
+              ]
+            : []),
+          d1
+            .prepare(`
+              INSERT INTO daily_publishing_quota (ist_date, successful_uploads_count, max_limit, updated_at)
+              VALUES (?, 1, ?, ?)
+              ON CONFLICT(ist_date) DO UPDATE SET
+                max_limit = excluded.max_limit,
+                successful_uploads_count = MIN(excluded.max_limit, successful_uploads_count + 1),
+                updated_at = excluded.updated_at
+              RETURNING *
+            `)
+            .bind(params.istDate, maxLimit, nowIso),
+        ];
+
+        const batchResults = await d1.batch(atomicBatch);
+        const quotaRow = batchResults[batchResults.length - 1]?.results?.[0] as any;
+        for (const k of keys) {
+          store.globalQuotaClaimedKeys.set(k, rootKey);
+        }
+        return {
+          credited: true,
+          quota: quotaRow
+            ? {
+                ist_date: quotaRow.ist_date,
+                successful_uploads_count: Number(quotaRow.successful_uploads_count || 0),
+                max_limit: Number(quotaRow.max_limit || maxLimit),
+                updated_at: quotaRow.updated_at,
+              }
+            : { ist_date: params.istDate, successful_uploads_count: 1, max_limit: maxLimit, updated_at: nowIso },
+        };
+      } catch (batchErr: any) {
+        const msg = String(batchErr?.message || '').toUpperCase();
+        if (msg.includes('CONSTRAINT') || msg.includes('UNIQUE') || msg.includes('PRIMARY KEY')) {
+          // Another isolate won the race and rolled back this transaction cleanly.
+          const winner = await d1
+            .prepare(
+              `SELECT root_key FROM global_publishing_quota_receipts WHERE canonical_key IN (${placeholders}) LIMIT 1`
+            )
+            .bind(...keys)
+            .first<{ root_key: string }>();
+          if (winner?.root_key) {
+            const quota = await attachExtraAliasesToRoot(winner.root_key);
+            return { credited: false, quota };
+          }
+          const existingQuota = (await this.getDailyPublishingQuota(params.istDate)) || {
+            ist_date: params.istDate,
+            successful_uploads_count: 0,
+            max_limit: maxLimit,
+            updated_at: nowIso,
+          };
+          return { credited: false, quota: existingQuota };
+        }
+        throw batchErr;
+      }
+    }
+
+    // In-memory fallback mode (no D1 binding attached)
+    const memKeys = this.sortCanonicalQuotaKeys(aliasKeys);
+    if (memKeys.length === 0) {
+      if (params.reservationId) {
+        await this.confirmGlobalPublishingSlotReservation(params.reservationId, {
+          youtubeVideoId: yt,
+          confirmedAtMs: nowMs,
+        });
       }
       const quota = await this.incrementDailyPublishingQuota(params.istDate, maxLimit);
       return { credited: true, quota };
-    });
+    }
+
+    const memRootKey = memKeys[0];
+    const existingInMemoryKey = memKeys.find((k) => store.globalQuotaClaimedKeys.has(k));
+    if (existingInMemoryKey) {
+      const resolvedRoot = store.globalQuotaClaimedKeys.get(existingInMemoryKey)!;
+      for (const k of memKeys) {
+        store.globalQuotaClaimedKeys.set(k, resolvedRoot);
+      }
+      if (params.reservationId) {
+        await this.confirmGlobalPublishingSlotReservation(params.reservationId, {
+          youtubeVideoId: yt,
+          confirmedAtMs: nowMs,
+        });
+      }
+      const existingQuota = (await this.getDailyPublishingQuota(params.istDate)) || {
+        ist_date: params.istDate,
+        successful_uploads_count: 0,
+        max_limit: maxLimit,
+        updated_at: nowIso,
+      };
+      return { credited: false, quota: existingQuota };
+    }
+
+    for (const k of memKeys) {
+      store.globalQuotaClaimedKeys.set(k, memRootKey);
+    }
+    if (params.reservationId) {
+      await this.confirmGlobalPublishingSlotReservation(params.reservationId, {
+        youtubeVideoId: yt,
+        confirmedAtMs: nowMs,
+      });
+    }
+    const quota = await this.incrementDailyPublishingQuota(params.istDate, maxLimit);
+    return { credited: true, quota };
   }
 
   /**
@@ -6935,6 +7940,13 @@ export class Repository {
             publishing_status: 'RECONCILIATION_REQUIRED',
             job_id: staleJob.id,
           });
+          const resRow = await this.getGlobalSlotReservationByReelKey(`sc:${staleJob.shortcode}`);
+          if (resRow) {
+            await this.markGlobalPublishingSlotAmbiguous(resRow.reservation_id, {
+              reason: 'RECONCILIATION_REQUIRED: Interrupted stale upload session quarantined before lock release.',
+              reelKey: `sc:${staleJob.shortcode}`,
+            });
+          }
         }
         quarantinedJobIds.push(staleJob.id);
       } else if (staleJob.status !== 'AMBIGUOUS_UPLOAD') {

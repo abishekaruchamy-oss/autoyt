@@ -446,7 +446,7 @@ export class DriveShortsSchedulerService {
     }
 
     const nowMs = options.nowMs ?? Date.now();
-    const gate = await GlobalPublishingGateService.evaluatePublishGate({
+    const gate = await GlobalPublishingGateService.evaluateAndReservePublishGate({
       nowMs,
       source: 'DRIVE_SCHEDULER',
     });
@@ -511,11 +511,15 @@ export class DriveShortsSchedulerService {
       };
     }
 
+    const reservationId = gate.reservationId;
+    let reservationSettled = false;
     const assignedSlot = gate.currentDueSlot || (config.slots && config.slots.length > 0 ? config.slots[Math.min(publishedToday, config.slots.length - 1)] : '12:00');
 
     // 3. Acquire atomic scheduler execution lock
     const lockAcquired = await Repository.acquireAutomationLock();
     if (!lockAcquired) {
+      await GlobalPublishingGateService.releasePublishReservation(reservationId);
+      reservationSettled = true;
       return {
         status: 'LOCKED',
         message: 'Another scheduler tick or automation sync is currently executing.',
@@ -551,6 +555,8 @@ export class DriveShortsSchedulerService {
       // 5. Select next pending video in strict FIFO order
       const nextVideo = await DriveFifoQueueService.getNextPendingVideo();
       if (!nextVideo) {
+        await GlobalPublishingGateService.releasePublishReservation(reservationId);
+        reservationSettled = true;
         return {
           status: 'QUEUE_EMPTY',
           message: 'No pending videos in Drive FIFO queue. Upload videos to Google Drive folder to continue.',
@@ -560,6 +566,28 @@ export class DriveShortsSchedulerService {
           publishedToday,
           nextSlot: nextSlotTime,
         };
+      }
+
+      const derivedShortcode = GlobalDuplicatePreventionService.extractShortcodeFromDriveFilename(
+        nextVideo.drive_filename,
+        nextVideo.drive_file_id
+      );
+      if (reservationId) {
+        const { bound } = await GlobalPublishingGateService.bindPublishReservationReelKey(reservationId, {
+          shortcode: derivedShortcode.startsWith('drv_') ? undefined : derivedShortcode,
+          driveFileId: nextVideo.drive_file_id,
+        });
+        if (!bound) {
+          reservationSettled = true;
+          return {
+            status: 'FAILED',
+            message: `Reel/file (${derivedShortcode}) is already reserved, uploaded, or held for reconciliation in another pipeline.`,
+            istDate: ctx.istDate,
+            istTime: ctx.istTime,
+            slot: assignedSlot,
+            publishedToday,
+          };
+        }
       }
 
       // 6. Dispatch video to publishing pipeline
@@ -573,9 +601,21 @@ export class DriveShortsSchedulerService {
         mock: options.mock,
         mockVideoId: options.mockVideoId,
         fetchFn: options.fetchFn,
+        reservationId,
       });
 
       if (!publishRes.success) {
+        if (publishRes.reconciliationRequired) {
+          await GlobalPublishingGateService.markPublishReservationAmbiguous(reservationId, {
+            reason: publishRes.error,
+            shortcode: derivedShortcode.startsWith('drv_') ? undefined : derivedShortcode,
+            driveFileId: nextVideo.drive_file_id,
+            nowMs,
+          });
+        } else {
+          await GlobalPublishingGateService.releasePublishReservation(reservationId);
+        }
+        reservationSettled = true;
         return {
           status: 'FAILED',
           message: `Publishing failed for ${nextVideo.drive_filename}: ${publishRes.error}`,
@@ -587,16 +627,20 @@ export class DriveShortsSchedulerService {
         };
       }
 
+      await GlobalPublishingGateService.confirmPublishReservation(reservationId, {
+        youtubeVideoId: publishRes.youtubeVideoId,
+        shortcode: derivedShortcode.startsWith('drv_') ? undefined : derivedShortcode,
+        driveFileId: nextVideo.drive_file_id,
+        confirmedAtMs: nowMs,
+      });
+      reservationSettled = true;
+
       const updatedCount = publishRes.quota?.successful_uploads_count ?? (publishedToday + 1);
 
       // Record in Global Duplicate Prevention Registry
       if (publishRes.youtubeVideoId) {
-        const shortcode = GlobalDuplicatePreventionService.extractShortcodeFromDriveFilename(
-          nextVideo.drive_filename,
-          nextVideo.drive_file_id
-        );
         await GlobalDuplicatePreventionService.recordSuccessfulPublication({
-          shortcode,
+          shortcode: derivedShortcode,
           youtubeVideoId: publishRes.youtubeVideoId,
           youtubeVideoUrl: publishRes.youtubeVideoUrl || `https://youtube.com/shorts/${publishRes.youtubeVideoId}`,
           driveFileId: nextVideo.drive_file_id,
@@ -627,6 +671,9 @@ export class DriveShortsSchedulerService {
         },
       };
     } finally {
+      if (reservationId && !reservationSettled) {
+        await GlobalPublishingGateService.releasePublishReservation(reservationId);
+      }
       // 7. Ensure execution lock is always released
       await Repository.releaseAutomationLock(true);
     }

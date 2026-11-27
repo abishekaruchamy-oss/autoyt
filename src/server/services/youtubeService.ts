@@ -29,6 +29,7 @@ export interface YouTubeResumableStatus {
   bytesReceived: number;
   videoId?: string;
   videoUrl?: string;
+  sessionGone?: boolean;
 }
 
 export interface YouTubeChannelInfo {
@@ -222,7 +223,7 @@ export class YouTubeService {
     }
 
     if (res.status === 404 || res.status === 410) {
-      return { isComplete: false, bytesReceived: 0 };
+      return { isComplete: false, bytesReceived: 0, sessionGone: true };
     }
 
     throw new Error(`Unexpected status querying YouTube resumable upload: ${res.status}`);

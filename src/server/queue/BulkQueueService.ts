@@ -273,9 +273,10 @@ export class BulkQueueService {
       };
     }
 
-    // 0. Enforce global publishing gatekeeper BEFORE claiming a queue lease in live execution
+    // 0. Enforce atomic global publishing reservation BEFORE claiming a queue lease in live execution
+    let reservationId: string | undefined;
     if (!options?.sandbox || isProductionEnv) {
-      const gate = await GlobalPublishingGateService.evaluatePublishGate({
+      const gate = await GlobalPublishingGateService.evaluateAndReservePublishGate({
         nowMs: options?.nowMs,
         source: 'BULK_QUEUE',
       });
@@ -286,12 +287,14 @@ export class BulkQueueService {
           message: gate.reason,
         };
       }
+      reservationId = gate.reservationId;
     }
 
     // 1. Claim next pending queue item with atomic lease
     const claim = await Repository.claimNextPendingQueueItem(180_000);
 
     if (!claim.item) {
+      await GlobalPublishingGateService.releasePublishReservation(reservationId);
       if (claim.reason === 'QUEUE_PAUSED') {
         return { processed: false, status: 'PAUSED', message: 'Queue is currently paused.' };
       }
@@ -310,6 +313,7 @@ export class BulkQueueService {
     const item = claim.item;
 
     if (claim.reason === 'ITEM_ALREADY_PROCESSING') {
+      await GlobalPublishingGateService.releasePublishReservation(reservationId);
       return {
         processed: false,
         status: 'BUSY',
@@ -331,6 +335,7 @@ export class BulkQueueService {
           sandbox: options?.sandbox,
           mockStream: options?.mockStream,
           nowMs: options?.nowMs,
+          existingReservationId: reservationId,
           queueContext: {
             itemId: item.id,
             leaseToken: item.lease_token || '',
@@ -400,6 +405,7 @@ export class BulkQueueService {
         message: `Item #${item.position} (${item.shortcode}) processed: ${itemStatus}`,
       };
     } catch (err: any) {
+      await GlobalPublishingGateService.releasePublishReservation(reservationId);
       const errMsg = err instanceof Error ? err.message : String(err);
       const failedItem = await Repository.updateBulkQueueItem(
         item.id,

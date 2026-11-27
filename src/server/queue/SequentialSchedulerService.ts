@@ -304,9 +304,10 @@ export class SequentialSchedulerService {
       };
     }
 
-    // Enforce global publishing schedule pause, daily/weekly quota, interval & slot gates on live ticks
+    // Enforce global publishing schedule pause, daily/weekly quota, interval & slot reservation on live ticks
+    let reservationId: string | undefined;
     if (!options?.mock) {
-      const gate = await GlobalPublishingGateService.evaluatePublishGate({
+      const gate = await GlobalPublishingGateService.evaluateAndReservePublishGate({
         nowMs,
         source: 'SEQUENTIAL_BATCH',
       });
@@ -318,11 +319,13 @@ export class SequentialSchedulerService {
           message: gate.reason,
         };
       }
+      reservationId = gate.reservationId;
     }
 
     // 3. Acquire single-worker execution lock
     const lock = await Repository.acquireAutomationBatchLock(batch.batch_id, this.LOCK_DURATION_MS);
     if (!lock.acquired || !lock.token) {
+      await GlobalPublishingGateService.releasePublishReservation(reservationId);
       return {
         success: false,
         status: 'LOCKED',
@@ -331,6 +334,7 @@ export class SequentialSchedulerService {
       };
     }
 
+    let handoffReservationToPipeline = false;
     try {
       // Re-fetch fresh batch record under lock
       const currentBatch = (await Repository.getAutomationBatch(batch.batch_id)) || batch;
@@ -339,6 +343,8 @@ export class SequentialSchedulerService {
       if (currentBatch.next_execution_at) {
         const nextExecMs = new Date(currentBatch.next_execution_at).getTime();
         if (nowMs < nextExecMs) {
+          await GlobalPublishingGateService.releasePublishReservation(reservationId);
+          reservationId = undefined;
           const remainingWaitSeconds = Math.max(1, Math.ceil((nextExecMs - nowMs) / 1000));
 
           if (currentBatch.batch_status !== 'WAITING_INTERVAL') {
@@ -363,6 +369,8 @@ export class SequentialSchedulerService {
       const pendingItem = items.find((i) => i.status === 'PENDING');
 
       if (!pendingItem) {
+        await GlobalPublishingGateService.releasePublishReservation(reservationId);
+        reservationId = undefined;
         // No pending items remain: mark batch completed
         const updated = await Repository.updateAutomationBatch(currentBatch.batch_id, {
           batch_status: 'COMPLETED',
@@ -430,6 +438,7 @@ export class SequentialSchedulerService {
       } else {
         // Live production / staging execution via PipelineService
         try {
+          handoffReservationToPipeline = true;
           const submissionResult = await PipelineService.processSubmission(
             {
               reelUrl: pendingItem.original_url,
@@ -438,6 +447,7 @@ export class SequentialSchedulerService {
             {
               mockStream: false,
               nowMs,
+              existingReservationId: reservationId,
             }
           );
 
@@ -583,6 +593,9 @@ export class SequentialSchedulerService {
         message: `Reel ${pendingItem.shortcode} completed. Next Reel scheduled in 180s at ${nextExecutionAt}.`,
       };
     } finally {
+      if (reservationId && !handoffReservationToPipeline) {
+        await GlobalPublishingGateService.releasePublishReservation(reservationId);
+      }
       // Release execution lock
       await Repository.releaseAutomationBatchLock(batch.batch_id, lock.token);
     }

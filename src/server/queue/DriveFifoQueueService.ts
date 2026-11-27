@@ -175,6 +175,7 @@ export class DriveFifoQueueService {
     slotTimeIst?: string;
     publishedAtIso?: string;
     shortcode?: string;
+    reservationId?: string;
   }): Promise<{ success: boolean; quota: DailyPublishingQuota }> {
     const {
       driveFileId,
@@ -234,6 +235,7 @@ export class DriveFifoQueueService {
       youtubeVideoId,
       driveFileId,
       shortcode: resolvedShortcode || null,
+      reservationId: params.reservationId,
     });
 
     return {
