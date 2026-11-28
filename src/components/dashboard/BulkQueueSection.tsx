@@ -147,7 +147,7 @@ export function BulkQueueSection() {
     setActivatingRights(true);
     setFeedback(null);
     try {
-      const res = await fetchJsonWithTimeout<{ success: boolean; isActive?: boolean }>(
+      const res = await fetchJsonWithTimeout<{ success: boolean; isActive?: boolean; error?: string }>(
         '/api/rights-declaration',
         {
           method: 'POST',
@@ -164,6 +164,11 @@ export function BulkQueueSection() {
         setFeedback({
           type: 'success',
           message: 'Standing content-rights declaration activated. Bulk queue is ready to submit.',
+        });
+      } else {
+        setFeedback({
+          type: 'error',
+          message: res.error || res.data?.error || 'Failed to activate content-rights declaration.',
         });
       }
     } finally {
@@ -252,22 +257,30 @@ export function BulkQueueSection() {
   // Handle Pause
   const handlePauseQueue = async () => {
     try {
-      await fetchJsonWithTimeout('/api/reels/bulk/pause', { method: 'POST' });
+      const res = await fetchJsonWithTimeout<{ success?: boolean; error?: string }>('/api/reels/bulk/pause', { method: 'POST' });
+      if (!res.ok || res.data?.success === false) {
+        setFeedback({ type: 'error', message: res.error || res.data?.error || 'Failed to pause bulk queue.' });
+        return;
+      }
       await fetchQueueStatus();
       setFeedback({ type: 'info', message: 'Queue paused. Current active upload will finish.' });
     } catch {
-      // ignore
+      setFeedback({ type: 'error', message: 'Network error pausing bulk queue.' });
     }
   };
 
   // Handle Resume
   const handleResumeQueue = async () => {
     try {
-      await fetchJsonWithTimeout('/api/reels/bulk/resume', { method: 'POST' });
+      const res = await fetchJsonWithTimeout<{ success?: boolean; error?: string }>('/api/reels/bulk/resume', { method: 'POST' });
+      if (!res.ok || res.data?.success === false) {
+        setFeedback({ type: 'error', message: res.error || res.data?.error || 'Failed to resume bulk queue.' });
+        return;
+      }
       await fetchQueueStatus();
       setFeedback({ type: 'success', message: 'Queue resumed. Processing next item.' });
     } catch {
-      // ignore
+      setFeedback({ type: 'error', message: 'Network error resuming bulk queue.' });
     }
   };
 

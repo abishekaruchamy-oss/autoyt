@@ -308,7 +308,12 @@ export function ApifyAccountsSection() {
 
       {/* Add Account Modal */}
       {isModalOpen && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/70 backdrop-blur-sm">
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-label="Connect Apify Account"
+          className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/70 backdrop-blur-sm"
+        >
           <div className="bg-zinc-900 border border-zinc-800 rounded-3xl max-w-md w-full p-6 shadow-2xl space-y-4">
             <div className="flex items-center justify-between">
               <h3 className="text-base font-bold text-white flex items-center gap-2">
@@ -316,6 +321,8 @@ export function ApifyAccountsSection() {
                 Connect Apify Account
               </h3>
               <button
+                type="button"
+                aria-label="Close modal"
                 onClick={() => {
                   setModalError(null);
                   setIsModalOpen(false);

@@ -498,6 +498,7 @@ export function PublishingSchedulePanel() {
                   <button
                     type="button"
                     onClick={() => handleRemoveSlot(index)}
+                    aria-label={`Remove slot ${index + 1}`}
                     className="text-zinc-500 hover:text-rose-400 text-xs px-1"
                     title="Remove slot"
                   >

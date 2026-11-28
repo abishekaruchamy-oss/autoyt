@@ -2,7 +2,10 @@ import { NextRequest, NextResponse } from 'next/server';
 import { requireAdminApi } from '@/lib/auth';
 import { NO_STORE_HEADERS, sanitizeErrorMessage } from '@/lib/security';
 import { Repository } from '@/server/db/repository';
-import { getValidDriveAccessToken } from '@/server/services/googleAuthService';
+import {
+  getGoogleOAuthHealthSummary,
+  getValidDriveAccessToken,
+} from '@/server/services/googleAuthService';
 import { GoogleDriveService } from '@/server/services/googleDriveService';
 import { AutomationSettings, IntegrationName, IntegrationData } from '@/types';
 
@@ -23,6 +26,7 @@ export async function GET(request: NextRequest) {
       Repository.evaluateExecutionReadiness(),
     ]);
 
+    let driveQuotaError: string | null = null;
     if (integrations.google_drive.connected) {
       try {
         const driveToken = await getValidDriveAccessToken();
@@ -30,11 +34,20 @@ export async function GET(request: NextRequest) {
         if (quota.available && quota.usedBytes !== null && quota.totalBytes !== null && quota.totalBytes > 0) {
           integrations.google_drive.quota_used_gb = Number((quota.usedBytes / (1024 * 1024 * 1024)).toFixed(2));
           integrations.google_drive.quota_total_gb = Number((quota.totalBytes / (1024 * 1024 * 1024)).toFixed(2));
+        } else if (!quota.available && quota.note) {
+          driveQuotaError = sanitizeErrorMessage(quota.note);
         }
-      } catch {
-        // Fall back to stored integration values
+      } catch (err) {
+        driveQuotaError = sanitizeErrorMessage(
+          err,
+          'Google Drive OAuth token verification failed.'
+        );
       }
     }
+
+    const oauthHealth = await getGoogleOAuthHealthSummary({
+      driveError: driveQuotaError,
+    });
 
     const isStaging =
       process.env.ENVIRONMENT === 'staging' ||
@@ -65,6 +78,8 @@ export async function GET(request: NextRequest) {
         integrations,
         automation,
         readiness,
+        oauth_health: oauthHealth,
+        drive_quota_error: driveQuotaError,
         is_production: process.env.NODE_ENV === 'production',
         accounts_count: accounts.length,
         environment: environmentName,

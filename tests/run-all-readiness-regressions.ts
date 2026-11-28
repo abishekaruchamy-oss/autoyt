@@ -29,6 +29,7 @@ const suites = [
   'tests/global-quota-dedup-and-concurrency.test.ts',
   'tests/cross-isolate-quota-concurrency.test.ts',
   'tests/production-migration-rehearsal.test.ts',
+  'tests/oauth-maintenance-and-ui-stabilization.test.ts',
 ];
 
 async function runCommand(file: string): Promise<{ file: string; code: number; stdout: string; stderr: string }> {

@@ -1,12 +1,14 @@
 'use client';
 
-import React, { useState } from 'react';
+import React, { useState, useEffect } from 'react';
 import {
   HardDrive,
   CheckCircle2,
   AlertCircle,
+  AlertTriangle,
   ExternalLink,
   Shield,
+  ShieldCheck,
   RotateCcw,
   Save,
   LogIn,
@@ -14,15 +16,20 @@ import {
   Play,
   Cloud,
   UploadCloud,
+  RefreshCw,
+  Clock,
 } from 'lucide-react';
 import { Instagram } from '@/components/ui/Icons';
 import { authFetch } from '@/lib/clientAuthFetch';
+import { fetchJsonWithTimeout } from '@/lib/apiClient';
 import type { OAuthBannerFeedback } from '@/lib/oauthFeedback';
 import {
   IntegrationStatus,
   AutomationSettings,
   PublishingVisibility,
   ExecutionReadiness,
+  GoogleOAuthHealthSummary,
+  GoogleOAuthServiceHealth,
 } from '@/types';
 import Link from 'next/link';
 
@@ -30,6 +37,8 @@ interface IntegrationsPanelProps {
   integrations: IntegrationStatus;
   automation: AutomationSettings;
   readiness?: ExecutionReadiness;
+  oauthHealth?: GoogleOAuthHealthSummary;
+  driveQuotaError?: string | null;
   isProduction?: boolean;
   accountsCount: number;
   databaseBinding?: string;
@@ -40,10 +49,57 @@ interface IntegrationsPanelProps {
   onUpdate: () => void;
 }
 
+function formatShortTimestamp(iso?: string | null): string {
+  if (!iso) return 'Unknown';
+  const ts = Date.parse(iso);
+  if (!Number.isFinite(ts)) return 'Unknown';
+  return new Date(ts).toLocaleString();
+}
+
+function renderTestingModeBadge(health?: GoogleOAuthServiceHealth | null) {
+  if (!health || health.testingModeStatus === 'DISCONNECTED') {
+    return null;
+  }
+
+  if (health.testingModeStatus === 'EXPIRED' || health.diagnosticStatus === 'INVALID_GRANT') {
+    return (
+      <span className="px-2 py-0.5 rounded-full text-[10px] font-bold bg-rose-500/15 text-rose-300 border border-rose-500/30">
+        Expired — Reauth Required
+      </span>
+    );
+  }
+
+  if (health.testingModeStatus === 'EXPIRING_SOON') {
+    const hours = health.testingModeHoursRemaining ?? 0;
+    return (
+      <span className="px-2 py-0.5 rounded-full text-[10px] font-bold bg-amber-500/15 text-amber-300 border border-amber-500/30">
+        Expiring Soon ({hours > 0 ? `${hours}h` : '<1h'} left)
+      </span>
+    );
+  }
+
+  if (health.testingModeStatus === 'OK') {
+    const days = health.testingModeDaysRemaining ?? 0;
+    return (
+      <span className="px-2 py-0.5 rounded-full text-[10px] font-bold bg-emerald-500/10 text-emerald-300 border border-emerald-500/20">
+        Testing Window: {days}d left
+      </span>
+    );
+  }
+
+  return (
+    <span className="px-2 py-0.5 rounded-full text-[10px] font-bold bg-zinc-800 text-zinc-300 border border-zinc-700">
+      Grant Date Unknown
+    </span>
+  );
+}
+
 export function IntegrationsPanel({
   integrations,
   automation,
   readiness,
+  oauthHealth,
+  driveQuotaError,
   isProduction = false,
   accountsCount,
   databaseBinding,
@@ -59,6 +115,24 @@ export function IntegrationsPanel({
   const [saved, setSaved] = useState(false);
   const [syncing, setSyncing] = useState(false);
   const [syncMessage, setSyncMessage] = useState<string | null>(null);
+  const [actionBanner, setActionBanner] = useState<{
+    type: 'success' | 'warning' | 'error';
+    message: string;
+  } | null>(null);
+  const [liveHealth, setLiveHealth] = useState<GoogleOAuthHealthSummary | null>(oauthHealth || null);
+  const [checkingService, setCheckingService] = useState<'drive' | 'youtube' | 'all' | null>(null);
+  const [diagnosticResults, setDiagnosticResults] = useState<
+    Partial<Record<'drive' | 'youtube', GoogleOAuthServiceHealth>> | null
+  >(null);
+
+  useEffect(() => {
+    setDriveFolder(automation.drive_folder_name);
+    setYoutubeVisibility(automation.default_visibility);
+  }, [automation.drive_folder_name, automation.default_visibility]);
+
+  useEffect(() => {
+    setLiveHealth(oauthHealth || null);
+  }, [oauthHealth]);
 
   const isDriveConnected =
     integrations.google_drive.connected &&
@@ -84,6 +158,7 @@ export function IntegrationsPanel({
     try {
       setSaving(true);
       setSaved(false);
+      setActionBanner(null);
       const res = await authFetch('/api/settings', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
@@ -95,17 +170,73 @@ export function IntegrationsPanel({
         }),
       });
       const data = (await res.json()) as { success: boolean; error?: string };
-      if (data.success) {
+      if (res.ok && data.success) {
         setSaved(true);
+        setActionBanner({ type: 'success', message: 'Integration settings saved.' });
         setTimeout(() => setSaved(false), 2500);
         onUpdate();
       } else {
-        alert(data.error || 'Error saving settings');
+        setActionBanner({ type: 'error', message: data.error || 'Error saving settings.' });
       }
     } catch {
-      alert('Error saving settings');
+      setActionBanner({ type: 'error', message: 'Network error saving settings.' });
     } finally {
       setSaving(false);
+    }
+  };
+
+  const handleRunDiagnostics = async (service: 'drive' | 'youtube' | 'all') => {
+    try {
+      setCheckingService(service);
+      setActionBanner(null);
+      const res = await fetchJsonWithTimeout<{
+        success: boolean;
+        oauth_health?: GoogleOAuthHealthSummary;
+        results?: Partial<Record<'drive' | 'youtube', GoogleOAuthServiceHealth>>;
+        error?: string;
+      }>(
+        '/api/auth/google/diagnostics',
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ service, forceRefresh: true }),
+        },
+        20000
+      );
+
+      if (res.data?.oauth_health) {
+        setLiveHealth(res.data.oauth_health);
+      }
+      if (res.data?.results) {
+        setDiagnosticResults((prev) => ({ ...(prev || {}), ...res.data?.results }));
+      }
+
+      if (res.ok && res.data?.success) {
+        const label =
+          service === 'all'
+            ? 'Google Drive & YouTube'
+            : service === 'drive'
+            ? 'Google Drive'
+            : 'YouTube';
+        setActionBanner({
+          type: 'success',
+          message: `Read-only OAuth refresh and API check succeeded for ${label}. No videos or settings were modified.`,
+        });
+        onUpdate();
+      } else {
+        const driveErr = res.data?.results?.drive?.diagnosticMessage;
+        const ytErr = res.data?.results?.youtube?.diagnosticMessage;
+        setActionBanner({
+          type: 'error',
+          message:
+            [driveErr, ytErr].filter(Boolean).join(' • ') ||
+            res.error ||
+            res.data?.error ||
+            'OAuth diagnostic verification failed. Stored credentials were preserved.',
+        });
+      }
+    } finally {
+      setCheckingService(null);
     }
   };
 
@@ -114,13 +245,16 @@ export function IntegrationsPanel({
       try {
         const res = await authFetch('/api/auth/google/drive/disconnect', { method: 'POST' });
         const data = (await res.json()) as { success: boolean; error?: string };
-        if (data.success) {
+        if (res.ok && data.success) {
           onUpdate();
         } else {
-          alert(`Error: ${data.error}`);
+          setActionBanner({ type: 'error', message: data.error || 'Failed to disconnect Google Drive.' });
         }
       } catch (err) {
-        alert(`Failed to disconnect Google Drive: ${(err as Error).message}`);
+        setActionBanner({
+          type: 'error',
+          message: `Failed to disconnect Google Drive: ${(err as Error).message}`,
+        });
       }
     }
   };
@@ -130,13 +264,16 @@ export function IntegrationsPanel({
       try {
         const res = await authFetch('/api/auth/google/youtube/disconnect', { method: 'POST' });
         const data = (await res.json()) as { success: boolean; error?: string };
-        if (data.success) {
+        if (res.ok && data.success) {
           onUpdate();
         } else {
-          alert(`Error: ${data.error}`);
+          setActionBanner({ type: 'error', message: data.error || 'Failed to disconnect YouTube channel.' });
         }
       } catch (err) {
-        alert(`Failed to disconnect YouTube channel: ${(err as Error).message}`);
+        setActionBanner({
+          type: 'error',
+          message: `Failed to disconnect YouTube channel: ${(err as Error).message}`,
+        });
       }
     }
   };
@@ -231,11 +368,88 @@ export function IntegrationsPanel({
             <span>{syncMessage}</span>
           </div>
           <button
+            type="button"
             onClick={() => setSyncMessage(null)}
             className="text-zinc-500 hover:text-zinc-300"
           >
             Dismiss
           </button>
+        </div>
+      )}
+
+      {actionBanner && (
+        <div
+          role="status"
+          className={`p-4 rounded-2xl border flex items-start justify-between gap-3 text-xs ${
+            actionBanner.type === 'success'
+              ? 'bg-emerald-500/10 border-emerald-500/30 text-emerald-200'
+              : actionBanner.type === 'warning'
+              ? 'bg-amber-500/10 border-amber-500/30 text-amber-200'
+              : 'bg-rose-500/10 border-rose-500/30 text-rose-200'
+          }`}
+        >
+          <div className="flex items-start gap-2.5">
+            {actionBanner.type === 'success' ? (
+              <CheckCircle2 className="w-4 h-4 text-emerald-400 shrink-0 mt-0.5" />
+            ) : (
+              <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5" />
+            )}
+            <span>{actionBanner.message}</span>
+          </div>
+          <button
+            type="button"
+            onClick={() => setActionBanner(null)}
+            className="text-zinc-400 hover:text-zinc-200 shrink-0"
+          >
+            Dismiss
+          </button>
+        </div>
+      )}
+
+      {(liveHealth?.hasExpired || liveHealth?.hasExpiringSoon || driveQuotaError) && (
+        <div
+          role="alert"
+          className={`p-4 rounded-2xl border space-y-2.5 text-xs ${
+            liveHealth?.hasExpired || liveHealth?.drive.diagnosticStatus === 'INVALID_GRANT' || liveHealth?.youtube.diagnosticStatus === 'INVALID_GRANT'
+              ? 'bg-rose-500/10 border-rose-500/30 text-rose-200'
+              : 'bg-amber-500/10 border-amber-500/30 text-amber-200'
+          }`}
+        >
+          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+            <div className="flex items-start gap-2.5">
+              <Clock className="w-4 h-4 shrink-0 mt-0.5" />
+              <div>
+                <p className="font-bold">
+                  {liveHealth?.hasExpired
+                    ? 'Google OAuth Testing-Mode Refresh Token Expired or Invalid'
+                    : driveQuotaError
+                    ? 'Google Drive API Verification Warning'
+                    : 'Google OAuth Testing-Mode Renewal Window Approaching (Day 5/6)'}
+                </p>
+                <p className="mt-0.5 opacity-90 leading-relaxed">
+                  {liveHealth?.hasExpired
+                    ? 'While the Google OAuth consent screen is in External / Testing mode, refresh tokens expire after 7 days. Reauthorize Drive and/or YouTube below; existing schedule settings and upload history remain preserved.'
+                    : driveQuotaError
+                    ? `${driveQuotaError} Stored credentials remain intact.`
+                    : 'Refresh tokens granted in External / Testing mode expire 7 days after authorization. Reauthorize before the deadline to prevent interrupted Drive archival or YouTube uploads.'}
+                </p>
+              </div>
+            </div>
+            <div className="flex flex-wrap items-center gap-2 shrink-0">
+              <a
+                href="/api/auth/google/drive/authorize"
+                className="px-3 py-1.5 rounded-xl bg-cyan-600/20 hover:bg-cyan-600/30 text-cyan-200 border border-cyan-500/30 font-semibold"
+              >
+                Reauthorize Drive
+              </a>
+              <a
+                href="/api/auth/google/youtube/authorize"
+                className="px-3 py-1.5 rounded-xl bg-rose-600/20 hover:bg-rose-600/30 text-rose-200 border border-rose-500/30 font-semibold"
+              >
+                Reauthorize YouTube
+              </a>
+            </div>
+          </div>
         </div>
       )}
 
@@ -288,10 +502,12 @@ export function IntegrationsPanel({
                   Google account authenticated, but Google Drive file permission (drive.file) was not granted. Please re-authorize and ensure the Google Drive box is checked on Google&apos;s consent screen.
                 </div>
               )}
-              <div className="flex justify-between items-center">
+              <div className="flex justify-between items-center gap-2">
                 <span className="text-zinc-400">Storage Quota:</span>
-                <span className="text-zinc-200 font-semibold">
-                  {isDriveConnected
+                <span className="text-zinc-200 font-semibold text-right">
+                  {driveQuotaError
+                    ? 'Unavailable (Reauth/Verify)'
+                    : isDriveConnected
                     ? `${integrations.google_drive.quota_used_gb} GB / ${
                         integrations.google_drive.quota_total_gb >= 1024
                           ? `${(integrations.google_drive.quota_total_gb / 1024).toFixed(0)} TB`
@@ -300,6 +516,34 @@ export function IntegrationsPanel({
                     : 'N/A'}
                 </span>
               </div>
+              {liveHealth && (
+                <>
+                  <div className="flex justify-between items-center gap-2">
+                    <span className="text-zinc-400">Last Authorized:</span>
+                    <span className="text-zinc-300 font-mono text-[11px] text-right">
+                      {formatShortTimestamp(liveHealth.drive.lastAuthorizedAt)}
+                    </span>
+                  </div>
+                  <div className="flex justify-between items-center gap-2">
+                    <span className="text-zinc-400">7-Day Renewal:</span>
+                    <div className="flex items-center gap-1.5 flex-wrap justify-end">
+                      {renderTestingModeBadge(liveHealth.drive)}
+                    </div>
+                  </div>
+                </>
+              )}
+              {diagnosticResults?.drive?.diagnosticMessage && (
+                <div
+                  className={`p-2 rounded-xl text-[11px] border ${
+                    diagnosticResults.drive.diagnosticStatus === 'HEALTHY' ||
+                    diagnosticResults.drive.diagnosticStatus === 'REFRESH_SUCCESS'
+                      ? 'bg-emerald-500/10 border-emerald-500/20 text-emerald-300'
+                      : 'bg-rose-500/10 border-rose-500/20 text-rose-300'
+                  }`}
+                >
+                  {diagnosticResults.drive.diagnosticMessage}
+                </div>
+              )}
               <div>
                 <label className="text-zinc-400 block mb-1.5 font-medium">Drive Archive Folder:</label>
                 <input
@@ -313,16 +557,36 @@ export function IntegrationsPanel({
             </div>
           </div>
 
-          <div className="pt-2">
+          <div className="pt-2 space-y-2">
             {isDriveConnected ? (
-              <button
-                type="button"
-                onClick={handleDisconnectDrive}
-                className="w-full py-2.5 px-4 rounded-xl text-xs font-semibold bg-zinc-900 hover:bg-red-500/10 text-red-400 border border-zinc-800 hover:border-red-500/30 flex items-center justify-center gap-2 transition-colors"
-              >
-                <LogOut className="w-3.5 h-3.5" />
-                <span>Disconnect Google Drive</span>
-              </button>
+              <>
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                  <a
+                    href="/api/auth/google/drive/authorize"
+                    className="py-2 px-3 rounded-xl text-xs font-semibold bg-cyan-500/10 hover:bg-cyan-500/20 text-cyan-300 border border-cyan-500/30 flex items-center justify-center gap-1.5 transition-colors"
+                  >
+                    <LogIn className="w-3.5 h-3.5" />
+                    <span>Reauthorize Drive</span>
+                  </a>
+                  <button
+                    type="button"
+                    disabled={checkingService !== null}
+                    onClick={() => handleRunDiagnostics('drive')}
+                    className="py-2 px-3 rounded-xl text-xs font-semibold bg-zinc-900 hover:bg-zinc-800 text-zinc-200 border border-zinc-700 flex items-center justify-center gap-1.5 transition-colors disabled:opacity-50"
+                  >
+                    <RefreshCw className={`w-3.5 h-3.5 ${checkingService === 'drive' ? 'animate-spin' : ''}`} />
+                    <span>{checkingService === 'drive' ? 'Verifying...' : 'Verify Drive'}</span>
+                  </button>
+                </div>
+                <button
+                  type="button"
+                  onClick={handleDisconnectDrive}
+                  className="w-full py-2 px-4 rounded-xl text-xs font-semibold bg-zinc-900 hover:bg-red-500/10 text-red-400 border border-zinc-800 hover:border-red-500/30 flex items-center justify-center gap-2 transition-colors"
+                >
+                  <LogOut className="w-3.5 h-3.5" />
+                  <span>Disconnect Google Drive</span>
+                </button>
+              </>
             ) : isDriveScopeMissing ? (
               <a
                 href="/api/auth/google/drive/authorize"
@@ -384,6 +648,34 @@ export function IntegrationsPanel({
                   {isYouTubeConnected && integrations.youtube.channel_id ? integrations.youtube.channel_id : 'N/A'}
                 </span>
               </div>
+              {liveHealth && (
+                <>
+                  <div className="flex justify-between items-center gap-2">
+                    <span className="text-zinc-400">Last Authorized:</span>
+                    <span className="text-zinc-300 font-mono text-[11px] text-right">
+                      {formatShortTimestamp(liveHealth.youtube.lastAuthorizedAt)}
+                    </span>
+                  </div>
+                  <div className="flex justify-between items-center gap-2">
+                    <span className="text-zinc-400">7-Day Renewal:</span>
+                    <div className="flex items-center gap-1.5 flex-wrap justify-end">
+                      {renderTestingModeBadge(liveHealth.youtube)}
+                    </div>
+                  </div>
+                </>
+              )}
+              {diagnosticResults?.youtube?.diagnosticMessage && (
+                <div
+                  className={`p-2 rounded-xl text-[11px] border ${
+                    diagnosticResults.youtube.diagnosticStatus === 'HEALTHY' ||
+                    diagnosticResults.youtube.diagnosticStatus === 'REFRESH_SUCCESS'
+                      ? 'bg-emerald-500/10 border-emerald-500/20 text-emerald-300'
+                      : 'bg-rose-500/10 border-rose-500/20 text-rose-300'
+                  }`}
+                >
+                  {diagnosticResults.youtube.diagnosticMessage}
+                </div>
+              )}
               <div>
                 <label className="text-zinc-400 block mb-1.5 font-medium">Default YouTube Visibility:</label>
                 <select
@@ -399,16 +691,36 @@ export function IntegrationsPanel({
             </div>
           </div>
 
-          <div className="pt-2">
+          <div className="pt-2 space-y-2">
             {isYouTubeConnected ? (
-              <button
-                type="button"
-                onClick={handleDisconnectYouTube}
-                className="w-full py-2.5 px-4 rounded-xl text-xs font-semibold bg-zinc-900 hover:bg-red-500/10 text-red-400 border border-zinc-800 hover:border-red-500/30 flex items-center justify-center gap-2 transition-colors"
-              >
-                <LogOut className="w-3.5 h-3.5" />
-                <span>Disconnect YouTube Channel</span>
-              </button>
+              <>
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                  <a
+                    href="/api/auth/google/youtube/authorize"
+                    className="py-2 px-3 rounded-xl text-xs font-semibold bg-rose-500/10 hover:bg-rose-500/20 text-rose-300 border border-rose-500/30 flex items-center justify-center gap-1.5 transition-colors"
+                  >
+                    <LogIn className="w-3.5 h-3.5" />
+                    <span>Reauthorize YouTube</span>
+                  </a>
+                  <button
+                    type="button"
+                    disabled={checkingService !== null}
+                    onClick={() => handleRunDiagnostics('youtube')}
+                    className="py-2 px-3 rounded-xl text-xs font-semibold bg-zinc-900 hover:bg-zinc-800 text-zinc-200 border border-zinc-700 flex items-center justify-center gap-1.5 transition-colors disabled:opacity-50"
+                  >
+                    <RefreshCw className={`w-3.5 h-3.5 ${checkingService === 'youtube' ? 'animate-spin' : ''}`} />
+                    <span>{checkingService === 'youtube' ? 'Verifying...' : 'Verify YouTube'}</span>
+                  </button>
+                </div>
+                <button
+                  type="button"
+                  onClick={handleDisconnectYouTube}
+                  className="w-full py-2 px-4 rounded-xl text-xs font-semibold bg-zinc-900 hover:bg-red-500/10 text-red-400 border border-zinc-800 hover:border-red-500/30 flex items-center justify-center gap-2 transition-colors"
+                >
+                  <LogOut className="w-3.5 h-3.5" />
+                  <span>Disconnect YouTube Channel</span>
+                </button>
+              </>
             ) : (
               <a
                 href="/api/auth/google/youtube/authorize"
@@ -520,9 +832,20 @@ export function IntegrationsPanel({
 
           <div className="pt-2 space-y-2">
             {readiness && !readiness.ready_for_live_upload && (
-              <p className="text-[11px] text-amber-300 bg-amber-500/10 border border-amber-500/20 rounded-xl px-3 py-2 leading-relaxed">
-                Readiness blocked: {readiness.blocking_reasons.join(' ')}
-              </p>
+              <div className="text-[11px] text-amber-300 bg-amber-500/10 border border-amber-500/20 rounded-xl px-3 py-2 leading-relaxed space-y-1">
+                <p>Readiness blocked: {readiness.blocking_reasons.join(' ')}</p>
+                {readiness.google_drive_connected &&
+                  readiness.youtube_connected &&
+                  !readiness.active_profile_configured && (
+                    <p className="text-zinc-300">
+                      Google Drive &amp; YouTube OAuth are ready for direct submissions and Drive FIFO queues.{' '}
+                      <Link href="/accounts" className="text-amber-300 underline font-semibold">
+                        Add a public Instagram profile
+                      </Link>{' '}
+                      if you want scheduled polling enabled.
+                    </p>
+                  )}
+              </div>
             )}
             <button
               type="button"
@@ -574,12 +897,22 @@ export function IntegrationsPanel({
                 <span className="text-zinc-400">Google API Quota State:</span>
                 <span
                   className={
-                    integrations.youtube.connected && integrations.google_drive.connected
-                      ? 'text-emerald-400 font-semibold'
-                      : 'text-amber-300 font-semibold'
+                    liveHealth?.hasExpired || driveQuotaError
+                      ? 'text-rose-400 font-semibold text-right'
+                      : liveHealth?.hasExpiringSoon
+                      ? 'text-amber-300 font-semibold text-right'
+                      : integrations.youtube.connected && integrations.google_drive.connected
+                      ? 'text-emerald-400 font-semibold text-right'
+                      : 'text-amber-300 font-semibold text-right'
                   }
                 >
-                  {integrations.youtube.connected && integrations.google_drive.connected
+                  {liveHealth?.hasExpired
+                    ? 'OAuth Refresh Expired — Reauth Required'
+                    : driveQuotaError
+                    ? 'Drive Check Warning — Verify OAuth'
+                    : liveHealth?.hasExpiringSoon
+                    ? 'Expiring Soon (7-Day Testing Mode)'
+                    : integrations.youtube.connected && integrations.google_drive.connected
                     ? 'Connected (OAuth Active)'
                     : 'Not Connected (N/A)'}
                 </span>
@@ -587,8 +920,23 @@ export function IntegrationsPanel({
             </div>
           </div>
 
-          <div className="pt-2 text-center text-[11px] text-zinc-500">
-            Encrypted Google credentials are never returned in API payloads.
+          <div className="pt-2 space-y-2">
+            <button
+              type="button"
+              disabled={checkingService !== null}
+              onClick={() => handleRunDiagnostics('all')}
+              className="w-full py-2 px-4 rounded-xl text-xs font-semibold bg-purple-500/10 hover:bg-purple-500/20 text-purple-300 border border-purple-500/30 flex items-center justify-center gap-2 transition-colors disabled:opacity-50"
+            >
+              <ShieldCheck className={`w-3.5 h-3.5 ${checkingService === 'all' ? 'animate-pulse' : ''}`} />
+              <span>
+                {checkingService === 'all'
+                  ? 'Running Non-Publishing OAuth Check...'
+                  : 'Verify & Refresh Both OAuth Tokens (Read-Only)'}
+              </span>
+            </button>
+            <p className="text-center text-[11px] text-zinc-500">
+              Encrypted Google credentials are never returned in API payloads.
+            </p>
           </div>
         </div>
 

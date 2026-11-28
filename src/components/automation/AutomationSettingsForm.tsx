@@ -1,6 +1,6 @@
 'use client';
 
-import React, { useState } from 'react';
+import React, { useState, useEffect } from 'react';
 import {
   RefreshCw,
   Clock,
@@ -9,6 +9,7 @@ import {
   Sliders,
   Folder,
   Eye,
+  AlertCircle,
 } from 'lucide-react';
 import { Instagram } from '@/components/ui/Icons';
 import { AutomationSettings, InstagramAccount, PublishingVisibility } from '@/types';
@@ -18,6 +19,7 @@ import { authFetch } from '@/lib/clientAuthFetch';
 interface AutomationSettingsFormProps {
   automation: AutomationSettings;
   accounts: InstagramAccount[];
+  isStaging?: boolean;
   onUpdate: () => void;
 }
 
@@ -33,6 +35,7 @@ const POLLING_OPTIONS = [
 export function AutomationSettingsForm({
   automation,
   accounts,
+  isStaging = false,
   onUpdate,
 }: AutomationSettingsFormProps) {
   const [isEnabled, setIsEnabled] = useState(automation.is_enabled);
@@ -44,16 +47,42 @@ export function AutomationSettingsForm({
   const [saving, setSaving] = useState(false);
   const [syncing, setSyncing] = useState(false);
   const [saveSuccess, setSaveSuccess] = useState(false);
+  const [feedback, setFeedback] = useState<{ type: 'success' | 'error'; message: string } | null>(null);
+
+  useEffect(() => {
+    setIsEnabled(automation.is_enabled);
+    setActiveAccountId(automation.active_account_id || '');
+    setInterval(automation.polling_interval_minutes);
+    setMaxUploads(automation.max_uploads_per_day);
+    setVisibility(automation.default_visibility || 'private');
+    setFolderName(automation.drive_folder_name);
+  }, [
+    automation.is_enabled,
+    automation.active_account_id,
+    automation.polling_interval_minutes,
+    automation.max_uploads_per_day,
+    automation.default_visibility,
+    automation.drive_folder_name,
+  ]);
 
   const handleSave = async (e: React.FormEvent) => {
     e.preventDefault();
     try {
       setSaving(true);
       setSaveSuccess(false);
+      setFeedback(null);
 
-      // If active account changed, call activate endpoint
+      // If active account changed, verify activation succeeds before persisting engine settings
       if (activeAccountId && activeAccountId !== automation.active_account_id) {
-        await authFetch(`/api/accounts/${activeAccountId}/activate`, { method: 'POST' });
+        const activateRes = await authFetch(`/api/accounts/${activeAccountId}/activate`, { method: 'POST' });
+        const activateData = (await activateRes.json().catch(() => ({}))) as { success?: boolean; error?: string };
+        if (!activateRes.ok || !activateData.success) {
+          setFeedback({
+            type: 'error',
+            message: activateData.error || 'Failed to switch active monitored profile.',
+          });
+          return;
+        }
       }
 
       const res = await authFetch('/api/automation', {
@@ -69,15 +98,16 @@ export function AutomationSettingsForm({
       });
 
       const data = (await res.json()) as { success: boolean; error?: string };
-      if (data.success) {
+      if (res.ok && data.success) {
         setSaveSuccess(true);
+        setFeedback({ type: 'success', message: 'Automation configuration updated.' });
         setTimeout(() => setSaveSuccess(false), 2500);
         onUpdate();
       } else {
-        alert(data.error || 'Failed to update settings');
+        setFeedback({ type: 'error', message: data.error || 'Failed to update settings.' });
       }
     } catch {
-      alert('Error updating automation settings');
+      setFeedback({ type: 'error', message: 'Network error updating automation settings.' });
     } finally {
       setSaving(false);
     }
@@ -86,16 +116,17 @@ export function AutomationSettingsForm({
   const handleSyncNow = async () => {
     try {
       setSyncing(true);
+      setFeedback(null);
       const res = await authFetch('/api/automation/sync-now', { method: 'POST' });
       const data = (await res.json()) as { success: boolean; message?: string; error?: string };
-      if (data.success) {
-        alert(data.message || 'Sync completed');
+      if (res.ok && data.success) {
+        setFeedback({ type: 'success', message: data.message || 'Sync completed.' });
         onUpdate();
       } else {
-        alert(data.error || 'Manual sync failed');
+        setFeedback({ type: 'error', message: data.error || 'Manual sync failed.' });
       }
     } catch {
-      alert('Error triggering manual sync');
+      setFeedback({ type: 'error', message: 'Network error triggering manual sync.' });
     } finally {
       setSyncing(false);
     }
@@ -107,9 +138,7 @@ export function AutomationSettingsForm({
         <div>
           <h3 className="text-xl font-bold text-white tracking-tight">Automation Engine</h3>
           <p className="text-xs text-zinc-400 mt-1">
-            <p className="text-xs text-zinc-400">
-          Configure Cloudflare Cron polling schedule, active monitored public profile, and YouTube Shorts upload limits in Cloudflare D1.
-        </p>
+            Configure Cloudflare Cron polling schedule, active monitored public profile, and YouTube Shorts upload limits in Cloudflare D1.
           </p>
         </div>
 
@@ -120,6 +149,9 @@ export function AutomationSettingsForm({
           </span>
           <button
             type="button"
+            role="switch"
+            aria-checked={isEnabled}
+            aria-label={isEnabled ? 'Pause Automation Engine' : 'Enable Automation Engine'}
             onClick={() => setIsEnabled(!isEnabled)}
             className={`w-14 h-8 rounded-full transition-colors relative p-1 ${
               isEnabled ? 'bg-rose-600' : 'bg-zinc-800'
@@ -133,6 +165,24 @@ export function AutomationSettingsForm({
           </button>
         </div>
       </div>
+
+      {feedback && (
+        <div
+          role="status"
+          className={`p-3.5 rounded-2xl border text-xs flex items-center gap-2 ${
+            feedback.type === 'success'
+              ? 'bg-emerald-500/10 border-emerald-500/30 text-emerald-300'
+              : 'bg-rose-500/10 border-rose-500/30 text-rose-300'
+          }`}
+        >
+          {feedback.type === 'success' ? (
+            <Check className="w-4 h-4 shrink-0" />
+          ) : (
+            <AlertCircle className="w-4 h-4 shrink-0" />
+          )}
+          <span>{feedback.message}</span>
+        </div>
+      )}
 
       {/* Overlapping Protection & Status Bar */}
       <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 p-4 bg-zinc-950/70 rounded-2xl border border-zinc-800/80 text-xs">
@@ -212,9 +262,7 @@ export function AutomationSettingsForm({
             ))}
           </select>
           <span className="text-[11px] text-zinc-400 block">
-            <span className="text-[11px] text-zinc-400 block">
             Polling interval stored in Cloudflare D1 (Cloudflare Worker Cron triggers every 30 mins).
-          </span>
           </span>
         </div>
 
@@ -227,13 +275,13 @@ export function AutomationSettingsForm({
           <input
             type="number"
             min={1}
-            max={50}
+            max={14}
             value={maxUploads}
             onChange={(e) => setMaxUploads(Number(e.target.value))}
             className="w-full bg-zinc-950 border border-zinc-800 rounded-xl px-4 py-3 text-xs text-white focus:outline-none focus:border-rose-500"
           />
           <span className="text-[11px] text-zinc-400 block">
-            Protects against exhausting YouTube Data API v3 daily upload quota.
+            Protects YouTube API quota (Approved operating cap: 2 Shorts/day).
           </span>
         </div>
 
@@ -248,7 +296,11 @@ export function AutomationSettingsForm({
             onChange={(e) => setVisibility(e.target.value as PublishingVisibility)}
             className="w-full bg-zinc-950 border border-zinc-800 rounded-xl px-4 py-3 text-xs text-white focus:outline-none focus:border-rose-500"
           >
-            <option value="private">Private (Restricted - Recommended & Staging Enforced)</option>
+            <option value="private">
+              {isStaging
+                ? 'Private (Restricted - Recommended & Staging Enforced)'
+                : 'Private (Only You - Recommended)'}
+            </option>
             <option value="unlisted">Unlisted (Review before public)</option>
             <option value="public">Public (Immediate Live Shorts)</option>
           </select>

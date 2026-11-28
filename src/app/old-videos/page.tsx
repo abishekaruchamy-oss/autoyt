@@ -172,8 +172,17 @@ function OldVideosContent() {
     if (!selectedSourceId) return;
     try {
       setActionLoading('pause_backfill');
-      await fetchJsonWithTimeout(`/api/sources/instagram/${selectedSourceId}/backfill/pause`, { method: 'POST' });
-      await fetchCursor(selectedSourceId);
+      setStatusMessage(null);
+      const res = await fetchJsonWithTimeout<{ success?: boolean; error?: string }>(
+        `/api/sources/instagram/${selectedSourceId}/backfill/pause`,
+        { method: 'POST' }
+      );
+      if (res.ok && res.data?.success !== false) {
+        setStatusMessage({ type: 'success', text: 'Historical backfill paused.' });
+        await fetchCursor(selectedSourceId);
+      } else {
+        setStatusMessage({ type: 'error', text: res.error || res.data?.error || 'Failed to pause backfill.' });
+      }
     } finally {
       setActionLoading(null);
     }
@@ -183,8 +192,17 @@ function OldVideosContent() {
     if (!selectedSourceId) return;
     try {
       setActionLoading('resume_backfill');
-      await fetchJsonWithTimeout(`/api/sources/instagram/${selectedSourceId}/backfill/resume`, { method: 'POST' });
-      await fetchCursor(selectedSourceId);
+      setStatusMessage(null);
+      const res = await fetchJsonWithTimeout<{ success?: boolean; error?: string }>(
+        `/api/sources/instagram/${selectedSourceId}/backfill/resume`,
+        { method: 'POST' }
+      );
+      if (res.ok && res.data?.success !== false) {
+        setStatusMessage({ type: 'success', text: 'Historical backfill resumed.' });
+        await fetchCursor(selectedSourceId);
+      } else {
+        setStatusMessage({ type: 'error', text: res.error || res.data?.error || 'Failed to resume backfill.' });
+      }
     } finally {
       setActionLoading(null);
     }
@@ -194,8 +212,17 @@ function OldVideosContent() {
     if (!selectedSourceId || !confirm('Reset historical cursor to start over?')) return;
     try {
       setActionLoading('reset_backfill');
-      await fetchJsonWithTimeout(`/api/sources/instagram/${selectedSourceId}/backfill/reset`, { method: 'POST' });
-      await fetchCursor(selectedSourceId);
+      setStatusMessage(null);
+      const res = await fetchJsonWithTimeout<{ success?: boolean; error?: string }>(
+        `/api/sources/instagram/${selectedSourceId}/backfill/reset`,
+        { method: 'POST' }
+      );
+      if (res.ok && res.data?.success !== false) {
+        setStatusMessage({ type: 'success', text: 'Historical backfill cursor reset.' });
+        await fetchCursor(selectedSourceId);
+      } else {
+        setStatusMessage({ type: 'error', text: res.error || res.data?.error || 'Failed to reset backfill cursor.' });
+      }
     } finally {
       setActionLoading(null);
     }
@@ -225,7 +252,7 @@ function OldVideosContent() {
   };
 
   return (
-    <div className="space-y-8 max-w-7xl mx-auto pb-12">
+    <div className="p-4 sm:p-8 space-y-8 max-w-7xl w-full mx-auto pb-24 sm:pb-12">
       {/* Page Header */}
       <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
         <div>
@@ -336,6 +363,9 @@ function OldVideosContent() {
               onChange={(e) => setSelectedSourceId(e.target.value)}
               className="w-full px-3.5 py-2.5 rounded-xl text-xs bg-zinc-950 border border-zinc-800 text-white focus:outline-none focus:border-purple-500"
             >
+              {sources.length === 0 && (
+                <option value="">-- No Profile Sources Configured --</option>
+              )}
               {sources.map((s) => (
                 <option key={s.id} value={s.id}>
                   @{s.username} ({s.total_reels_discovered} discovered)
@@ -398,9 +428,11 @@ function OldVideosContent() {
             )}
 
             <button
+              type="button"
               onClick={handleResetBackfill}
-              disabled={actionLoading === 'reset_backfill'}
-              className="p-2.5 rounded-xl text-zinc-400 hover:text-rose-400 bg-zinc-900 border border-zinc-800"
+              disabled={actionLoading === 'reset_backfill' || !selectedSourceId}
+              aria-label="Reset Cursor"
+              className="p-2.5 rounded-xl text-zinc-400 hover:text-rose-400 bg-zinc-900 border border-zinc-800 disabled:opacity-50"
               title="Reset Cursor"
             >
               <RotateCcw className="w-4 h-4" />
@@ -431,9 +463,10 @@ function OldVideosContent() {
               </div>
               <input
                 type="checkbox"
+                aria-label="Enable Historical Publishing"
                 checked={isPublishingEnabled}
                 onChange={(e) => setIsPublishingEnabled(e.target.checked)}
-                className="w-4 h-4 rounded border-zinc-700 bg-zinc-950 text-rose-500 focus:ring-0"
+                className="w-4 h-4 rounded border-zinc-700 bg-zinc-950 accent-rose-600 cursor-pointer focus:ring-0"
               />
             </div>
 
@@ -457,13 +490,13 @@ function OldVideosContent() {
               <input
                 type="number"
                 min="1"
-                max="5"
+                max="2"
                 value={maxPerDay}
-                onChange={(e) => setMaxPerDay(parseInt(e.target.value) || 1)}
+                onChange={(e) => setMaxPerDay(Math.min(2, Math.max(1, parseInt(e.target.value, 10) || 1)))}
                 className="w-full px-3.5 py-2.5 rounded-xl text-xs bg-zinc-950 border border-zinc-800 text-white focus:outline-none focus:border-rose-500"
               />
               <span className="text-[10px] text-zinc-500 mt-1 block">
-                Prevents exceeding daily YouTube Data API quota (Approved default: 2 Shorts/day).
+                Global publishing gate strictly enforces max 2 Shorts/day across all pipelines (12:00 &amp; 18:30 IST).
               </span>
             </div>
 

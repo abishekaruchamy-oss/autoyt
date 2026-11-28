@@ -91,7 +91,7 @@ export function extractReelShortcode(input: string): {
   const trimmed = input.trim();
 
   // Pattern 1: Direct shortcode (9 to 25 alphanumeric, hyphens, or underscores)
-  if (/^[A-Za-z0-9_-]{9,25}$/.test(trimmed)) {
+  if (/^[A-Za-z0-9_-]{9,25}$/.test(trimmed) && !/^[a-z]+(?:-[a-z]+)+$/.test(trimmed)) {
     return {
       isValid: true,
       shortcode: trimmed,

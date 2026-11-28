@@ -297,6 +297,67 @@ export interface IntegrationStatus {
 export type IntegrationName = keyof IntegrationStatus;
 export type IntegrationData = Partial<IntegrationStatus[keyof IntegrationStatus]>;
 
+export type OAuthTestingModeStatus =
+  | 'OK'
+  | 'EXPIRING_SOON'
+  | 'EXPIRED'
+  | 'DISCONNECTED'
+  | 'UNKNOWN';
+
+export type OAuthDiagnosticStatus =
+  | 'HEALTHY'
+  | 'REFRESH_SUCCESS'
+  | 'INVALID_GRANT'
+  | 'SCOPE_MISSING'
+  | 'CHANNEL_MISSING'
+  | 'CREDENTIALS_MISSING'
+  | 'ERROR';
+
+export interface GoogleOAuthServiceLiveCheck {
+  ok: boolean;
+  kind: 'drive_about' | 'youtube_channels';
+  quotaUsedGb?: number | null;
+  quotaTotalGb?: number | null;
+  channelId?: string | null;
+  channelTitle?: string | null;
+  error?: string;
+}
+
+export interface GoogleOAuthServiceHealth {
+  service: 'drive' | 'youtube';
+  connected: boolean;
+  hasRefreshToken: boolean;
+  email: string | null;
+  channelId?: string | null;
+  channelTitle?: string | null;
+  scopeGranted: string | null;
+  hasRequiredScope: boolean;
+  accessTokenExpiresAt: number | null;
+  accessTokenExpired: boolean;
+  lastAuthorizedAt: string | null;
+  lastAuthorizedSource: 'oauth_callback' | 'credential_record' | 'none';
+  lastTokenRefreshAt: string | null;
+  testingModeRenewalDeadline: string | null;
+  testingModeDaysRemaining: number | null;
+  testingModeHoursRemaining: number | null;
+  testingModeStatus: OAuthTestingModeStatus;
+  diagnosticStatus?: OAuthDiagnosticStatus;
+  diagnosticMessage?: string;
+  checkedAt?: string;
+  liveCheck?: GoogleOAuthServiceLiveCheck;
+}
+
+export interface GoogleOAuthHealthSummary {
+  consentScreenMode: 'testing';
+  testingModeWindowDays: 7;
+  warningThresholdDays: 2;
+  drive: GoogleOAuthServiceHealth;
+  youtube: GoogleOAuthServiceHealth;
+  hasExpiringSoon: boolean;
+  hasExpired: boolean;
+  needsReauthorization: boolean;
+}
+
 /**
  * Monitoring Adapter Protocol
  */

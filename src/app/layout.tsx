@@ -22,7 +22,7 @@ export default function RootLayout({
         <Navigation />
 
         {/* Main Content Area */}
-        <main className="flex-1 flex flex-col h-full overflow-y-auto pb-16 md:pb-0">
+        <main className="flex-1 flex flex-col h-full overflow-y-auto pb-24 md:pb-6">
           {children}
         </main>
       </body>

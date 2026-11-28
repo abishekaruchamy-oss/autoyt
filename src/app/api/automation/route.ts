@@ -20,6 +20,9 @@ export async function GET(request: NextRequest) {
         automation,
         readiness,
         is_production: process.env.NODE_ENV === 'production',
+        is_staging:
+          process.env.ENVIRONMENT === 'staging' ||
+          process.env.PASSIVE_STAGING_MODE === 'true',
         active_account: activeAccount ? sanitizeAccountForApi(activeAccount) : null,
       },
       { headers: NO_STORE_HEADERS }

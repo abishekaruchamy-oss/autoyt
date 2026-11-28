@@ -1,6 +1,6 @@
 'use client';
 
-import React, { useState } from 'react';
+import React, { useState, useEffect } from 'react';
 import Link from 'next/link';
 import { usePathname } from 'next/navigation';
 import {
@@ -30,6 +30,17 @@ const NAV_ITEMS = [
 export function Navigation() {
   const pathname = usePathname();
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
+
+  useEffect(() => {
+    if (!mobileMenuOpen) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        setMobileMenuOpen(false);
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [mobileMenuOpen]);
 
   // Hide navigation chrome on /login so unauthenticated <Link> prefetches
   // do not cache protected-route 307 redirects in the Next.js Router Cache.
@@ -109,12 +120,19 @@ export function Navigation() {
 
       {/* Mobile Drawer Menu */}
       {mobileMenuOpen && (
-        <div className="md:hidden fixed inset-0 z-50 bg-black/80 backdrop-blur-sm pt-16 px-4 pb-6">
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-label="Navigation Menu"
+          className="md:hidden fixed inset-0 z-50 bg-black/80 backdrop-blur-sm pt-16 px-4 pb-6"
+        >
           <div className="bg-zinc-950 border border-zinc-800 rounded-2xl p-4 shadow-2xl flex flex-col gap-2">
             <div className="flex justify-between items-center pb-3 border-b border-zinc-800">
               <span className="text-sm font-semibold text-zinc-300">Navigation Menu</span>
               <button
+                type="button"
                 onClick={() => setMobileMenuOpen(false)}
+                aria-label="Close navigation menu"
                 className="p-1.5 rounded-lg text-zinc-400 hover:text-white"
               >
                 <X className="w-5 h-5" />

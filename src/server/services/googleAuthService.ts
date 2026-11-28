@@ -2,7 +2,19 @@ import crypto from 'node:crypto';
 import { encryptToken, decryptToken } from '@/lib/crypto';
 import { sanitizeErrorMessage } from '@/lib/security';
 import { Repository } from '../db/repository';
-import { GoogleOAuthService, StoredGoogleServiceCredentials } from '@/types';
+import { GoogleDriveService } from './googleDriveService';
+import { YouTubeService } from './youtubeService';
+import {
+  GoogleOAuthHealthSummary,
+  GoogleOAuthService,
+  GoogleOAuthServiceHealth,
+  OAuthDiagnosticStatus,
+  OAuthTestingModeStatus,
+  StoredGoogleServiceCredentials,
+} from '@/types';
+
+export const TESTING_MODE_REFRESH_TTL_MS = 7 * 24 * 60 * 60 * 1000;
+export const TESTING_MODE_WARNING_WINDOW_MS = 2 * 24 * 60 * 60 * 1000; // Warn at Day 5/6 (<= 48h left)
 
 export interface GoogleTokens {
   access_token: string;
@@ -81,6 +93,20 @@ export function hasRequiredDriveScope(scope?: string): boolean {
     (s) =>
       s === 'https://www.googleapis.com/auth/drive.file' ||
       s === 'drive.file'
+  );
+}
+
+/**
+ * Validates whether the granted OAuth scope string includes the required YouTube upload scope.
+ */
+export function hasRequiredYouTubeScope(scope?: string): boolean {
+  if (!scope || typeof scope !== 'string') return false;
+  const parts = scope.split(/[\s,]+/);
+  return parts.some(
+    (s) =>
+      s === 'https://www.googleapis.com/auth/youtube.upload' ||
+      s === 'youtube.upload' ||
+      s === 'https://www.googleapis.com/auth/youtube'
   );
 }
 
@@ -749,4 +775,495 @@ export async function disconnectGoogle(): Promise<void> {
   await Repository.clearGoogleServiceCredentials('youtube');
   await Repository.clearGoogleCredentials();
   await Repository.logActivity('SETTINGS_UPDATED', 'All Google services disconnected');
+}
+
+/**
+ * Maps raw sanitized OAuth / Google API error strings to deterministic UI diagnostic states
+ * without leaking credentials or raw token material.
+ */
+export function categorizeGoogleOAuthError(message?: string): OAuthDiagnosticStatus {
+  const lower = (message || '').toLowerCase();
+  if (
+    lower.includes('invalid_grant') ||
+    lower.includes('expired or revoked') ||
+    lower.includes('token has been expired') ||
+    lower.includes('reauthorization required')
+  ) {
+    return 'INVALID_GRANT';
+  }
+  if (
+    lower.includes('scope') ||
+    lower.includes('drive.file') ||
+    lower.includes('insufficient authentication scopes') ||
+    lower.includes('insufficientpermissions')
+  ) {
+    return 'SCOPE_MISSING';
+  }
+  if (lower.includes('no youtube channel') || lower.includes('channel')) {
+    return 'CHANNEL_MISSING';
+  }
+  if (lower.includes('not connected') || lower.includes('credentials missing')) {
+    return 'CREDENTIALS_MISSING';
+  }
+  return 'ERROR';
+}
+
+function buildServiceHealthSummary(
+  service: GoogleOAuthService,
+  creds: StoredGoogleServiceCredentials | null,
+  grantTimestamp: string | null,
+  nowMs: number,
+  overrideDiagnostic?: {
+    status: OAuthDiagnosticStatus;
+    message?: string;
+    checkedAt?: string;
+    liveCheck?: GoogleOAuthServiceHealth['liveCheck'];
+  }
+): GoogleOAuthServiceHealth {
+  if (!creds) {
+    return {
+      service,
+      connected: false,
+      hasRefreshToken: false,
+      email: null,
+      channelId: null,
+      channelTitle: null,
+      scopeGranted: null,
+      hasRequiredScope: false,
+      accessTokenExpiresAt: null,
+      accessTokenExpired: true,
+      lastAuthorizedAt: null,
+      lastAuthorizedSource: 'none',
+      lastTokenRefreshAt: null,
+      testingModeRenewalDeadline: null,
+      testingModeDaysRemaining: null,
+      testingModeHoursRemaining: null,
+      testingModeStatus: 'DISCONNECTED',
+      diagnosticStatus: overrideDiagnostic?.status || 'CREDENTIALS_MISSING',
+      diagnosticMessage:
+        overrideDiagnostic?.message ||
+        `Google ${service === 'drive' ? 'Drive' : 'YouTube'} is not authorized.`,
+      checkedAt: overrideDiagnostic?.checkedAt,
+    };
+  }
+
+  const hasRefresh = Boolean(creds.encryptedRefreshToken);
+  const scopeGranted = creds.scope || null;
+  const hasScope =
+    service === 'drive'
+      ? hasRequiredDriveScope(scopeGranted || undefined)
+      : scopeGranted
+      ? hasRequiredYouTubeScope(scopeGranted)
+      : Boolean(creds.channelId);
+
+  const connected =
+    service === 'drive' ? hasScope : Boolean(creds.channelId);
+
+  const rawGrantIso = grantTimestamp || creds.createdAt || creds.updatedAt || null;
+  const grantSource: GoogleOAuthServiceHealth['lastAuthorizedSource'] = grantTimestamp
+    ? 'oauth_callback'
+    : rawGrantIso
+    ? 'credential_record'
+    : 'none';
+  const parsedGrantMs = rawGrantIso ? Date.parse(rawGrantIso) : NaN;
+  const validGrant = Number.isFinite(parsedGrantMs);
+
+  let renewalDeadline: string | null = null;
+  let daysRemaining: number | null = null;
+  let hoursRemaining: number | null = null;
+  let testingModeStatus: OAuthTestingModeStatus = 'UNKNOWN';
+
+  if (validGrant && hasRefresh) {
+    const deadlineMs = parsedGrantMs + TESTING_MODE_REFRESH_TTL_MS;
+    const remainingMs = deadlineMs - nowMs;
+    renewalDeadline = new Date(deadlineMs).toISOString();
+    hoursRemaining = Math.round(remainingMs / (60 * 60 * 1000));
+    daysRemaining = Math.floor(remainingMs / (24 * 60 * 60 * 1000));
+
+    if (remainingMs <= 0) {
+      testingModeStatus = 'EXPIRED';
+    } else if (remainingMs <= TESTING_MODE_WARNING_WINDOW_MS) {
+      testingModeStatus = 'EXPIRING_SOON';
+    } else {
+      testingModeStatus = 'OK';
+    }
+  } else if (!hasRefresh) {
+    testingModeStatus = 'UNKNOWN';
+  }
+
+  if (overrideDiagnostic?.status === 'INVALID_GRANT') {
+    testingModeStatus = 'EXPIRED';
+  }
+
+  return {
+    service,
+    connected,
+    hasRefreshToken: hasRefresh,
+    email: creds.email || null,
+    channelId: creds.channelId || null,
+    channelTitle: creds.channelTitle || null,
+    scopeGranted,
+    hasRequiredScope: hasScope,
+    accessTokenExpiresAt: Number.isFinite(creds.expiresAt) ? creds.expiresAt : null,
+    accessTokenExpired: !Number.isFinite(creds.expiresAt) || nowMs >= creds.expiresAt,
+    lastAuthorizedAt: validGrant ? new Date(parsedGrantMs).toISOString() : null,
+    lastAuthorizedSource: grantSource,
+    lastTokenRefreshAt: creds.updatedAt || null,
+    testingModeRenewalDeadline: renewalDeadline,
+    testingModeDaysRemaining: daysRemaining,
+    testingModeHoursRemaining: hoursRemaining,
+    testingModeStatus,
+    diagnosticStatus: overrideDiagnostic?.status,
+    diagnosticMessage: overrideDiagnostic?.message,
+    checkedAt: overrideDiagnostic?.checkedAt,
+    liveCheck: overrideDiagnostic?.liveCheck,
+  };
+}
+
+/**
+ * Returns a read-only metadata summary of Drive & YouTube OAuth token health and
+ * 7-day Testing-mode renewal countdowns without performing external network calls
+ * or modifying stored credentials.
+ */
+export async function getGoogleOAuthHealthSummary(options: {
+  nowMs?: number;
+  driveError?: string | null;
+  youtubeError?: string | null;
+} = {}): Promise<GoogleOAuthHealthSummary> {
+  const nowMs = options.nowMs ?? Date.now();
+  const [driveCreds, youtubeCreds, grantTimestamps] = await Promise.all([
+    Repository.getGoogleServiceCredentials('drive'),
+    Repository.getGoogleServiceCredentials('youtube'),
+    Repository.getLatestOAuthGrantTimestamps(),
+  ]);
+
+  const drive = buildServiceHealthSummary(
+    'drive',
+    driveCreds,
+    grantTimestamps.drive,
+    nowMs,
+    options.driveError
+      ? {
+          status: categorizeGoogleOAuthError(options.driveError),
+          message: sanitizeErrorMessage(options.driveError),
+          checkedAt: new Date(nowMs).toISOString(),
+        }
+      : undefined
+  );
+
+  const youtube = buildServiceHealthSummary(
+    'youtube',
+    youtubeCreds,
+    grantTimestamps.youtube,
+    nowMs,
+    options.youtubeError
+      ? {
+          status: categorizeGoogleOAuthError(options.youtubeError),
+          message: sanitizeErrorMessage(options.youtubeError),
+          checkedAt: new Date(nowMs).toISOString(),
+        }
+      : undefined
+  );
+
+  const hasExpiringSoon =
+    drive.testingModeStatus === 'EXPIRING_SOON' ||
+    youtube.testingModeStatus === 'EXPIRING_SOON';
+  const hasExpired =
+    drive.testingModeStatus === 'EXPIRED' ||
+    youtube.testingModeStatus === 'EXPIRED' ||
+    drive.diagnosticStatus === 'INVALID_GRANT' ||
+    youtube.diagnosticStatus === 'INVALID_GRANT';
+  const needsReauthorization =
+    hasExpired ||
+    !drive.connected ||
+    !youtube.connected ||
+    !drive.hasRefreshToken ||
+    !youtube.hasRefreshToken;
+
+  return {
+    consentScreenMode: 'testing',
+    testingModeWindowDays: 7,
+    warningThresholdDays: 2,
+    drive,
+    youtube,
+    hasExpiringSoon,
+    hasExpired,
+    needsReauthorization,
+  };
+}
+
+export interface RunGoogleOAuthDiagnosticsOptions {
+  service?: 'drive' | 'youtube' | 'all';
+  forceRefresh?: boolean;
+  nowMs?: number;
+  refreshFn?: (refreshTokenEncrypted: string) => Promise<RefreshedGoogleTokens>;
+  driveQuotaFn?: (
+    accessToken: string
+  ) => Promise<{ available: boolean; usedBytes: number | null; totalBytes: number | null; note?: string }>;
+  youtubeChannelFn?: (accessToken: string) => Promise<{ id: string; title: string }>;
+}
+
+/**
+ * Executes a strictly non-publishing OAuth diagnostic verification for Drive, YouTube, or both:
+ * 1. Exercises real OAuth refresh_token exchange (preserving stored refresh tokens).
+ * 2. Performs read-only API connectivity checks (`drive/v3/about` and/or `youtube/v3/channels?mine=true`).
+ * 3. Preserves all existing credentials if refresh fails (`invalid_grant`), never auto-disconnecting.
+ * 4. Never leaks raw access tokens, refresh tokens, client secrets, or ciphertext.
+ */
+export async function runGoogleOAuthDiagnostics(
+  options: RunGoogleOAuthDiagnosticsOptions = {}
+): Promise<{
+  ok: boolean;
+  checkedAt: string;
+  summary: GoogleOAuthHealthSummary;
+  results: Partial<Record<GoogleOAuthService, GoogleOAuthServiceHealth>>;
+}> {
+  const nowMs = options.nowMs ?? Date.now();
+  const checkedAt = new Date(nowMs).toISOString();
+  const targetServices: GoogleOAuthService[] =
+    options.service === 'drive'
+      ? ['drive']
+      : options.service === 'youtube'
+      ? ['youtube']
+      : ['drive', 'youtube'];
+  const forceRefresh = options.forceRefresh ?? true;
+  const refreshImpl = options.refreshFn || refreshGoogleTokens;
+  const driveQuotaImpl =
+    options.driveQuotaFn || ((token: string) => GoogleDriveService.getStorageQuota(token));
+  const youtubeChannelImpl =
+    options.youtubeChannelFn || ((token: string) => YouTubeService.getChannelDetails(token));
+
+  const overrides: Partial<
+    Record<
+      GoogleOAuthService,
+      {
+        status: OAuthDiagnosticStatus;
+        message: string;
+        checkedAt: string;
+        liveCheck?: GoogleOAuthServiceHealth['liveCheck'];
+      }
+    >
+  > = {};
+
+  for (const svc of targetServices) {
+    const creds = await Repository.getGoogleServiceCredentials(svc);
+    if (!creds) {
+      overrides[svc] = {
+        status: 'CREDENTIALS_MISSING',
+        message: `Google ${svc === 'drive' ? 'Drive' : 'YouTube'} credentials are not stored.`,
+        checkedAt,
+      };
+      continue;
+    }
+
+    if (svc === 'drive' && !hasRequiredDriveScope(creds.scope)) {
+      overrides[svc] = {
+        status: 'SCOPE_MISSING',
+        message: 'Google Drive credential is missing required drive.file scope. Reauthorization required.',
+        checkedAt,
+      };
+      continue;
+    }
+
+    let usableAccessToken = '';
+    let didRefresh = false;
+
+    const needsRefresh =
+      forceRefresh || nowMs >= creds.expiresAt - 5 * 60 * 1000;
+
+    if (needsRefresh) {
+      if (!creds.encryptedRefreshToken) {
+        if (nowMs >= creds.expiresAt) {
+          overrides[svc] = {
+            status: 'INVALID_GRANT',
+            message: `Google ${svc === 'drive' ? 'Drive' : 'YouTube'} access token expired and no refresh token is stored.`,
+            checkedAt,
+          };
+          continue;
+        }
+        usableAccessToken = decryptToken(creds.encryptedAccessToken);
+      } else {
+        try {
+          const refreshed = await refreshImpl(creds.encryptedRefreshToken);
+          didRefresh = true;
+          usableAccessToken = refreshed.accessToken;
+          const preservedRefresh = refreshed.refreshToken
+            ? encryptToken(refreshed.refreshToken)
+            : creds.encryptedRefreshToken;
+
+          await Repository.saveGoogleServiceCredentials({
+            ...creds,
+            service: svc,
+            encryptedAccessToken: encryptToken(refreshed.accessToken),
+            encryptedRefreshToken: preservedRefresh,
+            expiresAt: nowMs + refreshed.expiresIn * 1000,
+            updatedAt: new Date(nowMs).toISOString(),
+          });
+        } catch (err) {
+          const safeMsg = sanitizeErrorMessage(err, `Failed to refresh ${svc} OAuth token.`);
+          overrides[svc] = {
+            status: categorizeGoogleOAuthError(safeMsg),
+            message: safeMsg,
+            checkedAt,
+          };
+          continue;
+        }
+      }
+    } else {
+      usableAccessToken = decryptToken(creds.encryptedAccessToken);
+    }
+
+    try {
+      if (svc === 'drive') {
+        const quota = await driveQuotaImpl(usableAccessToken);
+        if (!quota.available) {
+          const safeNote = sanitizeErrorMessage(
+            quota.note,
+            'Google Drive read-only connectivity check failed.'
+          );
+          overrides.drive = {
+            status: categorizeGoogleOAuthError(safeNote),
+            message: safeNote,
+            checkedAt,
+            liveCheck: {
+              ok: false,
+              kind: 'drive_about',
+              quotaUsedGb: null,
+              quotaTotalGb: null,
+              error: safeNote,
+            },
+          };
+          continue;
+        }
+
+        const quotaUsedGb =
+          quota.usedBytes !== null ? Number((quota.usedBytes / (1024 * 1024 * 1024)).toFixed(2)) : null;
+        const quotaTotalGb =
+          quota.totalBytes !== null ? Number((quota.totalBytes / (1024 * 1024 * 1024)).toFixed(2)) : null;
+
+        overrides.drive = {
+          status: didRefresh ? 'REFRESH_SUCCESS' : 'HEALTHY',
+          message: didRefresh
+            ? 'Drive refresh token verified and read-only Drive API check succeeded.'
+            : 'Drive access token verified with read-only Drive API check.',
+          checkedAt,
+          liveCheck: {
+            ok: true,
+            kind: 'drive_about',
+            quotaUsedGb,
+            quotaTotalGb,
+          },
+        };
+      } else {
+        const channel = await youtubeChannelImpl(usableAccessToken);
+        if (!channel.id) {
+          overrides.youtube = {
+            status: 'CHANNEL_MISSING',
+            message: 'Google YouTube account authorized, but no YouTube channel was returned.',
+            checkedAt,
+            liveCheck: {
+              ok: false,
+              kind: 'youtube_channels',
+              channelId: null,
+              channelTitle: null,
+              error: 'No YouTube channel returned.',
+            },
+          };
+          continue;
+        }
+
+        overrides.youtube = {
+          status: didRefresh ? 'REFRESH_SUCCESS' : 'HEALTHY',
+          message: didRefresh
+            ? `YouTube refresh token verified and read-only channel check succeeded (${channel.title}).`
+            : `YouTube channel read-only check succeeded (${channel.title}).`,
+          checkedAt,
+          liveCheck: {
+            ok: true,
+            kind: 'youtube_channels',
+            channelId: channel.id,
+            channelTitle: channel.title,
+          },
+        };
+      }
+    } catch (err) {
+      const safeErr = sanitizeErrorMessage(err, `${svc} read-only verification failed.`);
+      overrides[svc] = {
+        status: categorizeGoogleOAuthError(safeErr),
+        message: safeErr,
+        checkedAt,
+        liveCheck: {
+          ok: false,
+          kind: svc === 'drive' ? 'drive_about' : 'youtube_channels',
+          error: safeErr,
+        },
+      };
+    }
+  }
+
+  const [driveCreds, youtubeCreds, grantTimestamps] = await Promise.all([
+    Repository.getGoogleServiceCredentials('drive'),
+    Repository.getGoogleServiceCredentials('youtube'),
+    Repository.getLatestOAuthGrantTimestamps(),
+  ]);
+
+  const drive = buildServiceHealthSummary(
+    'drive',
+    driveCreds,
+    grantTimestamps.drive,
+    nowMs,
+    overrides.drive
+  );
+  const youtube = buildServiceHealthSummary(
+    'youtube',
+    youtubeCreds,
+    grantTimestamps.youtube,
+    nowMs,
+    overrides.youtube
+  );
+
+  const hasExpiringSoon =
+    drive.testingModeStatus === 'EXPIRING_SOON' ||
+    youtube.testingModeStatus === 'EXPIRING_SOON';
+  const hasExpired =
+    drive.testingModeStatus === 'EXPIRED' ||
+    youtube.testingModeStatus === 'EXPIRED' ||
+    drive.diagnosticStatus === 'INVALID_GRANT' ||
+    youtube.diagnosticStatus === 'INVALID_GRANT';
+
+  const summary: GoogleOAuthHealthSummary = {
+    consentScreenMode: 'testing',
+    testingModeWindowDays: 7,
+    warningThresholdDays: 2,
+    drive,
+    youtube,
+    hasExpiringSoon,
+    hasExpired,
+    needsReauthorization:
+      hasExpired ||
+      !drive.connected ||
+      !youtube.connected ||
+      !drive.hasRefreshToken ||
+      !youtube.hasRefreshToken,
+  };
+
+  const results: Partial<Record<GoogleOAuthService, GoogleOAuthServiceHealth>> = {};
+  let allCheckedOk = true;
+  for (const svc of targetServices) {
+    const svcHealth = svc === 'drive' ? drive : youtube;
+    results[svc] = svcHealth;
+    if (
+      svcHealth.diagnosticStatus !== 'HEALTHY' &&
+      svcHealth.diagnosticStatus !== 'REFRESH_SUCCESS'
+    ) {
+      allCheckedOk = false;
+    }
+  }
+
+  return {
+    ok: allCheckedOk,
+    checkedAt,
+    summary,
+    results,
+  };
 }

@@ -16,7 +16,12 @@ import {
   RotateCcw,
 } from 'lucide-react';
 import { YouTubeIcon } from '@/components/ui/Icons';
-import { UploadJob, OperatorRightsDeclaration } from '@/types';
+import {
+  UploadJob,
+  OperatorRightsDeclaration,
+  AutomationSettings,
+  PublishingVisibility,
+} from '@/types';
 import { getJobStatusBadge, formatRelativeTime } from '@/lib/utils';
 import { fetchJsonWithTimeout } from '@/lib/apiClient';
 import { InlineNoticeBanner } from '@/components/ui/PageStateCard';
@@ -28,7 +33,7 @@ const PIPELINE_STAGES: ReadonlyArray<{ key: string; label: string }> = [
   { key: 'VALIDATING_MEDIA', label: 'Validating MP4' },
   { key: 'ARCHIVING_TO_DRIVE', label: 'Drive Archive' },
   { key: 'UPLOADING_TO_YOUTUBE', label: 'YouTube Upload' },
-  { key: 'VERIFYING_YOUTUBE_PUBLICATION', label: 'Verify Public' },
+  { key: 'VERIFYING_YOUTUBE_PUBLICATION', label: 'Verify Upload' },
   { key: 'COMPLETED', label: 'Completed' },
 ];
 
@@ -42,6 +47,8 @@ export default function SubmitReelPage() {
   const [rightsDeclaration, setRightsDeclaration] = useState<OperatorRightsDeclaration | null>(null);
   const [rightsActive, setRightsActive] = useState<boolean>(false);
   const [loadingRights, setLoadingRights] = useState<boolean>(true);
+  const [defaultVisibility, setDefaultVisibility] = useState<PublishingVisibility>('private');
+  const [driveFolderName, setDriveFolderName] = useState<string>('Instagram Reels Backup');
 
   const [submissionFeedback, setSubmissionFeedback] = useState<{
     type: 'success' | 'error' | 'info' | 'warning';
@@ -54,14 +61,42 @@ export default function SubmitReelPage() {
   const [loadingJobs, setLoadingJobs] = useState(true);
   const [loadJobsError, setLoadJobsError] = useState<string | null>(null);
 
-  // Live client-side shortcode extraction (supports /reel/, /reels/, /p/, /tv/, query params, or bare shortcode)
+  // Live client-side shortcode extraction matching backend MediaResolver validation
   const extractedShortcode = useMemo(() => {
-    if (!reelUrl.trim()) return null;
-    const match = reelUrl.match(/(?:reel|reels|p|tv)\/([A-Za-z0-9_-]{9,25})/i);
+    const trimmed = reelUrl.trim();
+    if (!trimmed) return null;
+    if (
+      /^[A-Za-z0-9_-]{9,25}$/.test(trimmed) &&
+      !/^[a-z]+(?:-[a-z]+)+$/.test(trimmed)
+    ) {
+      return trimmed;
+    }
+    try {
+      const parsed = new URL(trimmed.startsWith('http') ? trimmed : `https://${trimmed}`);
+      const host = parsed.hostname.toLowerCase();
+      if (!host.includes('instagram.com') && !host.includes('instagr.am')) {
+        return null;
+      }
+    } catch {
+      // Allow partial instagram.com/... path matches below
+    }
+    const match = trimmed.match(/(?:instagram\.com|instagr\.am).*\/(?:reel|reels|p|tv)\/([A-Za-z0-9_-]{9,25})/i);
     if (match && match[1]) return match[1];
-    if (/^[A-Za-z0-9_-]{9,25}$/.test(reelUrl.trim())) return reelUrl.trim();
     return null;
   }, [reelUrl]);
+
+  const fetchAutomationDefaults = useCallback(async () => {
+    const res = await fetchJsonWithTimeout<{
+      success: boolean;
+      automation?: AutomationSettings;
+    }>('/api/automation');
+    if (res.ok && res.data?.success && res.data.automation) {
+      setDefaultVisibility(res.data.automation.default_visibility || 'private');
+      if (res.data.automation.drive_folder_name) {
+        setDriveFolderName(res.data.automation.drive_folder_name);
+      }
+    }
+  }, []);
 
   const fetchRightsDeclaration = useCallback(async () => {
     try {
@@ -99,10 +134,11 @@ export default function SubmitReelPage() {
 
   useEffect(() => {
     fetchRightsDeclaration();
+    fetchAutomationDefaults();
     fetchJobs();
     const interval = setInterval(fetchJobs, 4000);
     return () => clearInterval(interval);
-  }, [fetchJobs, fetchRightsDeclaration]);
+  }, [fetchJobs, fetchRightsDeclaration, fetchAutomationDefaults]);
 
   const handleActivateStandingRights = async () => {
     setActivatingRights(true);
@@ -263,7 +299,7 @@ export default function SubmitReelPage() {
             <h1 className="text-2xl font-bold tracking-tight text-white">Submit Instagram Reel</h1>
           </div>
           <p className="text-sm text-zinc-400">
-            Paste one Instagram Reel URL. AutoShorts automatically resolves media, archives to Google Drive, and publishes publicly to YouTube Shorts.
+            Paste one Instagram Reel URL. AutoShorts resolves media, archives to Google Drive, and prepares or uploads YouTube Shorts using your configured visibility ({defaultVisibility.toUpperCase()}).
           </p>
         </div>
 
@@ -280,14 +316,16 @@ export default function SubmitReelPage() {
       </div>
 
       {/* Mode Switcher Tabs */}
-      <div className="flex items-center gap-2 border-b border-zinc-800 pb-3">
+      <div role="tablist" aria-label="Submission mode" className="flex items-center gap-2 border-b border-zinc-800 pb-3">
         <button
           type="button"
+          role="tab"
+          aria-selected={submissionMode === 'single'}
           onClick={() => setSubmissionMode('single')}
-          className={`flex items-center gap-2 px-4 py-2 rounded-xl text-xs font-semibold transition-all cursor-pointer ${
+          className={`flex items-center gap-2 px-4 py-2 rounded-xl text-xs font-semibold transition-all cursor-pointer border ${
             submissionMode === 'single'
-              ? 'bg-rose-500/15 text-rose-400 border border-rose-500/30 shadow-sm'
-              : 'text-zinc-400 hover:text-zinc-200 hover:bg-zinc-900'
+              ? 'bg-rose-500/15 text-rose-400 border-rose-500/30 shadow-sm'
+              : 'border-transparent text-zinc-400 hover:text-zinc-200 hover:bg-zinc-900'
           }`}
         >
           <Film className="w-4 h-4" />
@@ -295,11 +333,13 @@ export default function SubmitReelPage() {
         </button>
         <button
           type="button"
+          role="tab"
+          aria-selected={submissionMode === 'bulk'}
           onClick={() => setSubmissionMode('bulk')}
-          className={`flex items-center gap-2 px-4 py-2 rounded-xl text-xs font-semibold transition-all cursor-pointer ${
+          className={`flex items-center gap-2 px-4 py-2 rounded-xl text-xs font-semibold transition-all cursor-pointer border ${
             submissionMode === 'bulk'
-              ? 'bg-cyan-500/15 text-cyan-400 border border-cyan-500/30 shadow-sm'
-              : 'text-zinc-400 hover:text-zinc-200 hover:bg-zinc-900'
+              ? 'bg-cyan-500/15 text-cyan-400 border-cyan-500/30 shadow-sm'
+              : 'border-transparent text-zinc-400 hover:text-zinc-200 hover:bg-zinc-900'
           }`}
         >
           <ListOrdered className="w-4 h-4" />
@@ -328,13 +368,26 @@ export default function SubmitReelPage() {
               ? `Standing Rights Active (v${rightsDeclaration?.policy_version || '1.0.0'})`
               : 'Standing Rights Declaration Required'}
           </span>
-          <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-rose-500/10 text-rose-300 border border-rose-500/20 font-semibold">
+          <span
+            className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full border font-semibold ${
+              defaultVisibility === 'private'
+                ? 'bg-emerald-500/10 text-emerald-300 border-emerald-500/20'
+                : defaultVisibility === 'unlisted'
+                ? 'bg-amber-500/10 text-amber-300 border-amber-500/20'
+                : 'bg-rose-500/10 text-rose-300 border-rose-500/20'
+            }`}
+          >
             <YouTubeIcon className="w-3.5 h-3.5" />
-            Visibility: PUBLIC (Permanent)
+            Visibility:{' '}
+            {defaultVisibility === 'private'
+              ? 'PRIVATE (Only You)'
+              : defaultVisibility === 'unlisted'
+              ? 'UNLISTED'
+              : 'PUBLIC'}
           </span>
           <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-cyan-500/10 text-cyan-300 border border-cyan-500/20 font-medium">
             <HardDrive className="w-3.5 h-3.5" />
-            Archive: Instagram Reels Backup
+            Archive: {driveFolderName}
           </span>
         </div>
 
@@ -556,7 +609,7 @@ export default function SubmitReelPage() {
                             className="inline-flex items-center gap-1 text-red-400 hover:underline font-semibold"
                           >
                             <YouTubeIcon className="w-3 h-3" />
-                            Public Short
+                            YouTube Short ({(job.youtube_privacy_status || defaultVisibility).toUpperCase()})
                             <ExternalLink className="w-2.5 h-2.5" />
                           </a>
                         )}

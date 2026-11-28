@@ -2,7 +2,12 @@
 
 import React, { Suspense, useEffect, useState, useCallback } from 'react';
 import { useRouter, useSearchParams } from 'next/navigation';
-import { IntegrationStatus, AutomationSettings, ExecutionReadiness } from '@/types';
+import {
+  IntegrationStatus,
+  AutomationSettings,
+  ExecutionReadiness,
+  GoogleOAuthHealthSummary,
+} from '@/types';
 import { IntegrationsPanel } from '@/components/settings/IntegrationsPanel';
 import { ApifyAccountsSection } from '@/components/settings/ApifyAccountsSection';
 import { authFetch, redirectToPath } from '@/lib/clientAuthFetch';
@@ -17,6 +22,8 @@ function SettingsContent() {
   const [integrations, setIntegrations] = useState<IntegrationStatus | null>(null);
   const [automation, setAutomation] = useState<AutomationSettings | null>(null);
   const [readiness, setReadiness] = useState<ExecutionReadiness | null>(null);
+  const [oauthHealth, setOauthHealth] = useState<GoogleOAuthHealthSummary | null>(null);
+  const [driveQuotaError, setDriveQuotaError] = useState<string | null>(null);
   const [isProduction, setIsProduction] = useState(false);
   const [databaseBinding, setDatabaseBinding] = useState<string | undefined>(undefined);
   const [cronSchedule, setCronSchedule] = useState<string | undefined>(undefined);
@@ -44,6 +51,8 @@ function SettingsContent() {
       integrations?: IntegrationStatus;
       automation?: AutomationSettings;
       readiness?: ExecutionReadiness;
+      oauth_health?: GoogleOAuthHealthSummary;
+      drive_quota_error?: string | null;
       is_production?: boolean;
       accounts_count?: number;
       database_binding?: string;
@@ -79,6 +88,8 @@ function SettingsContent() {
         setIntegrations(data.integrations);
         setAutomation(data.automation);
         setReadiness(data.readiness || null);
+        setOauthHealth(data.oauth_health || null);
+        setDriveQuotaError(data.drive_quota_error ?? null);
         setIsProduction(Boolean(data.is_production));
         setDatabaseBinding(data.database_binding);
         setCronSchedule(data.cron_schedule);
@@ -104,6 +115,8 @@ function SettingsContent() {
           setIntegrations(data.integrations);
           setAutomation(data.automation);
           setReadiness(data.readiness || null);
+          setOauthHealth(data.oauth_health || null);
+          setDriveQuotaError(data.drive_quota_error ?? null);
           setIsProduction(Boolean(data.is_production));
           setDatabaseBinding(data.database_binding);
           setCronSchedule(data.cron_schedule);
@@ -182,6 +195,8 @@ function SettingsContent() {
         integrations={integrations}
         automation={automation}
         readiness={readiness || undefined}
+        oauthHealth={oauthHealth || undefined}
+        driveQuotaError={driveQuotaError}
         isProduction={isProduction}
         accountsCount={accountsCount}
         databaseBinding={databaseBinding}

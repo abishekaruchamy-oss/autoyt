@@ -2396,6 +2396,66 @@ export class Repository {
   }
 
   /**
+   * Returns the latest interactive OAuth callback grant timestamps (where a refresh token
+   * was issued) for 'drive' and 'youtube' by reading SETTINGS_UPDATED activity logs.
+   * Background access-token refreshes do not reset this timestamp, preserving accurate
+   * Google OAuth Testing-mode 7-day renewal tracking without adding D1 migrations.
+   */
+  static async getLatestOAuthGrantTimestamps(): Promise<Record<'drive' | 'youtube', string | null>> {
+    const result: Record<'drive' | 'youtube', string | null> = {
+      drive: null,
+      youtube: null,
+    };
+
+    const considerRow = (detailsRaw: unknown, createdAt: unknown) => {
+      if (typeof createdAt !== 'string' || !createdAt) return;
+      let parsed: Record<string, unknown> | null = null;
+      if (typeof detailsRaw === 'string') {
+        try {
+          parsed = JSON.parse(detailsRaw) as Record<string, unknown>;
+        } catch {
+          return;
+        }
+      } else if (detailsRaw && typeof detailsRaw === 'object') {
+        parsed = detailsRaw as Record<string, unknown>;
+      }
+      if (!parsed || parsed.hasRefreshToken !== true) return;
+      const service = parsed.service;
+      if (service !== 'drive' && service !== 'youtube') return;
+      if (!result[service]) {
+        result[service] = createdAt;
+      }
+    };
+
+    const d1 = getD1Database();
+    if (d1) {
+      try {
+        const res = await d1
+          .prepare(
+            `SELECT details, created_at FROM activity_logs
+             WHERE event_type = 'SETTINGS_UPDATED' AND details LIKE '%hasRefreshToken%'
+             ORDER BY created_at DESC LIMIT 100`
+          )
+          .all<{ details: string | null; created_at: string }>();
+        for (const row of res.results || []) {
+          considerRow(row.details, row.created_at);
+          if (result.drive && result.youtube) break;
+        }
+      } catch {
+        // Ignore read failure and allow callers to fall back safely
+      }
+      return result;
+    }
+
+    for (const log of store.activityLogs) {
+      if (log.event_type !== 'SETTINGS_UPDATED') continue;
+      considerRow(log.details, log.created_at);
+      if (result.drive && result.youtube) break;
+    }
+    return result;
+  }
+
+  /**
    * Clears stored credentials and connection status for a specific Google service.
    */
   static async clearGoogleServiceCredentials(service: GoogleOAuthService): Promise<void> {

@@ -74,11 +74,16 @@ export function SequentialBatchCard() {
     if (!data?.batch?.batch_id) return;
     try {
       setActionInProgress(true);
-      await fetchJsonWithTimeout('/api/scheduler/pause', {
+      setErrorMsg(null);
+      const res = await fetchJsonWithTimeout<{ success?: boolean; error?: string }>('/api/scheduler/pause', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ batchId: data.batch.batch_id }),
       });
+      if (!res.ok || res.data?.success === false) {
+        setErrorMsg(res.error || res.data?.error || 'Failed to pause scheduler batch.');
+        return;
+      }
       await fetchStatus();
     } finally {
       setActionInProgress(false);
@@ -89,11 +94,16 @@ export function SequentialBatchCard() {
     if (!data?.batch?.batch_id) return;
     try {
       setActionInProgress(true);
-      await fetchJsonWithTimeout('/api/scheduler/resume', {
+      setErrorMsg(null);
+      const res = await fetchJsonWithTimeout<{ success?: boolean; error?: string }>('/api/scheduler/resume', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ batchId: data.batch.batch_id }),
       });
+      if (!res.ok || res.data?.success === false) {
+        setErrorMsg(res.error || res.data?.error || 'Failed to resume scheduler batch.');
+        return;
+      }
       await fetchStatus();
     } finally {
       setActionInProgress(false);

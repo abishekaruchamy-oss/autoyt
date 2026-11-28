@@ -16,6 +16,7 @@ import { Cpu } from 'lucide-react';
 export default function AutomationPage() {
   const [automation, setAutomation] = useState<AutomationSettings | null>(null);
   const [readiness, setReadiness] = useState<ExecutionReadiness | null>(null);
+  const [isStaging, setIsStaging] = useState<boolean>(false);
   const [accounts, setAccounts] = useState<InstagramAccount[]>([]);
   const [loading, setLoading] = useState(true);
   const [retrying, setRetrying] = useState(false);
@@ -29,6 +30,7 @@ export default function AutomationPage() {
           success: boolean;
           automation?: AutomationSettings;
           readiness?: ExecutionReadiness;
+          is_staging?: boolean;
           error?: string;
         }>('/api/automation'),
         fetchJsonWithTimeout<{ success: boolean; accounts?: InstagramAccount[]; error?: string }>(
@@ -39,6 +41,7 @@ export default function AutomationPage() {
       if (autoRes.ok && autoRes.data?.success && autoRes.data.automation) {
         setAutomation(autoRes.data.automation);
         setReadiness(autoRes.data.readiness || null);
+        setIsStaging(Boolean(autoRes.data.is_staging));
         setLoadError(null);
       } else {
         setLoadError(autoRes.error || autoRes.data?.error || 'Failed to load automation settings.');
@@ -110,6 +113,7 @@ export default function AutomationPage() {
       <AutomationSettingsForm
         automation={automation}
         accounts={accounts}
+        isStaging={isStaging}
         onUpdate={fetchData}
       />
 

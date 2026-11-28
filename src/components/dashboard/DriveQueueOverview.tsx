@@ -321,7 +321,9 @@ export function DriveQueueOverview() {
               <span>Next Publishing Slot</span>
             </div>
             <div className="text-lg font-bold text-white mt-1">
-              {scheduler?.nextSlotTime || '12:00 IST'}
+              {scheduler?.reason === 'PAUSED' || scheduler?.settings?.is_enabled === false
+                ? 'Paused (Schedule Disabled)'
+                : scheduler?.nextSlotTime || '12:00 IST'}
             </div>
             <div className="text-[11px] text-zinc-500 mt-1">
               Current IST time: <span className="text-zinc-300 font-medium">{scheduler?.istTime || '--:--'}</span>
@@ -362,14 +364,19 @@ export function DriveQueueOverview() {
           </div>
           <div className="grid grid-cols-2 sm:grid-cols-5 gap-2.5">
             {scheduler?.slots?.map((slotItem, index) => {
-              const isCurrent = scheduler.currentDueSlot === slotItem.slot;
+              const isPaused = scheduler?.reason === 'PAUSED' || scheduler?.settings?.is_enabled === false;
+              const isCurrent = !isPaused && scheduler.currentDueSlot === slotItem.slot;
+              const displayStatus =
+                isPaused && slotItem.status !== 'PUBLISHED' ? 'PAUSED' : slotItem.status;
               let badgeColor = 'bg-zinc-900 border-zinc-800 text-zinc-500';
 
-              if (slotItem.status === 'PUBLISHED') {
+              if (displayStatus === 'PUBLISHED') {
                 badgeColor = 'bg-emerald-500/10 border-emerald-500/30 text-emerald-400';
-              } else if (slotItem.status === 'PENDING' || isCurrent) {
+              } else if (displayStatus === 'PAUSED') {
+                badgeColor = 'bg-zinc-900/90 border-zinc-700/80 text-zinc-400';
+              } else if (displayStatus === 'PENDING' || isCurrent) {
                 badgeColor = 'bg-cyan-500/10 border-cyan-500/40 text-cyan-300 ring-1 ring-cyan-500/20';
-              } else if (slotItem.status === 'OVERDUE') {
+              } else if (displayStatus === 'OVERDUE') {
                 badgeColor = 'bg-amber-500/10 border-amber-500/30 text-amber-400';
               }
 
@@ -380,16 +387,16 @@ export function DriveQueueOverview() {
                 >
                   <div className="flex items-center justify-between text-[11px] mb-1 font-mono font-medium">
                     <span>Slot {index + 1}</span>
-                    {slotItem.status === 'PUBLISHED' && (
+                    {displayStatus === 'PUBLISHED' && (
                       <CheckCircle2 className="w-3.5 h-3.5 text-emerald-400" />
                     )}
-                    {slotItem.status === 'PENDING' && (
+                    {displayStatus === 'PENDING' && (
                       <span className="w-2 h-2 rounded-full bg-cyan-400 animate-ping" />
                     )}
                   </div>
                   <div className="text-sm font-bold">{slotItem.slot} IST</div>
                   <div className="text-[10px] mt-1 uppercase tracking-wider opacity-80">
-                    {slotItem.status}
+                    {displayStatus}
                   </div>
                 </div>
               );

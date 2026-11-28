@@ -105,6 +105,7 @@ export function WorkflowEndpointsCard() {
                 <button
                   type="button"
                   onClick={() => copyToClipboard(`${origin}${ep.path}`, ep.path)}
+                  aria-label={`Copy ${ep.name} URL`}
                   className="p-1 text-zinc-400 hover:text-white rounded-lg hover:bg-zinc-800 transition-colors"
                   title="Copy URL"
                 >
