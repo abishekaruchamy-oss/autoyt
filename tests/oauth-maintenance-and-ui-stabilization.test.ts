@@ -291,6 +291,13 @@ async function runTests() {
   );
   assert(oldVideosSrc.includes('p-4 sm:p-8'), 'Old Videos page applies container padding');
   assert(oldVideosSrc.includes('-- No Profile Sources Configured --'), 'Old Videos dropdown has empty placeholder');
+
+  const endpointsSrc = fs.readFileSync(
+    path.join(repoRoot, 'src/components/automation/WorkflowEndpointsCard.tsx'),
+    'utf8'
+  );
+  assert(endpointsSrc.includes('Copied'), 'WorkflowEndpointsCard displays Copied feedback');
+  assert(panelSrc.includes('Staging safeguard active'), 'IntegrationsPanel distinguishes Staging vs Production safeguard copy');
   console.log('✓ UI integrity checks passed across all fixed components');
 
   console.log('\n================================================================');

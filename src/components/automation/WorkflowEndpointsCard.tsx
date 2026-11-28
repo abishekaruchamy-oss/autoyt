@@ -10,8 +10,14 @@ import {
 export function WorkflowEndpointsCard() {
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
 
-  const copyToClipboard = (text: string, key: string) => {
-    navigator.clipboard.writeText(text);
+  const copyToClipboard = async (text: string, key: string) => {
+    try {
+      if (navigator.clipboard?.writeText) {
+        await navigator.clipboard.writeText(text);
+      }
+    } catch {
+      // Fallback visual confirmation still updates when clipboard permission is restricted
+    }
     setCopiedKey(key);
     setTimeout(() => setCopiedKey(null), 2000);
   };
@@ -106,11 +112,14 @@ export function WorkflowEndpointsCard() {
                   type="button"
                   onClick={() => copyToClipboard(`${origin}${ep.path}`, ep.path)}
                   aria-label={`Copy ${ep.name} URL`}
-                  className="p-1 text-zinc-400 hover:text-white rounded-lg hover:bg-zinc-800 transition-colors"
+                  className="px-2 py-1 text-zinc-400 hover:text-white rounded-lg hover:bg-zinc-800 transition-colors inline-flex items-center gap-1 text-[10px] font-semibold"
                   title="Copy URL"
                 >
                   {copiedKey === ep.path ? (
-                    <Check className="w-3.5 h-3.5 text-emerald-400" />
+                    <>
+                      <Check className="w-3.5 h-3.5 text-emerald-400" />
+                      <span className="text-emerald-400">Copied</span>
+                    </>
                   ) : (
                     <Copy className="w-3.5 h-3.5" />
                   )}

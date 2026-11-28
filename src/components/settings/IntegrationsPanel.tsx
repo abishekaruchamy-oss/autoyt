@@ -958,7 +958,9 @@ export function IntegrationsPanel({
             </div>
           ) : (
             <span className="text-[11px] text-zinc-500">
-              Production safeguard active: demo reset is disabled on Cloudflare D1.
+              {isPassive
+                ? 'Staging safeguard active: demo reset is disabled on Cloudflare D1.'
+                : 'Production safeguard active: demo reset is disabled on Cloudflare D1.'}
             </span>
           )}
 
