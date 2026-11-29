@@ -1,8 +1,15 @@
 import {
   isPermittedVideoContentType,
+  probeUpstreamAudioStream,
   probeUpstreamVideoStream,
   redactMediaUrl,
+  safeFetchWithValidatedRedirects,
 } from '../media/streamValidation';
+import {
+  inspectMp4TracksFromUrl,
+  MAX_RAM_MUX_BYTES,
+  muxDashVideoAndAudioMp4,
+} from '../media/mp4Inspector';
 
 export interface DriveUploadResult {
   fileId: string;
@@ -288,6 +295,22 @@ export class GoogleDriveService {
     throw new Error(`Drive chunk upload failed with HTTP ${res.status}: ${err}`);
   }
 
+  static async trashFile(fileId: string, accessToken: string): Promise<boolean> {
+    try {
+      const res = await fetch(`https://www.googleapis.com/drive/v3/files/${encodeURIComponent(fileId)}`, {
+        method: 'PATCH',
+        headers: {
+          Authorization: `Bearer ${accessToken}`,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({ trashed: true }),
+      });
+      return res.ok;
+    } catch {
+      return false;
+    }
+  }
+
   /**
    * Streams video from a source URL directly into Google Drive without buffering whole file in RAM
    */
@@ -297,18 +320,42 @@ export class GoogleDriveService {
     folderId: string,
     accessToken: string
   ): Promise<DriveUploadResult> {
-    // 1. Check if file already exists in target folder (Deduplication)
+    // 1. Check if file already exists in target folder (Deduplication + Audio Verification)
     const existingFileId = await this.checkFileExists(destinationFileName, folderId, accessToken);
     if (existingFileId) {
-      return {
-        fileId: existingFileId,
-        name: destinationFileName,
-        webViewLink: `https://drive.google.com/file/d/${existingFileId}/view`,
-      };
+      let existingLacksAudio = false;
+      try {
+        const existingTracks = await inspectMp4TracksFromUrl(
+          this.getMediaDownloadUrl(existingFileId),
+          this.getAuthHeaders(accessToken)
+        );
+        if (existingTracks.hasMoov && !existingTracks.hasAudioTrack) {
+          existingLacksAudio = true;
+        }
+      } catch {
+        // Unable to inspect existing file range -> preserve deduplication fallback
+      }
+      if (existingLacksAudio) {
+        await this.trashFile(existingFileId, accessToken);
+      } else {
+        return {
+          fileId: existingFileId,
+          name: destinationFileName,
+          webViewLink: `https://drive.google.com/file/d/${existingFileId}/view`,
+        };
+      }
     }
 
-    // 2. Validate upstream status, Content-Type, Content-Length/Range, and size limit
-    const { totalBytes } = await probeUpstreamVideoStream(sourceVideoUrl);
+    // 2. Validate upstream status, Content-Type, Content-Length/Range, size limit, and audio+video tracks
+    const [{ totalBytes }, trackInfo] = await Promise.all([
+      probeUpstreamVideoStream(sourceVideoUrl),
+      inspectMp4TracksFromUrl(sourceVideoUrl).catch(() => null),
+    ]);
+    if (trackInfo?.hasMoov && (!trackInfo.hasVideoTrack || !trackInfo.hasAudioTrack)) {
+      throw new Error(
+        `[MISSING_AUDIO_TRACK] Stream lacks verified audio+video tracks (video=${trackInfo.hasVideoTrack}, audio=${trackInfo.hasAudioTrack}). Refusing to archive silent video to Google Drive.`
+      );
+    }
 
     // 3. Initiate resumable session
     const sessionUri = await this.initiateResumableUpload(
@@ -389,6 +436,94 @@ export class GoogleDriveService {
 
     if (!finalResult) {
       throw new Error('Resumable stream finished but Drive did not return file metadata.');
+    }
+
+    return finalResult;
+  }
+
+  /**
+   * Downloads separate DASH video-only and audio-only streams purely in RAM, muxes them into one
+   * audio+video MP4 container (`track 1: vide`, `track 2: soun`), verifies tracks, and uploads in 5 MB chunks to Drive.
+   */
+  static async streamMuxedVideoAndAudioToDrive(
+    videoUrl: string,
+    audioUrl: string,
+    destinationFileName: string,
+    folderId: string,
+    accessToken: string
+  ): Promise<DriveUploadResult> {
+    const existingFileId = await this.checkFileExists(destinationFileName, folderId, accessToken);
+    if (existingFileId) {
+      let existingValidWithAudio = true;
+      try {
+        const existingTracks = await inspectMp4TracksFromUrl(
+          this.getMediaDownloadUrl(existingFileId),
+          this.getAuthHeaders(accessToken)
+        );
+        if (existingTracks.hasMoov && !existingTracks.hasAudioTrack) {
+          existingValidWithAudio = false;
+        }
+      } catch {}
+      if (!existingValidWithAudio) {
+        await this.trashFile(existingFileId, accessToken);
+      } else {
+        return {
+          fileId: existingFileId,
+          name: destinationFileName,
+          webViewLink: `https://drive.google.com/file/d/${existingFileId}/view`,
+        };
+      }
+    }
+
+    const [vProbe, aProbe] = await Promise.all([
+      probeUpstreamVideoStream(videoUrl),
+      probeUpstreamAudioStream(audioUrl),
+    ]);
+    const estimatedCombined = vProbe.totalBytes + aProbe.totalBytes;
+    if (estimatedCombined > MAX_RAM_MUX_BYTES) {
+      throw new Error(
+        `Combined DASH stream size (${estimatedCombined} bytes) exceeds safe in-RAM mux ceiling (${MAX_RAM_MUX_BYTES} bytes).`
+      );
+    }
+
+    const [vRes, aRes] = await Promise.all([
+      safeFetchWithValidatedRedirects(videoUrl, { signal: AbortSignal.timeout(25000) }),
+      safeFetchWithValidatedRedirects(audioUrl, { signal: AbortSignal.timeout(20000) }),
+    ]);
+
+    if (!vRes.ok) {
+      throw new Error(`Failed to fetch DASH video stream (HTTP ${vRes.status}) for ${redactMediaUrl(videoUrl)}`);
+    }
+    if (!aRes.ok) {
+      throw new Error(`Failed to fetch DASH audio stream (HTTP ${aRes.status}) for ${redactMediaUrl(audioUrl)}`);
+    }
+
+    const [vBytes, aBytes] = await Promise.all([
+      vRes.arrayBuffer().then((b) => new Uint8Array(b)),
+      aRes.arrayBuffer().then((b) => new Uint8Array(b)),
+    ]);
+
+    const muxedBytes = muxDashVideoAndAudioMp4(vBytes, aBytes);
+    const totalBytes = muxedBytes.byteLength;
+
+    const sessionUri = await this.initiateResumableUpload(
+      {
+        name: destinationFileName,
+        folderId,
+        sizeBytes: totalBytes,
+      },
+      accessToken
+    );
+
+    const CHUNK_SIZE = 5 * 1024 * 1024;
+    let finalResult: DriveUploadResult | null = null;
+    for (let offset = 0; offset < totalBytes; offset += CHUNK_SIZE) {
+      const slice = muxedBytes.subarray(offset, Math.min(offset + CHUNK_SIZE, totalBytes));
+      finalResult = await this.uploadStreamChunk(sessionUri, slice, offset, totalBytes);
+    }
+
+    if (!finalResult) {
+      throw new Error('Muxed upload finished but Drive did not return file metadata.');
     }
 
     return finalResult;

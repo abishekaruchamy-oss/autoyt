@@ -189,6 +189,19 @@ export function redactMediaUrl(rawUrl: string): string {
  * Allows null/absent Content-Type (e.g. authenticated Drive media stubs), while strictly
  * rejecting HTML/plain/JSON/XML error payloads.
  */
+export function isPermittedAudioContentType(contentType: string | null): boolean {
+  if (!contentType) return true;
+  const normalized = contentType.split(';')[0].trim().toLowerCase();
+  if (!normalized) return true;
+  return (
+    normalized.startsWith('audio/') ||
+    normalized === 'video/mp4' ||
+    normalized === 'application/mp4' ||
+    normalized === 'application/octet-stream' ||
+    normalized === 'binary/octet-stream'
+  );
+}
+
 export function isPermittedVideoContentType(contentType: string | null): boolean {
   if (!contentType) return true;
   const normalized = contentType.split(';')[0].trim().toLowerCase();
@@ -220,9 +233,12 @@ export function parseTotalBytesFromContentRange(contentRange: string | null): nu
 export async function probeUpstreamVideoStream(
   sourceVideoUrl: string,
   sourceHeaders?: Record<string, string>,
-  maxBytes: number = MAX_PERMITTED_MEDIA_BYTES
+  maxBytes: number = MAX_PERMITTED_MEDIA_BYTES,
+  options?: { allowAudioContentType?: boolean }
 ): Promise<ValidatedStreamMetadata> {
   const safeUrl = redactMediaUrl(sourceVideoUrl);
+  const checkType = (ct: string | null) =>
+    options?.allowAudioContentType ? isPermittedAudioContentType(ct) : isPermittedVideoContentType(ct);
 
   const headRes = await safeFetchWithValidatedRedirects(sourceVideoUrl, {
     method: 'HEAD',
@@ -248,9 +264,9 @@ export async function probeUpstreamVideoStream(
     }
 
     const contentType = rangeRes.headers.get('content-type');
-    if (!isPermittedVideoContentType(contentType)) {
+    if (!checkType(contentType)) {
       throw new Error(
-        `Invalid upstream media Content-Type "${contentType}" for ${safeUrl}. Expected video/mp4.`
+        `Invalid upstream media Content-Type "${contentType}" for ${safeUrl}.`
       );
     }
 
@@ -282,9 +298,9 @@ export async function probeUpstreamVideoStream(
   }
 
   const headContentType = headRes.headers.get('content-type');
-  if (!isPermittedVideoContentType(headContentType)) {
+  if (!checkType(headContentType)) {
     throw new Error(
-      `Invalid upstream media Content-Type "${headContentType}" for ${safeUrl}. Expected video/mp4.`
+      `Invalid upstream media Content-Type "${headContentType}" for ${safeUrl}. Expected ${options?.allowAudioContentType ? 'audio/mp4' : 'video/mp4'}.`
     );
   }
 
@@ -323,6 +339,16 @@ export async function probeUpstreamVideoStream(
     contentType: headContentType,
     status: headRes.status,
   };
+}
+
+export async function probeUpstreamAudioStream(
+  sourceAudioUrl: string,
+  sourceHeaders?: Record<string, string>,
+  maxBytes: number = MAX_PERMITTED_MEDIA_BYTES
+): Promise<ValidatedStreamMetadata> {
+  return probeUpstreamVideoStream(sourceAudioUrl, sourceHeaders, maxBytes, {
+    allowAudioContentType: true,
+  });
 }
 
 /**

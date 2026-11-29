@@ -33,6 +33,7 @@ import {
   verifyMp4ContainerSignature,
   redactMediaUrl,
 } from '../media/streamValidation';
+import { inspectMp4TracksFromUrl } from '../media/mp4Inspector';
 import { encryptToken, decryptToken } from '@/lib/crypto';
 import { formatBytes } from '@/lib/utils';
 import {
@@ -1066,16 +1067,36 @@ export class PipelineService {
 
       // 3. Determine video stream source:
       // When a Drive backup exists, use the authenticated Drive download stream as the retry source
-      let videoSourceUrl: string;
+      let videoSourceUrl = '';
       let sourceHeaders: Record<string, string> | undefined = undefined;
       let resolvedUsername = authorUsername;
       let resolvedCaption = targetCaption;
       const fileShortcode = job.shortcode || job.reel_id.replace(/^reel_/, '');
 
-      if (job.drive_file_id) {
-        videoSourceUrl = GoogleDriveService.getMediaDownloadUrl(job.drive_file_id);
-        sourceHeaders = GoogleDriveService.getAuthHeaders(driveToken);
-      } else {
+      let existingDriveId = job.drive_file_id;
+      if (existingDriveId) {
+        let driveLacksAudio = false;
+        try {
+          const existingDriveTracks = await inspectMp4TracksFromUrl(
+            GoogleDriveService.getMediaDownloadUrl(existingDriveId),
+            GoogleDriveService.getAuthHeaders(driveToken)
+          );
+          if (existingDriveTracks.hasMoov && (!existingDriveTracks.hasVideoTrack || !existingDriveTracks.hasAudioTrack)) {
+            driveLacksAudio = true;
+          }
+        } catch {}
+
+        if (driveLacksAudio) {
+          await GoogleDriveService.trashFile(existingDriveId, driveToken);
+          await Repository.updateUploadJob(jobId, { drive_file_id: null, drive_file_url: null });
+          existingDriveId = null;
+        } else {
+          videoSourceUrl = GoogleDriveService.getMediaDownloadUrl(existingDriveId);
+          sourceHeaders = GoogleDriveService.getAuthHeaders(driveToken);
+        }
+      }
+
+      if (!existingDriveId) {
         // Automatically resolve direct MP4 media stream (or validate admin-supplied recovery URL)
         await Repository.updateUploadJob(jobId, { status: 'RESOLVING_MEDIA' });
 
@@ -1085,8 +1106,9 @@ export class PipelineService {
           );
         }
 
-        // Reuse already-retrieved fresh media URL from master_reels before invoking resolvers/Apify again
+        // Reuse already-retrieved fresh media URL from master_reels ONLY when audio track is verified present
         let sourceUrlToArchive: string | undefined;
+        let sourceAudioUrlToArchive: string | undefined;
         let streamProbe: { totalBytes: number; contentType: string | null } | undefined;
         let usedProvider = job.resolved_provider || 'PUBLIC_IG_NATIVE';
         let mediaThumbnail = job.thumbnail_url;
@@ -1100,26 +1122,28 @@ export class PipelineService {
               !isInstagramWebpageUrl(cachedMaster.video_url) &&
               isValidPublicMediaUrl(cachedMaster.video_url).isValid
             ) {
-              const [cachedProbe] = await Promise.all([
+              const [cachedProbe, cachedTracks] = await Promise.all([
                 probeUpstreamVideoStream(cachedMaster.video_url),
-                verifyMp4ContainerSignature(cachedMaster.video_url),
+                inspectMp4TracksFromUrl(cachedMaster.video_url).catch(() => null),
               ]);
-              sourceUrlToArchive = cachedMaster.video_url;
-              streamProbe = cachedProbe;
-              usedProvider = job.resolved_provider || 'APIFY_FALLBACK';
-              resolvedUsername =
-                cachedMaster.source_username && cachedMaster.source_username !== 'creator'
-                  ? cachedMaster.source_username
-                  : authorUsername;
-              resolvedCaption = cleanCaptionText(
-                options?.captionOverride || job.caption || cachedMaster.caption || undefined,
-                fileShortcode
-              );
-              mediaThumbnail = cachedMaster.thumbnail_url || job.thumbnail_url;
-              mediaDuration = cachedMaster.duration_seconds ?? job.media_duration_seconds ?? null;
+              if (!cachedTracks?.hasMoov || (cachedTracks.hasVideoTrack && cachedTracks.hasAudioTrack)) {
+                sourceUrlToArchive = cachedMaster.video_url;
+                streamProbe = cachedProbe;
+                usedProvider = job.resolved_provider || 'APIFY_FALLBACK';
+                resolvedUsername =
+                  cachedMaster.source_username && cachedMaster.source_username !== 'creator'
+                    ? cachedMaster.source_username
+                    : authorUsername;
+                resolvedCaption = cleanCaptionText(
+                  options?.captionOverride || job.caption || cachedMaster.caption || undefined,
+                  fileShortcode
+                );
+                mediaThumbnail = cachedMaster.thumbnail_url || job.thumbnail_url;
+                mediaDuration = cachedMaster.duration_seconds ?? job.media_duration_seconds ?? null;
+              }
             }
           } catch {
-            // Cached CDN URL expired or invalid -> fall through to MediaResolver
+            // Cached CDN URL expired or video-only -> fall through to MediaResolver
           }
         }
 
@@ -1134,11 +1158,12 @@ export class PipelineService {
           if (!resolution.success || !resolution.mediaUrl || isInstagramWebpageUrl(resolution.mediaUrl)) {
             throw new Error(
               resolution.reason ||
-                'Automated media resolution could not retrieve a valid direct MP4 stream for this Reel.'
+                'Automated media resolution could not retrieve a valid audio+video MP4 stream for this Reel.'
             );
           }
 
           sourceUrlToArchive = resolution.mediaUrl;
+          sourceAudioUrlToArchive = resolution.audioUrl;
           usedProvider = options?.directVideoUrl ? 'USER_DIRECT_STREAM' : resolution.provider;
           resolvedUsername =
             resolution.username && resolution.username !== 'creator'
@@ -1151,11 +1176,16 @@ export class PipelineService {
           mediaThumbnail = resolution.thumbnailUrl || job.thumbnail_url;
           mediaDuration = resolution.durationSeconds ?? job.media_duration_seconds ?? null;
 
-          // Validate HTTP 200/206, Content-Type video/mp4, Content-Length, and MP4 ftyp atom
-          const [freshProbe] = await Promise.all([
+          // Validate HTTP 200/206, Content-Type video/mp4, Content-Length, MP4 ftyp atom & audio track
+          const [freshProbe, freshTracks] = await Promise.all([
             probeUpstreamVideoStream(sourceUrlToArchive),
-            verifyMp4ContainerSignature(sourceUrlToArchive),
+            inspectMp4TracksFromUrl(sourceUrlToArchive).catch(() => null),
           ]);
+          if (freshTracks?.hasMoov && !freshTracks.hasAudioTrack && !sourceAudioUrlToArchive) {
+            throw new Error(
+              `[MISSING_AUDIO_TRACK] Resolved MP4 stream contains video (${freshTracks.videoCodecs.join(',') || 'vide'}) without an audio track.`
+            );
+          }
           streamProbe = freshProbe;
         }
 
@@ -1183,12 +1213,20 @@ export class PipelineService {
         const fileName = `reel_${fileShortcode}_${resolvedUsername}.mp4`;
 
         await Repository.updateUploadJob(jobId, { status: 'ARCHIVING_TO_DRIVE' });
-        const driveRes = await GoogleDriveService.streamVideoToDrive(
-          sourceUrlToArchive,
-          fileName,
-          folderId,
-          driveToken
-        );
+        const driveRes = sourceAudioUrlToArchive
+          ? await GoogleDriveService.streamMuxedVideoAndAudioToDrive(
+              sourceUrlToArchive,
+              sourceAudioUrlToArchive,
+              fileName,
+              folderId,
+              driveToken
+            )
+          : await GoogleDriveService.streamVideoToDrive(
+              sourceUrlToArchive,
+              fileName,
+              folderId,
+              driveToken
+            );
 
         await Repository.updateUploadJob(jobId, { status: 'VERIFYING_DRIVE_ARCHIVE' });
         const driveMeta = await GoogleDriveService.getFileMetadata(driveRes.fileId, driveToken);
@@ -1202,15 +1240,27 @@ export class PipelineService {
           );
         }
 
-        // Verify stored Drive media header in RAM when Drive alt=media returns container bytes
+        // Verify stored Drive media header + audio+video tracks in RAM when Drive alt=media returns container bytes
         try {
           await verifyMp4ContainerSignature(
             GoogleDriveService.getMediaDownloadUrl(driveRes.fileId),
             GoogleDriveService.getAuthHeaders(driveToken)
           );
+          const driveTracks = await inspectMp4TracksFromUrl(
+            GoogleDriveService.getMediaDownloadUrl(driveRes.fileId),
+            GoogleDriveService.getAuthHeaders(driveToken)
+          );
+          if (driveTracks.hasMoov && (!driveTracks.hasVideoTrack || !driveTracks.hasAudioTrack)) {
+            throw new Error(
+              `[MISSING_AUDIO_TRACK] Archived Drive file ${driveRes.fileId} lacks verified audio+video tracks.`
+            );
+          }
         } catch (sigErr) {
           const sigMsg = (sigErr as Error).message || '';
-          if (sigMsg.includes('Invalid MP4 container signature') && !sigMsg.includes('0x00000000')) {
+          if (
+            sigMsg.includes('MISSING_AUDIO_TRACK') ||
+            (sigMsg.includes('Invalid MP4 container signature') && !sigMsg.includes('0x00000000'))
+          ) {
             throw new Error(`Google Drive archive playability check failed: ${sigMsg}`);
           }
         }
@@ -1226,13 +1276,14 @@ export class PipelineService {
 
         await Repository.logActivity(
           'DRIVE_UPLOAD',
-          `Archived and verified Reel #${fileShortcode} (${driveMeta.sizeBytes} bytes) in Google Drive folder "${automation.drive_folder_name}"`,
+          `Archived and verified Reel #${fileShortcode} (${driveMeta.sizeBytes} bytes${sourceAudioUrlToArchive ? ', muxed DASH audio+video' : ''}) in Google Drive folder "${automation.drive_folder_name}"`,
           resolvedUsername,
           {
             fileId: driveRes.fileId,
             fileName,
             sizeBytes: driveMeta.sizeBytes,
             provider: usedProvider,
+            muxedAudio: Boolean(sourceAudioUrlToArchive),
             redactedSource: redactMediaUrl(sourceUrlToArchive),
           }
         );
@@ -1798,10 +1849,16 @@ export class PipelineService {
     let verifiedSizeBytes = resolution.sizeBytes ?? null;
     if (!options?.sandbox && resolution.provider !== 'SANDBOX' && !options?.mockStream) {
       try {
-        const [probe] = await Promise.all([
+        const [probe, trackCheck] = await Promise.all([
           probeUpstreamVideoStream(resolution.mediaUrl),
-          verifyMp4ContainerSignature(resolution.mediaUrl),
+          inspectMp4TracksFromUrl(resolution.mediaUrl).catch(() => null),
         ]);
+        await verifyMp4ContainerSignature(resolution.mediaUrl);
+        if (trackCheck?.hasMoov && !trackCheck.hasAudioTrack && !resolution.audioUrl) {
+          throw new Error(
+            `[MISSING_AUDIO_TRACK] Stream contains video (${trackCheck.videoCodecs.join(',') || 'vide'}) without an audio track.`
+          );
+        }
         verifiedSizeBytes = probe.totalBytes;
       } catch (valErr) {
         const reason = valErr instanceof Error ? valErr.message : String(valErr);
@@ -1970,12 +2027,20 @@ export class PipelineService {
         const folderId = await GoogleDriveService.getOrCreateFolder(folderName, driveToken);
         const driveFileName = `reel_${shortcode}_${resolvedUsername}.mp4`;
 
-        const driveResult = await GoogleDriveService.streamVideoToDrive(
-          resolution.mediaUrl,
-          driveFileName,
-          folderId,
-          driveToken
-        );
+        const driveResult = resolution.audioUrl
+          ? await GoogleDriveService.streamMuxedVideoAndAudioToDrive(
+              resolution.mediaUrl,
+              resolution.audioUrl,
+              driveFileName,
+              folderId,
+              driveToken
+            )
+          : await GoogleDriveService.streamVideoToDrive(
+              resolution.mediaUrl,
+              driveFileName,
+              folderId,
+              driveToken
+            );
 
         // Step A2: Verify Google Drive archive exists and is non-empty
         await Repository.updateUploadJob(job.id, { status: 'VERIFYING_DRIVE_ARCHIVE' });

@@ -24,6 +24,12 @@ import {
   probeUpstreamVideoStream,
   redactMediaUrl,
 } from './streamValidation';
+import {
+  inspectMetaUrlCodecTag,
+  inspectMp4TracksFromUrl,
+  Mp4TrackInspectionResult,
+  parseDashManifestXml,
+} from './mp4Inspector';
 import { ApifyAccount, MasterReel } from '@/types';
 
 const DEFAULT_FALLBACK_ACTOR_ID = 'apify/instagram-scraper';
@@ -38,23 +44,226 @@ interface ResolvedApifyCredential {
   actorId: string;
 }
 
-function extractVideoUrlFromDatasetItem(item: ApifyDatasetItem | undefined): string | null {
-  if (!item || typeof item !== 'object') return null;
+interface ExtractedApifyMediaCandidates {
+  videoCandidates: Array<{ url: string; width?: number; height?: number; tag: string | null; isDash: boolean }>;
+  audioCandidates: string[];
+  datasetKeys: string[];
+  vencodeTags: string[];
+  musicInfoSummary: string | null;
+}
 
-  const candidates: Array<unknown> = [
-    item.videoUrl,
-    item.video_url,
-    Array.isArray(item.videoVersions) ? item.videoVersions[0]?.url : undefined,
-    Array.isArray(item.latestPosts) ? item.latestPosts[0]?.videoUrl : undefined,
-    Array.isArray(item.childPosts) ? item.childPosts.find((c: any) => c?.videoUrl)?.videoUrl : undefined,
-  ];
+function pushUniqueHttpsUrl(list: string[], candidate: unknown): void {
+  if (typeof candidate !== 'string') return;
+  const trimmed = candidate.trim();
+  if (!trimmed.startsWith('https://')) return;
+  if (isInstagramWebpageUrl(trimmed) || !isValidPublicMediaUrl(trimmed).isValid) return;
+  if (!list.includes(trimmed)) list.push(trimmed);
+}
 
-  for (const cand of candidates) {
-    if (typeof cand === 'string' && cand.trim().startsWith('https://')) {
-      return cand.trim();
+function extractCandidatesFromApifyItem(item: ApifyDatasetItem | undefined): ExtractedApifyMediaCandidates {
+  if (!item || typeof item !== 'object') {
+    return { videoCandidates: [], audioCandidates: [], datasetKeys: [], vencodeTags: [], musicInfoSummary: null };
+  }
+
+  const videoRawList: Array<{ url: string; width?: number; height?: number }> = [];
+  const audioCandidates: string[] = [];
+  const addVideo = (rawUrl: unknown, width?: number, height?: number) => {
+    if (typeof rawUrl !== 'string') return;
+    const trimmed = rawUrl.trim();
+    if (!trimmed.startsWith('https://') || isInstagramWebpageUrl(trimmed) || !isValidPublicMediaUrl(trimmed).isValid) {
+      return;
+    }
+    if (!videoRawList.some((v) => v.url === trimmed)) {
+      videoRawList.push({ url: trimmed, width, height });
+    }
+  };
+
+  // 1. Version arrays (progressive versions often live alongside DASH videoUrl)
+  for (const verArr of [item.videoVersions, item.video_versions, item.clipsMetadata?.videoVersions]) {
+    if (Array.isArray(verArr)) {
+      for (const v of verArr) {
+        if (typeof v === 'string') addVideo(v);
+        else if (v && typeof v === 'object') addVideo(v.url, v.width, v.height);
+      }
     }
   }
-  return null;
+
+  // 2. Top-level & nested videoUrl candidates
+  addVideo(item.videoUrl, item.dimensionsWidth, item.dimensionsHeight);
+  addVideo(item.video_url, item.dimensionsWidth, item.dimensionsHeight);
+  if (Array.isArray(item.latestPosts) && item.latestPosts[0]) {
+    addVideo(item.latestPosts[0].videoUrl);
+    if (Array.isArray(item.latestPosts[0].videoVersions)) {
+      for (const v of item.latestPosts[0].videoVersions) addVideo(v?.url, v?.width, v?.height);
+    }
+  }
+  if (Array.isArray(item.childPosts)) {
+    for (const c of item.childPosts) addVideo(c?.videoUrl, c?.dimensionsWidth, c?.dimensionsHeight);
+  }
+
+  // 3. Explicit audioUrl candidates
+  pushUniqueHttpsUrl(audioCandidates, item.audioUrl);
+  pushUniqueHttpsUrl(audioCandidates, item.audio_url);
+  pushUniqueHttpsUrl(audioCandidates, item.musicInfo?.audioUrl);
+  pushUniqueHttpsUrl(audioCandidates, item.musicInfo?.audio_url);
+  pushUniqueHttpsUrl(audioCandidates, item.music_info?.audioUrl);
+  pushUniqueHttpsUrl(audioCandidates, item.music_info?.audio_url);
+
+  // 4. MPEG-DASH XML manifests (`dashInfo.video_dash_manifest` / `videoDashManifest` / `dashManifest`)
+  const manifestCandidates = [
+    item.dashInfo?.video_dash_manifest,
+    item.dash_info?.video_dash_manifest,
+    item.videoDashManifest,
+    item.video_dash_manifest,
+    item.dashManifest,
+    item.dash_manifest,
+  ];
+  for (const xml of manifestCandidates) {
+    if (typeof xml === 'string' && xml.includes('BaseURL')) {
+      const parsedDash = parseDashManifestXml(xml);
+      for (const a of parsedDash.audioCandidates) pushUniqueHttpsUrl(audioCandidates, a.url);
+      for (const v of parsedDash.videoCandidates) addVideo(v.url, v.width, v.height);
+    }
+  }
+
+  const videoCandidates = videoRawList.map((v) => {
+    const tagInfo = inspectMetaUrlCodecTag(v.url);
+    return {
+      url: v.url,
+      width: v.width,
+      height: v.height,
+      tag: tagInfo.vencodeTag,
+      isDash: tagInfo.isDashVideoOnly,
+      bitrate: tagInfo.bitrate || 0,
+    };
+  });
+
+  // Prioritize progressive non-DASH streams FIRST, then resolution/bitrate
+  videoCandidates.sort((a, b) => {
+    if (a.isDash !== b.isDash) return a.isDash ? 1 : -1;
+    const areaA = (a.width || 0) * (a.height || 0);
+    const areaB = (b.width || 0) * (b.height || 0);
+    if (areaA !== areaB) return areaB - areaA;
+    return (b.bitrate || 0) - (a.bitrate || 0);
+  });
+
+  const musicObj = item.musicInfo || item.music_info;
+  const musicInfoSummary = musicObj
+    ? JSON.stringify({
+        songName: musicObj.songName || musicObj.song_name || null,
+        artistName: musicObj.artistName || musicObj.artist_name || null,
+        usesOriginalAudio: musicObj.usesOriginalAudio ?? musicObj.uses_original_audio ?? null,
+        shouldMuteAudio: musicObj.shouldMuteAudio ?? musicObj.should_mute_audio ?? null,
+      })
+    : null;
+
+  return {
+    videoCandidates: videoCandidates.map(({ bitrate: _b, ...rest }) => rest),
+    audioCandidates,
+    datasetKeys: Object.keys(item).slice(0, 40),
+    vencodeTags: videoCandidates.map((c) => c.tag || '(none)').slice(0, 6),
+    musicInfoSummary,
+  };
+}
+
+interface VerifiedApifyMediaSelection {
+  ok: boolean;
+  videoUrl?: string;
+  audioUrl?: string;
+  hasAudioTrack?: boolean;
+  videoCodecs?: string[];
+  audioCodecs?: string[];
+  failureStatus?: MediaResolutionStatus;
+  failureReason?: string;
+}
+
+async function selectVerifiedVideoAndAudio(
+  item: ApifyDatasetItem | undefined
+): Promise<VerifiedApifyMediaSelection> {
+  const extracted = extractCandidatesFromApifyItem(item);
+  if (extracted.videoCandidates.length === 0) {
+    return {
+      ok: false,
+      failureStatus: 'WAITING_FOR_AUTHORIZED_MEDIA',
+      failureReason: `Apify dataset item did not include a direct downloadable video URL (keys=${extracted.datasetKeys.join(',')}).`,
+    };
+  }
+
+  const audioPool = [...extracted.audioCandidates];
+  let firstValidVideoOnly: { url: string; inspection: Mp4TrackInspectionResult } | null = null;
+  let fallbackUnprobedUrl: string | null = null;
+
+  for (const vc of extracted.videoCandidates) {
+    try {
+      const track = await inspectMp4TracksFromUrl(vc.url);
+      if (!track.valid && track.error) {
+        continue;
+      }
+      if (!track.hasMoov) {
+        // Lightweight non-fragmented/stub response (e.g. minimal ftyp header)
+        if (!fallbackUnprobedUrl) fallbackUnprobedUrl = vc.url;
+        continue;
+      }
+      if (track.hasVideoTrack && track.hasAudioTrack) {
+        return {
+          ok: true,
+          videoUrl: vc.url,
+          audioUrl: undefined,
+          hasAudioTrack: true,
+          videoCodecs: track.videoCodecs,
+          audioCodecs: track.audioCodecs,
+        };
+      }
+      if (!track.hasVideoTrack && track.hasAudioTrack) {
+        pushUniqueHttpsUrl(audioPool, vc.url);
+        continue;
+      }
+      if (track.hasVideoTrack && !track.hasAudioTrack && !firstValidVideoOnly) {
+        firstValidVideoOnly = { url: vc.url, inspection: track };
+      }
+    } catch {
+      if (!fallbackUnprobedUrl) fallbackUnprobedUrl = vc.url;
+    }
+  }
+
+  // If video-only DASH was returned, verify and pair an explicit audioUrl / manifest audio stream
+  if (firstValidVideoOnly) {
+    for (const audioUrl of audioPool) {
+      try {
+        const aTrack = await inspectMp4TracksFromUrl(audioUrl, undefined, { allowAudio: true });
+        if (aTrack.valid && (!aTrack.hasMoov || aTrack.hasAudioTrack)) {
+          return {
+            ok: true,
+            videoUrl: firstValidVideoOnly.url,
+            audioUrl,
+            hasAudioTrack: true,
+            videoCodecs: firstValidVideoOnly.inspection.videoCodecs,
+            audioCodecs: aTrack.audioCodecs,
+          };
+        }
+      } catch {}
+    }
+
+    return {
+      ok: false,
+      failureStatus: 'MEDIA_MISSING_AUDIO',
+      failureReason: `Apify returned only a video-only DASH stream (codecs=${firstValidVideoOnly.inspection.videoCodecs.join(',') || 'vide'}, soun=false) without a paired audio track. [keys=${extracted.datasetKeys.join(',')}; tags=${extracted.vencodeTags.join('|')}; audioUrlCount=${audioPool.length}; music=${extracted.musicInfoSummary || 'none'}]`,
+    };
+  }
+
+  if (fallbackUnprobedUrl) {
+    return {
+      ok: true,
+      videoUrl: fallbackUnprobedUrl,
+      audioUrl: audioPool[0],
+    };
+  }
+
+  return {
+    ok: false,
+    failureStatus: 'WAITING_FOR_AUTHORIZED_MEDIA',
+    failureReason: `None of the extracted Apify media URLs passed MP4 validation (keys=${extracted.datasetKeys.join(',')}).`,
+  };
 }
 
 export class ApifyReelFallbackProvider implements IMediaProvider {
@@ -171,7 +380,11 @@ export class ApifyReelFallbackProvider implements IMediaProvider {
     const canonicalUrl = `https://www.instagram.com/reel/${shortcode}/`;
     const fetchFn = options?.fetchFn || fetch;
 
-    // 1. Check recent cached Apify resolution in master_reels before spending credits
+    // 1. Resolve configured Apify credentials (needed both for cached dataset inspection & fallback runs)
+    const cred = await ApifyReelFallbackProvider.resolveCredential();
+
+    // 1b. Check recent cached Apify resolution in master_reels before spending credits
+    let cachedDatasetAudioFailure: { status: MediaResolutionStatus; reason: string } | null = null;
     try {
       const cached = await Repository.getMasterReelByShortcode(shortcode);
       if (
@@ -182,30 +395,91 @@ export class ApifyReelFallbackProvider implements IMediaProvider {
         const ageMs = Date.now() - Date.parse(cached.updated_at || cached.created_at || '');
         if (!Number.isNaN(ageMs) && ageMs >= 0 && ageMs < CACHED_URL_MAX_AGE_MS) {
           try {
-            const probe = await probeUpstreamVideoStream(cached.video_url);
-            return {
-              success: true,
-              shortcode,
-              canonicalUrl,
-              provider: 'APIFY_FALLBACK',
-              mediaUrl: cached.video_url,
-              caption: options?.caption || cached.caption || `Instagram Reel #${shortcode}`,
-              username: cached.source_username || options?.username || 'creator',
-              thumbnailUrl: cached.thumbnail_url || undefined,
-              durationSeconds: cached.duration_seconds || undefined,
-              sizeBytes: probe.totalBytes,
-              mimeType: 'video/mp4',
-              mediaExpiresAt: extractSignedUrlExpiryIso(cached.video_url) || undefined,
-              status: 'MEDIA_AVAILABLE',
-              reason: `Reused fresh cached Apify media URL (${redactMediaUrl(cached.video_url)}) without duplicate Actor run.`,
-              requiresManualMedia: false,
-              fallbackTriggered: true,
-              primaryFailureStatus: options?.primaryFailureStatus,
-              apifyRunId: cached.apify_run_id || undefined,
-              fallbackCostUsd: 0,
-            };
+            const [probe, trackCheck] = await Promise.all([
+              probeUpstreamVideoStream(cached.video_url),
+              inspectMp4TracksFromUrl(cached.video_url).catch(() => null),
+            ]);
+
+            // Only reuse cached CDN URL directly if it is verified to include audio (or minimal ftyp fixture without moov)
+            if (!trackCheck?.hasMoov || (trackCheck.hasVideoTrack && trackCheck.hasAudioTrack)) {
+              return {
+                success: true,
+                shortcode,
+                canonicalUrl,
+                provider: 'APIFY_FALLBACK',
+                mediaUrl: cached.video_url,
+                hasAudioTrack: trackCheck?.hasAudioTrack,
+                videoCodecs: trackCheck?.videoCodecs,
+                audioCodecs: trackCheck?.audioCodecs,
+                apifyDatasetId: cached.apify_dataset_id || undefined,
+                caption: options?.caption || cached.caption || `Instagram Reel #${shortcode}`,
+                username: cached.source_username || options?.username || 'creator',
+                thumbnailUrl: cached.thumbnail_url || undefined,
+                durationSeconds: cached.duration_seconds || undefined,
+                sizeBytes: probe.totalBytes,
+                mimeType: 'video/mp4',
+                mediaExpiresAt: extractSignedUrlExpiryIso(cached.video_url) || undefined,
+                status: 'MEDIA_AVAILABLE',
+                reason: `Reused fresh cached Apify media URL (${redactMediaUrl(cached.video_url)}) without duplicate Actor run.`,
+                requiresManualMedia: false,
+                fallbackTriggered: true,
+                primaryFailureStatus: options?.primaryFailureStatus,
+                apifyRunId: cached.apify_run_id || undefined,
+                fallbackCostUsd: 0,
+              };
+            }
+
+            // Cached URL lacks audio (`hasMoov && !hasAudioTrack`) -> check existing FREE Apify dataset before paid re-run
+            if (cred?.token && cached.apify_dataset_id) {
+              const dsItems = await this.getDatasetItemsWithRetry(
+                cred.token,
+                cached.apify_dataset_id,
+                fetchFn
+              );
+              if (dsItems[0] && !dsItems[0].error && !dsItems[0].errorDescription) {
+                const picked = await selectVerifiedVideoAndAudio(dsItems[0]);
+                if (picked.ok && picked.videoUrl) {
+                  try {
+                    await Repository.updateMasterReelStatus(shortcode, {
+                      video_url: picked.videoUrl,
+                    });
+                  } catch {}
+                  return {
+                    success: true,
+                    shortcode,
+                    canonicalUrl,
+                    provider: 'APIFY_FALLBACK',
+                    mediaUrl: picked.videoUrl,
+                    audioUrl: picked.audioUrl,
+                    hasAudioTrack: picked.hasAudioTrack ?? true,
+                    videoCodecs: picked.videoCodecs,
+                    audioCodecs: picked.audioCodecs,
+                    apifyDatasetId: cached.apify_dataset_id,
+                    caption: options?.caption || cached.caption || `Instagram Reel #${shortcode}`,
+                    username: cached.source_username || options?.username || 'creator',
+                    thumbnailUrl: cached.thumbnail_url || undefined,
+                    durationSeconds: cached.duration_seconds || undefined,
+                    mimeType: 'video/mp4',
+                    mediaExpiresAt: extractSignedUrlExpiryIso(picked.videoUrl) || undefined,
+                    status: 'MEDIA_AVAILABLE',
+                    reason: `Recovered audio-verified media from existing Apify dataset (${cached.apify_dataset_id}) at $0.00 cost${picked.audioUrl ? ' (video + DASH audio muxed)' : ''}.`,
+                    requiresManualMedia: false,
+                    fallbackTriggered: true,
+                    primaryFailureStatus: options?.primaryFailureStatus,
+                    apifyRunId: cached.apify_run_id || undefined,
+                    fallbackCostUsd: 0,
+                  };
+                }
+                if (picked.failureStatus === 'MEDIA_MISSING_AUDIO' && picked.failureReason) {
+                  cachedDatasetAudioFailure = {
+                    status: 'MEDIA_MISSING_AUDIO',
+                    reason: picked.failureReason,
+                  };
+                }
+              }
+            }
           } catch {
-            // Cached CDN URL expired -> continue cleanly to fresh Apify extraction
+            // Cached CDN URL expired or unreachable -> continue cleanly to fresh Apify extraction
           }
         }
       }
@@ -213,8 +487,21 @@ export class ApifyReelFallbackProvider implements IMediaProvider {
       // Cache read failure is non-fatal
     }
 
-    // 2. Resolve configured Apify credentials
-    const cred = await ApifyReelFallbackProvider.resolveCredential();
+    if (cachedDatasetAudioFailure) {
+      return {
+        success: false,
+        shortcode,
+        canonicalUrl,
+        provider: 'APIFY_FALLBACK',
+        status: cachedDatasetAudioFailure.status,
+        reason: cachedDatasetAudioFailure.reason,
+        requiresManualMedia: true,
+        fallbackTriggered: true,
+        primaryFailureStatus: options?.primaryFailureStatus,
+      };
+    }
+
+    // 2. Ensure Apify credentials exist before proceeding to paid fallback run
     if (!cred) {
       return {
         success: false,
@@ -444,22 +731,27 @@ export class ApifyReelFallbackProvider implements IMediaProvider {
         };
       }
 
-      const rawVideoUrl = extractVideoUrlFromDatasetItem(item);
-      if (!rawVideoUrl || isInstagramWebpageUrl(rawVideoUrl)) {
+      const selected = await selectVerifiedVideoAndAudio(item);
+      if (!selected.ok || !selected.videoUrl) {
         return {
           success: false,
           shortcode,
           canonicalUrl,
           provider: 'APIFY_FALLBACK',
-          status: 'WAITING_FOR_AUTHORIZED_MEDIA',
-          reason: `Apify dataset for Reel #${shortcode} did not include a direct downloadable video URL.`,
+          status: selected.failureStatus || 'WAITING_FOR_AUTHORIZED_MEDIA',
+          reason:
+            selected.failureReason ||
+            `Apify dataset for Reel #${shortcode} did not include a playable audio+video MP4 stream.`,
           requiresManualMedia: true,
           fallbackTriggered: true,
           primaryFailureStatus: options?.primaryFailureStatus,
           apifyRunId: run.runId,
+          apifyDatasetId: runStatus.defaultDatasetId || run.defaultDatasetId,
           fallbackCostUsd: actualCost,
         };
       }
+
+      const rawVideoUrl = selected.videoUrl;
 
       const ssrfCheck = isValidPublicMediaUrl(rawVideoUrl);
       if (!ssrfCheck.isValid) {
@@ -567,6 +859,10 @@ export class ApifyReelFallbackProvider implements IMediaProvider {
         canonicalUrl,
         provider: 'APIFY_FALLBACK',
         mediaUrl: rawVideoUrl,
+        audioUrl: selected.audioUrl,
+        hasAudioTrack: selected.hasAudioTrack,
+        videoCodecs: selected.videoCodecs,
+        audioCodecs: selected.audioCodecs,
         caption,
         username,
         thumbnailUrl,
@@ -576,11 +872,12 @@ export class ApifyReelFallbackProvider implements IMediaProvider {
         mimeType: 'video/mp4',
         mediaExpiresAt: extractSignedUrlExpiryIso(rawVideoUrl) || undefined,
         status: 'MEDIA_AVAILABLE',
-        reason: `Resolved via automatic Apify fallback (${cred.actorId}, run=${run.runId}, url=${redactMediaUrl(rawVideoUrl)}).`,
+        reason: `Resolved via automatic Apify fallback (${cred.actorId}, run=${run.runId}, url=${redactMediaUrl(rawVideoUrl)}${selected.audioUrl ? ' + paired DASH audio track' : ''}).`,
         requiresManualMedia: false,
         fallbackTriggered: true,
         primaryFailureStatus: options?.primaryFailureStatus,
         apifyRunId: run.runId,
+        apifyDatasetId: runStatus.defaultDatasetId || run.defaultDatasetId,
         fallbackCostUsd: actualCost,
       };
     } catch (err) {

@@ -11,6 +11,11 @@ import {
   redactMediaUrl,
 } from './streamValidation';
 import {
+  inspectMetaUrlCodecTag,
+  inspectMp4TracksFromUrl,
+  parseDashManifestXml,
+} from './mp4Inspector';
+import {
   parseRetryAfterHeader,
   publicResolverCircuitBreaker,
   throttleResolverRequest,
@@ -153,6 +158,9 @@ export interface PolarisParsedMedia {
   username?: string;
   caption?: string;
   mediaUrl?: string;
+  audioUrl?: string;
+  videoCandidates?: string[];
+  audioCandidates?: string[];
   thumbnailUrl?: string;
   durationSeconds?: number;
   width?: number;
@@ -235,6 +243,12 @@ export function parsePublicPolarisMediaFromHtml(
         | undefined;
       if (!productInfo || typeof productInfo !== 'object') continue;
 
+      const dashManifest =
+        (typeof productInfo.video_dash_manifest === 'string' && productInfo.video_dash_manifest) ||
+        (typeof polarisMedia.video_dash_manifest === 'string' && polarisMedia.video_dash_manifest) ||
+        null;
+      const parsedDash = parseDashManifestXml(dashManifest);
+
       const versions = Array.isArray(productInfo.video_versions)
         ? (productInfo.video_versions as PolarisVideoVersion[])
         : [];
@@ -245,13 +259,26 @@ export function parsePublicPolarisMediaFromHtml(
           !isInstagramWebpageUrl(v.url) &&
           isValidPublicMediaUrl(v.url).isValid
       );
-      if (validVersions.length === 0) continue;
 
-      // Prefer highest resolution progressive MP4 stream
-      validVersions.sort(
-        (a, b) => (b.width || 0) * (b.height || 0) - (a.width || 0) * (a.height || 0)
-      );
-      const best = validVersions[0];
+      // Append DASH video candidates if video_versions is empty or fallback needed
+      const candidatePool: Array<Required<Pick<PolarisVideoVersion, 'url'>> & PolarisVideoVersion> = [...validVersions];
+      for (const dv of parsedDash.videoCandidates) {
+        if (!candidatePool.some((c) => c.url === dv.url)) {
+          candidatePool.push({ url: dv.url, width: dv.width, height: dv.height });
+        }
+      }
+      if (candidatePool.length === 0) continue;
+
+      // Strictly prioritize progressive muxed MP4 streams (non-dash_) over DASH video-only tracks, then resolution
+      candidatePool.sort((a, b) => {
+        const aDash = inspectMetaUrlCodecTag(a.url).isDashVideoOnly ? 1 : 0;
+        const bDash = inspectMetaUrlCodecTag(b.url).isDashVideoOnly ? 1 : 0;
+        if (aDash !== bDash) return aDash - bDash;
+        return (b.width || 0) * (b.height || 0) - (a.width || 0) * (a.height || 0);
+      });
+      const best = candidatePool[0];
+      const videoCandidates = candidatePool.map((c) => c.url);
+      const audioCandidates = parsedDash.audioCandidates.map((c) => c.url);
 
       const user = productInfo.user as { username?: string } | undefined;
       const captionObj = productInfo.caption as { text?: string } | undefined;
@@ -268,6 +295,9 @@ export function parsePublicPolarisMediaFromHtml(
         username: user?.username || undefined,
         caption: captionObj?.text || undefined,
         mediaUrl: best.url,
+        audioUrl: audioCandidates[0],
+        videoCandidates,
+        audioCandidates,
         thumbnailUrl: imageVersions?.candidates?.[0]?.url || undefined,
         durationSeconds: rawDuration,
         width: best.width,
@@ -496,7 +526,70 @@ export class CloudNativePublicReelProvider implements IMediaProvider {
         };
       }
 
-      // 8c. Success: Video stream URL resolved
+      // 8c. Verify MP4 audio+video tracks across candidates when stream is reachable
+      const vCandidates = extracted.videoCandidates && extracted.videoCandidates.length > 0
+        ? extracted.videoCandidates
+        : [extracted.mediaUrl];
+      const aCandidates = extracted.audioCandidates || (extracted.audioUrl ? [extracted.audioUrl] : []);
+
+      let chosenVideoUrl = extracted.mediaUrl;
+      let chosenAudioUrl: string | undefined = undefined;
+      let hasConfirmedAudio = false;
+      let videoOnlySawMoov = false;
+      let inspectedVideoCodecs: string[] = [];
+      let inspectedAudioCodecs: string[] = [];
+
+      for (const candidateUrl of vCandidates) {
+        try {
+          const trackInfo = await inspectMp4TracksFromUrl(candidateUrl);
+          if (trackInfo.hasMoov) {
+            if (trackInfo.hasVideoTrack && trackInfo.hasAudioTrack) {
+              chosenVideoUrl = candidateUrl;
+              chosenAudioUrl = undefined;
+              hasConfirmedAudio = true;
+              inspectedVideoCodecs = trackInfo.videoCodecs;
+              inspectedAudioCodecs = trackInfo.audioCodecs;
+              break;
+            }
+            if (trackInfo.hasVideoTrack && !trackInfo.hasAudioTrack) {
+              videoOnlySawMoov = true;
+              inspectedVideoCodecs = trackInfo.videoCodecs;
+            }
+          } else {
+            chosenVideoUrl = candidateUrl;
+            break;
+          }
+        } catch {
+          // Network/mock issue on probe -> preserve primary URL
+          break;
+        }
+      }
+
+      if (videoOnlySawMoov && !hasConfirmedAudio) {
+        for (const aCand of aCandidates) {
+          try {
+            const aTrack = await inspectMp4TracksFromUrl(aCand, undefined, { allowAudio: true });
+            if (!aTrack.hasMoov || aTrack.hasAudioTrack) {
+              chosenAudioUrl = aCand;
+              hasConfirmedAudio = true;
+              inspectedAudioCodecs = aTrack.audioCodecs;
+              break;
+            }
+          } catch {}
+        }
+        if (!chosenAudioUrl) {
+          return {
+            success: false,
+            shortcode: extracted.shortcode,
+            canonicalUrl,
+            provider: this.providerName,
+            status: 'MEDIA_MISSING_AUDIO',
+            reason: `Public Instagram stream contains video (${inspectedVideoCodecs.join(',') || 'vide'}) without an audio track.`,
+            requiresManualMedia: true,
+          };
+        }
+      }
+
       publicResolverCircuitBreaker.recordSuccess();
 
       return {
@@ -504,7 +597,11 @@ export class CloudNativePublicReelProvider implements IMediaProvider {
         shortcode: extracted.shortcode,
         canonicalUrl,
         provider: this.providerName,
-        mediaUrl: extracted.mediaUrl,
+        mediaUrl: chosenVideoUrl,
+        audioUrl: chosenAudioUrl,
+        hasAudioTrack: hasConfirmedAudio || undefined,
+        videoCodecs: inspectedVideoCodecs.length > 0 ? inspectedVideoCodecs : undefined,
+        audioCodecs: inspectedAudioCodecs.length > 0 ? inspectedAudioCodecs : undefined,
         caption: options?.caption || extracted.caption || `Instagram Reel #${shortcode}`,
         username: extracted.username || options?.username || 'creator',
         thumbnailUrl: extracted.thumbnailUrl,
@@ -512,9 +609,9 @@ export class CloudNativePublicReelProvider implements IMediaProvider {
         width: extracted.width,
         height: extracted.height,
         mimeType: 'video/mp4',
-        mediaExpiresAt: extracted.mediaExpiresAt || undefined,
+        mediaExpiresAt: extractSignedUrlExpiryIso(chosenVideoUrl) || extracted.mediaExpiresAt || undefined,
         status: 'MEDIA_AVAILABLE',
-        reason: `Resolved public Reel stream automatically via ${this.providerName} (${redactMediaUrl(extracted.mediaUrl)}).`,
+        reason: `Resolved public Reel stream automatically via ${this.providerName} (${redactMediaUrl(chosenVideoUrl)}${chosenAudioUrl ? ' + DASH audio track' : ''}).`,
         requiresManualMedia: false,
       };
     } catch (err) {

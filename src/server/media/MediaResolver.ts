@@ -23,6 +23,7 @@ import {
   verifyMp4ContainerSignature,
   isPermittedVideoContentType,
 } from './streamValidation';
+import { inspectMp4TracksFromUrl } from './mp4Inspector';
 
 export { isValidPublicMediaUrl };
 import type { MediaResolutionStatus, MediaAcquisitionProviderChoice } from '@/types';
@@ -45,6 +46,11 @@ export interface MediaResolutionResult {
     | 'PUBLIC_PROBE'
     | 'SANDBOX';
   mediaUrl?: string; // Direct downloadable/streamable video URL when authorized
+  audioUrl?: string; // Separate DASH audio stream URL when Instagram splits video & audio
+  hasAudioTrack?: boolean;
+  videoCodecs?: string[];
+  audioCodecs?: string[];
+  apifyDatasetId?: string;
   mediaExpiresAt?: string;
   mimeType?: string;
   durationSeconds?: number;
@@ -518,6 +524,7 @@ export class MediaResolver {
       result.status === 'LOGIN_GATED' ||
       result.status === 'ACCESS_RESTRICTED' ||
       result.status === 'WAITING_FOR_AUTHORIZED_MEDIA' ||
+      result.status === 'MEDIA_MISSING_AUDIO' ||
       result.status === 'RESOLVER_UNAVAILABLE' ||
       result.status === 'PROVIDER_UNAVAILABLE' ||
       result.status === 'ERROR'
@@ -710,6 +717,9 @@ export class MediaResolver {
     sizeBytes?: number;
     atomType?: string;
     majorBrand?: string;
+    hasAudioTrack?: boolean;
+    videoCodecs?: string[];
+    audioCodecs?: string[];
     error?: string;
   }> {
     if (!mediaUrl || typeof mediaUrl !== 'string') {
@@ -744,9 +754,29 @@ export class MediaResolver {
         };
       }
 
-      // Check MP4 container signature in RAM (first 32 bytes)
+      // Check MP4 container signature + audio/video tracks in RAM
       try {
         const sig = await verifyMp4ContainerSignature(mediaUrl, headers);
+        let trackCheck;
+        try {
+          trackCheck = await inspectMp4TracksFromUrl(mediaUrl, headers);
+        } catch {
+          trackCheck = undefined;
+        }
+        if (trackCheck?.hasMoov && !trackCheck.hasAudioTrack) {
+          return {
+            isValid: false,
+            status: 'MEDIA_MISSING_AUDIO',
+            contentType: probe.contentType,
+            sizeBytes: probe.totalBytes,
+            atomType: sig.atomType,
+            majorBrand: sig.majorBrand,
+            hasAudioTrack: false,
+            videoCodecs: trackCheck.videoCodecs,
+            audioCodecs: trackCheck.audioCodecs,
+            error: `MP4 stream contains video (${trackCheck.videoCodecs.join(',') || 'vide'}) without an audio track (soun).`,
+          };
+        }
         return {
           isValid: true,
           status: 'MEDIA_AVAILABLE',
@@ -754,6 +784,9 @@ export class MediaResolver {
           sizeBytes: probe.totalBytes,
           atomType: sig.atomType,
           majorBrand: sig.majorBrand,
+          hasAudioTrack: trackCheck?.hasAudioTrack,
+          videoCodecs: trackCheck?.videoCodecs,
+          audioCodecs: trackCheck?.audioCodecs,
         };
       } catch (sigErr) {
         const sigMsg = (sigErr as Error).message || '';

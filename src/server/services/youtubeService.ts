@@ -4,6 +4,7 @@ import {
   probeUpstreamVideoStream,
   redactMediaUrl,
 } from '../media/streamValidation';
+import { inspectMp4TracksFromUrl } from '../media/mp4Inspector';
 
 export interface YouTubeUploadMetadata {
   caption?: string;
@@ -261,11 +262,16 @@ export class YouTubeService {
       onSessionInitiated?: (sessionUri: string) => Promise<void> | void;
     }
   ): Promise<YouTubeUploadResult> {
-    // 1. Validate upstream status, Content-Type, Content-Length/Range, and max media ceiling
-    const { totalBytes } = await probeUpstreamVideoStream(
-      sourceVideoUrl,
-      options?.sourceHeaders
-    );
+    // 1. Validate upstream status, Content-Type, Content-Length/Range, max media ceiling, and audio+video tracks
+    const [{ totalBytes }, trackCheck] = await Promise.all([
+      probeUpstreamVideoStream(sourceVideoUrl, options?.sourceHeaders),
+      inspectMp4TracksFromUrl(sourceVideoUrl, options?.sourceHeaders).catch(() => null),
+    ]);
+    if (trackCheck?.hasMoov && (!trackCheck.hasVideoTrack || !trackCheck.hasAudioTrack)) {
+      throw new Error(
+        `[MISSING_AUDIO_TRACK] Refusing YouTube upload because stream lacks verified audio+video tracks (video=${trackCheck.hasVideoTrack}, audio=${trackCheck.hasAudioTrack}, codecs=${[...trackCheck.videoCodecs, ...trackCheck.audioCodecs].join(',') || 'unknown'}).`
+      );
+    }
 
     // 2. Obtain or initiate resumable upload session
     let sessionUri = options?.sessionUri;
