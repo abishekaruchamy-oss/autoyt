@@ -23,21 +23,38 @@ export class InstagramSourceService {
   static cleanUsername(input: string): string {
     if (!input || typeof input !== 'string') return '';
     let val = input.trim();
-    if (val.includes('instagram.com/')) {
-      const match = val.match(/instagram\.com\/([a-zA-Z0-9._]+)/);
-      if (match && match[1]) {
-        val = match[1];
+    if (val.includes('://') || val.toLowerCase().includes('instagram.com/')) {
+      try {
+        const parsed = new URL(val.includes('://') ? val : `https://${val}`);
+        const host = parsed.hostname.toLowerCase();
+        const isIg =
+          host === 'instagram.com' ||
+          host === 'www.instagram.com' ||
+          host === 'm.instagram.com' ||
+          host.endsWith('.instagram.com');
+        if (!isIg || parsed.username || parsed.password) {
+          return '';
+        }
+        const firstSeg = parsed.pathname.split('/').filter(Boolean)[0] || '';
+        val = firstSeg;
+      } catch {
+        return '';
       }
     }
-    return val.replace(/^@/, '').replace(/\/$/, '');
+    const cleaned = val.replace(/^@/, '').replace(/\/$/, '');
+    const reserved = new Set(['reel', 'reels', 'p', 'tv', 'explore', 'accounts', 'stories', 'direct']);
+    if (!cleaned || reserved.has(cleaned.toLowerCase()) || !/^[a-zA-Z0-9._]{1,30}$/.test(cleaned)) {
+      return '';
+    }
+    return cleaned;
   }
 
   /**
-   * Registers a new monitored Instagram source.
+   * Registers a new monitored Instagram source with fail-closed URL/username and Apify account checks.
    */
   static async createSource(options: CreateInstagramSourceOptions): Promise<InstagramSource> {
     const username = this.cleanUsername(options.profileUrlOrUsername);
-    if (!username || !/^[a-zA-Z0-9._]{1,30}$/.test(username)) {
+    if (!username) {
       throw new Error(`Invalid Instagram username or profile URL: '${options.profileUrlOrUsername}'`);
     }
 
@@ -47,10 +64,18 @@ export class InstagramSourceService {
     }
 
     let apifyAccountId = options.assignedApifyAccountId;
-    if (!apifyAccountId) {
+    if (apifyAccountId) {
+      const assigned = await Repository.getApifyAccount(apifyAccountId);
+      if (!assigned) {
+        throw new Error(`Assigned Apify account '${apifyAccountId}' not found.`);
+      }
+    } else {
       const defaultAccount = await Repository.getDefaultApifyAccount();
       apifyAccountId = defaultAccount?.id;
     }
+
+    const freqHours = Math.max(1, Math.min(168, Number(options.monitoringFrequencyHours) || 6));
+    const maxBatch = Math.max(1, Math.min(200, Number(options.maxBatchSize) || 100));
 
     const nowIso = new Date().toISOString();
     const source: InstagramSource = {
@@ -61,8 +86,8 @@ export class InstagramSourceService {
       assigned_apify_account_id: apifyAccountId || null,
       scraper_actor_id: options.scraperActorId || 'apify/instagram-scraper',
       scraper_task_id: options.scraperTaskId || null,
-      monitoring_frequency_hours: options.monitoringFrequencyHours || 6,
-      max_batch_size: options.maxBatchSize || 100,
+      monitoring_frequency_hours: freqHours,
+      max_batch_size: maxBatch,
       is_monitoring_enabled: true,
       is_backfill_enabled: false,
       total_reels_discovered: 0,

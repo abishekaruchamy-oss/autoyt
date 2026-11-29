@@ -21,6 +21,7 @@ import {
   OperatorRightsDeclaration,
   AutomationSettings,
   PublishingVisibility,
+  MediaAcquisitionProviderChoice,
 } from '@/types';
 import { getJobStatusBadge, formatRelativeTime } from '@/lib/utils';
 import { fetchJsonWithTimeout } from '@/lib/apiClient';
@@ -28,18 +29,32 @@ import { InlineNoticeBanner } from '@/components/ui/PageStateCard';
 import { BulkQueueSection } from '@/components/dashboard/BulkQueueSection';
 
 const PIPELINE_STAGES: ReadonlyArray<{ key: string; label: string }> = [
-  { key: 'RECEIVED', label: 'Received' },
-  { key: 'RESOLVING_MEDIA', label: 'Resolving Media' },
-  { key: 'VALIDATING_MEDIA', label: 'Validating MP4' },
-  { key: 'ARCHIVING_TO_DRIVE', label: 'Drive Archive' },
-  { key: 'UPLOADING_TO_YOUTUBE', label: 'YouTube Upload' },
-  { key: 'VERIFYING_YOUTUBE_PUBLICATION', label: 'Verify Upload' },
-  { key: 'COMPLETED', label: 'Completed' },
+  { key: 'URL_ACCEPTED', label: 'URL Accepted' },
+  { key: 'METADATA_EXTRACTED', label: 'Metadata Extracted' },
+  { key: 'MEDIA_RETRIEVED', label: 'Media Retrieved' },
+  { key: 'VIDEO_ARCHIVED', label: 'Video Archived' },
+  { key: 'READY_FOR_PUBLISHING', label: 'Ready for Publishing' },
 ];
+
+interface SubmissionStageSummary {
+  urlAccepted: boolean;
+  metadataExtracted: boolean;
+  mediaRetrieved: boolean;
+  videoArchived: boolean;
+  readyForPublishing: boolean;
+  published: boolean;
+  currentStage: string;
+  requiresManualAction: boolean;
+  honestMessage: string;
+}
 
 export default function SubmitReelPage() {
   const [submissionMode, setSubmissionMode] = useState<'single' | 'bulk'>('single');
   const [reelUrl, setReelUrl] = useState('');
+  const [acquisitionProvider, setAcquisitionProvider] =
+    useState<MediaAcquisitionProviderChoice>('AUTO');
+  const [directVideoUrl, setDirectVideoUrl] = useState('');
+  const [driveFileId, setDriveFileId] = useState('');
   const [submitting, setSubmitting] = useState(false);
   const [retryingJobId, setRetryingJobId] = useState<string | null>(null);
   const [activatingRights, setActivatingRights] = useState(false);
@@ -53,6 +68,7 @@ export default function SubmitReelPage() {
   const [submissionFeedback, setSubmissionFeedback] = useState<{
     type: 'success' | 'error' | 'info' | 'warning';
     message: string;
+    stageSummary?: SubmissionStageSummary | null;
     youtubeVideoId?: string | null;
     youtubeVideoUrl?: string | null;
   } | null>(null);
@@ -61,7 +77,7 @@ export default function SubmitReelPage() {
   const [loadingJobs, setLoadingJobs] = useState(true);
   const [loadJobsError, setLoadJobsError] = useState<string | null>(null);
 
-  // Live client-side shortcode extraction matching backend MediaResolver validation
+  // Live client-side shortcode extraction matching backend MediaResolver strict host validation
   const extractedShortcode = useMemo(() => {
     const trimmed = reelUrl.trim();
     if (!trimmed) return null;
@@ -72,16 +88,32 @@ export default function SubmitReelPage() {
       return trimmed;
     }
     try {
-      const parsed = new URL(trimmed.startsWith('http') ? trimmed : `https://${trimmed}`);
-      const host = parsed.hostname.toLowerCase();
-      if (!host.includes('instagram.com') && !host.includes('instagr.am')) {
+      const parsed = new URL(trimmed.includes('://') ? trimmed : `https://${trimmed}`);
+      if ((parsed.protocol !== 'https:' && parsed.protocol !== 'http:') || parsed.username || parsed.password) {
         return null;
       }
+      const host = parsed.hostname.toLowerCase();
+      const isPermittedIgHost =
+        host === 'instagram.com' ||
+        host === 'www.instagram.com' ||
+        host === 'm.instagram.com' ||
+        host === 'l.instagram.com' ||
+        host === 'instagr.am' ||
+        host === 'www.instagr.am' ||
+        host.endsWith('.instagram.com');
+      if (!isPermittedIgHost) {
+        return null;
+      }
+      const segments = parsed.pathname.split('/').filter(Boolean);
+      if (segments.length >= 2 && ['reel', 'reels', 'p', 'tv'].includes(segments[0].toLowerCase())) {
+        const code = segments[1];
+        if (/^[A-Za-z0-9_-]{9,25}$/.test(code)) {
+          return code;
+        }
+      }
     } catch {
-      // Allow partial instagram.com/... path matches below
+      return null;
     }
-    const match = trimmed.match(/(?:instagram\.com|instagr\.am).*\/(?:reel|reels|p|tv)\/([A-Za-z0-9_-]{9,25})/i);
-    if (match && match[1]) return match[1];
     return null;
   }, [reelUrl]);
 
@@ -201,9 +233,13 @@ export default function SubmitReelPage() {
 
     setSubmitting(true);
     try {
+      const idemKey = `idem_${extractedShortcode}_${acquisitionProvider}_${Date.now()}`;
       const res = await fetchJsonWithTimeout<{
         success: boolean;
         duplicate?: boolean;
+        requiresManualMedia?: boolean;
+        mediaRetrieved?: boolean;
+        stageSummary?: SubmissionStageSummary;
         status?: string;
         message?: string;
         youtube_video_id?: string;
@@ -217,6 +253,10 @@ export default function SubmitReelPage() {
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({
             reelUrl: reelUrl.trim(),
+            acquisitionProvider,
+            idempotencyKey: idemKey,
+            ...(directVideoUrl.trim() ? { directVideoUrl: directVideoUrl.trim() } : {}),
+            ...(driveFileId.trim() ? { driveFileId: driveFileId.trim() } : {}),
           }),
         },
         120000
@@ -229,8 +269,17 @@ export default function SubmitReelPage() {
             message:
               res.data.message ||
               `Already Published: Reel #${extractedShortcode} has already been uploaded to YouTube. Duplicate upload prevented.`,
+            stageSummary: res.data.stageSummary || null,
             youtubeVideoId: res.data.youtube_video_id,
             youtubeVideoUrl: res.data.youtube_video_url,
+          });
+        } else if (res.data.requiresManualMedia) {
+          setSubmissionFeedback({
+            type: 'warning',
+            message:
+              res.data.message ||
+              `URL accepted & metadata checked for #${extractedShortcode}, but automated extraction was blocked by Instagram. Select CREATOR_AUTHORIZED_URL or GOOGLE_DRIVE_SOURCE, or configure EXTERNAL_CLOUD_RESOLVER.`,
+            stageSummary: res.data.stageSummary || null,
           });
         } else {
           setSubmissionFeedback({
@@ -238,8 +287,11 @@ export default function SubmitReelPage() {
             message:
               res.data.message ||
               `Reel #${extractedShortcode} processed automatically. Status: ${res.data.job?.status ?? 'RECEIVED'}`,
+            stageSummary: res.data.stageSummary || null,
           });
           setReelUrl('');
+          setDirectVideoUrl('');
+          setDriveFileId('');
         }
         await fetchJobs();
       } else {
@@ -454,6 +506,71 @@ export default function SubmitReelPage() {
               )}
             </div>
 
+            <div className="space-y-2">
+              <label
+                htmlFor="acquisition-provider"
+                className="text-xs font-semibold text-zinc-300 block"
+              >
+                Media Acquisition Provider
+              </label>
+              <select
+                id="acquisition-provider"
+                value={acquisitionProvider}
+                onChange={(e) =>
+                  setAcquisitionProvider(e.target.value as MediaAcquisitionProviderChoice)
+                }
+                disabled={submitting}
+                className="w-full bg-zinc-950 border border-zinc-700/80 rounded-xl px-3.5 py-2.5 text-xs text-white focus:outline-none focus:ring-2 focus:ring-rose-500/50 focus:border-rose-500 transition disabled:opacity-60"
+              >
+                <option value="AUTO">Automatic Provider Chain (Default)</option>
+                <option value="PUBLIC_IG_NATIVE">Public Instagram Native Probe Only</option>
+                <option value="EXTERNAL_CLOUD_RESOLVER">External Cloud Resolver Service</option>
+                <option value="CREATOR_AUTHORIZED_URL">Creator-Authorized Direct MP4 URL</option>
+                <option value="GOOGLE_DRIVE_SOURCE">Existing Google Drive File ID</option>
+              </select>
+            </div>
+
+            {(acquisitionProvider === 'CREATOR_AUTHORIZED_URL' ||
+              acquisitionProvider === 'USER_DIRECT_STREAM') && (
+              <div className="space-y-2">
+                <label
+                  htmlFor="direct-video-url"
+                  className="text-xs font-semibold text-zinc-300 block"
+                >
+                  Creator-Authorized Direct MP4 URL
+                </label>
+                <input
+                  id="direct-video-url"
+                  type="url"
+                  placeholder="https://cdn.example.com/reel.mp4"
+                  value={directVideoUrl}
+                  onChange={(e) => setDirectVideoUrl(e.target.value)}
+                  disabled={submitting}
+                  className="w-full bg-zinc-950 border border-zinc-700/80 rounded-xl px-3.5 py-2.5 text-xs text-white placeholder-zinc-500 focus:outline-none focus:ring-2 focus:ring-rose-500/50 focus:border-rose-500 transition"
+                />
+              </div>
+            )}
+
+            {acquisitionProvider === 'GOOGLE_DRIVE_SOURCE' && (
+              <div className="space-y-2">
+                <label
+                  htmlFor="drive-file-id"
+                  className="text-xs font-semibold text-zinc-300 block"
+                >
+                  Authorized Google Drive File ID
+                </label>
+                <input
+                  id="drive-file-id"
+                  type="text"
+                  placeholder="1AbCdEfGhIjKlMnOpQrStUvWxYz"
+                  value={driveFileId}
+                  onChange={(e) => setDriveFileId(e.target.value)}
+                  disabled={submitting}
+                  className="w-full bg-zinc-950 border border-zinc-700/80 rounded-xl px-3.5 py-2.5 text-xs text-white placeholder-zinc-500 focus:outline-none focus:ring-2 focus:ring-rose-500/50 focus:border-rose-500 transition"
+                />
+              </div>
+            )}
+
             {submissionFeedback && (
               <div
                 className={`p-3.5 rounded-xl border text-xs flex flex-col gap-2 ${
@@ -474,6 +591,29 @@ export default function SubmitReelPage() {
                   )}
                   <span className="leading-relaxed">{submissionFeedback.message}</span>
                 </div>
+                {submissionFeedback.stageSummary && (
+                  <div className="pl-6 grid grid-cols-2 sm:grid-cols-5 gap-1.5 pt-1 text-[10px]">
+                    {[
+                      { label: 'URL Accepted', done: submissionFeedback.stageSummary.urlAccepted },
+                      { label: 'Metadata', done: submissionFeedback.stageSummary.metadataExtracted },
+                      { label: 'Media Retrieved', done: submissionFeedback.stageSummary.mediaRetrieved },
+                      { label: 'Drive Archived', done: submissionFeedback.stageSummary.videoArchived },
+                      { label: 'Ready / Published', done: submissionFeedback.stageSummary.readyForPublishing },
+                    ].map((s) => (
+                      <span
+                        key={s.label}
+                        className={`px-2 py-1 rounded border font-medium text-center ${
+                          s.done
+                            ? 'bg-emerald-500/15 border-emerald-500/30 text-emerald-300'
+                            : 'bg-zinc-900/80 border-zinc-800 text-zinc-400'
+                        }`}
+                      >
+                        {s.done ? '✓ ' : '• '}
+                        {s.label}
+                      </span>
+                    ))}
+                  </div>
+                )}
                 {submissionFeedback.youtubeVideoUrl && (
                   <div className="pl-6 pt-1">
                     <a

@@ -27,6 +27,7 @@ export interface DriveFileMetadata {
   webViewLink?: string;
   webContentLink?: string;
   trashed: boolean;
+  parents?: string[];
 }
 
 export interface DriveFifoDiscoveryResult {
@@ -61,9 +62,9 @@ export class GoogleDriveService {
     accessToken: string,
     fetchFn: typeof fetch = fetch
   ): Promise<DriveFileMetadata> {
-    const fields = 'id,name,size,mimeType,md5Checksum,webViewLink,webContentLink,trashed';
+    const fields = 'id,name,size,mimeType,md5Checksum,webViewLink,webContentLink,trashed,parents';
     const res = await fetchFn(
-      `https://www.googleapis.com/drive/v3/files/${fileId}?fields=${encodeURIComponent(fields)}`,
+      `https://www.googleapis.com/drive/v3/files/${encodeURIComponent(fileId)}?fields=${encodeURIComponent(fields)}`,
       {
         headers: { Authorization: `Bearer ${accessToken}` },
       }
@@ -71,7 +72,7 @@ export class GoogleDriveService {
 
     if (!res.ok) {
       const err = await res.text();
-      throw new Error(`Failed to fetch Drive file metadata for ${fileId}: ${err}`);
+      throw new Error(`Failed to fetch Drive file metadata for ${fileId} (HTTP ${res.status}): ${err}`);
     }
 
     const data = (await res.json()) as {
@@ -83,6 +84,7 @@ export class GoogleDriveService {
       webViewLink?: string;
       webContentLink?: string;
       trashed?: boolean;
+      parents?: string[];
     };
     return {
       id: data.id,
@@ -93,6 +95,7 @@ export class GoogleDriveService {
       webViewLink: data.webViewLink,
       webContentLink: data.webContentLink,
       trashed: Boolean(data.trashed),
+      parents: Array.isArray(data.parents) ? data.parents : undefined,
     };
   }
   /**

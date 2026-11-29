@@ -60,6 +60,51 @@ export function extractSignedUrlExpiryIso(rawUrl: string): string | null {
  * Fetches only the first 32 bytes (Range: bytes=0-31) of an upstream media URL
  * to verify genuine MP4 container integrity (`ftyp` box) in RAM without downloading the file.
  */
+/**
+ * Performs an SSRF-hardened HTTP fetch with manual redirect validation (max 3 hops),
+ * ensuring no hop redirects to a private IP, loopback, link-local metadata endpoint,
+ * or an Instagram HTML webpage.
+ */
+export async function safeFetchWithValidatedRedirects(
+  initialUrl: string,
+  init: RequestInit = {},
+  maxRedirects: number = 3
+): Promise<Response> {
+  let currentUrl = initialUrl;
+  for (let hop = 0; hop <= maxRedirects; hop++) {
+    if (isInstagramWebpageUrl(currentUrl)) {
+      throw new Error(
+        `SSRF Security rejection: Rejected redirect target (${redactMediaUrl(currentUrl)}) — expected direct media stream.`
+      );
+    }
+    const urlCheck = isValidPublicMediaUrl(currentUrl);
+    if (!urlCheck.isValid) {
+      throw new Error(`SSRF Security rejection: ${urlCheck.error || 'Unsafe redirect target.'}`);
+    }
+
+    const res = await fetch(currentUrl, {
+      ...init,
+      redirect: 'manual',
+    });
+
+    if (res.status >= 300 && res.status < 400) {
+      const location = res.headers.get('location');
+      if (!location) {
+        return res;
+      }
+      if (hop === maxRedirects) {
+        throw new Error(`Exceeded maximum permitted redirects (${maxRedirects}) for ${redactMediaUrl(initialUrl)}.`);
+      }
+      currentUrl = new URL(location, currentUrl).toString();
+      continue;
+    }
+
+    return res;
+  }
+
+  throw new Error(`Exceeded maximum permitted redirects (${maxRedirects}).`);
+}
+
 export async function verifyMp4ContainerSignature(
   sourceVideoUrl: string,
   sourceHeaders?: Record<string, string>
@@ -71,7 +116,7 @@ export async function verifyMp4ContainerSignature(
     );
   }
 
-  const res = await fetch(sourceVideoUrl, {
+  const res = await safeFetchWithValidatedRedirects(sourceVideoUrl, {
     method: 'GET',
     headers: {
       ...(sourceHeaders || {}),
@@ -179,7 +224,7 @@ export async function probeUpstreamVideoStream(
 ): Promise<ValidatedStreamMetadata> {
   const safeUrl = redactMediaUrl(sourceVideoUrl);
 
-  const headRes = await fetch(sourceVideoUrl, {
+  const headRes = await safeFetchWithValidatedRedirects(sourceVideoUrl, {
     method: 'HEAD',
     headers: sourceHeaders,
     signal: AbortSignal.timeout(8000),
@@ -187,7 +232,7 @@ export async function probeUpstreamVideoStream(
 
   // Handle servers that disallow HEAD (405 Method Not Allowed) via 1-byte Range probe
   if (headRes.status === 405) {
-    const rangeRes = await fetch(sourceVideoUrl, {
+    const rangeRes = await safeFetchWithValidatedRedirects(sourceVideoUrl, {
       method: 'GET',
       headers: {
         ...(sourceHeaders || {}),
@@ -248,7 +293,7 @@ export async function probeUpstreamVideoStream(
 
   // Fallback to 1-byte Range probe if HEAD omitted Content-Length
   if (!Number.isFinite(totalBytes) || totalBytes <= 0) {
-    const rangeRes = await fetch(sourceVideoUrl, {
+    const rangeRes = await safeFetchWithValidatedRedirects(sourceVideoUrl, {
       method: 'GET',
       headers: {
         ...(sourceHeaders || {}),

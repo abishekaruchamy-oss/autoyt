@@ -65,6 +65,15 @@ export class ApifyMediaStreamingService {
     account: ApifyAccount,
     fetchFn: typeof fetch = fetch
   ): Promise<{ success: boolean; freshUrl?: string; error?: string }> {
+    const budgetSummary = await Repository.getApifyMonthlyBudgetSummary(account.id);
+    const effectiveLimit = Math.min(account.monthly_budget_usd || 5.0, 5.0);
+    if (budgetSummary.accountSpentUsd >= effectiveLimit || budgetSummary.monthlyRemainingUsd <= 0) {
+      return {
+        success: false,
+        error: `Monthly Apify budget limit reached ($${budgetSummary.monthlySpentUsd.toFixed(2)} / $${budgetSummary.hardMonthlyCeilingUsd.toFixed(2)}). URL recovery skipped.`,
+      };
+    }
+
     const plainToken = decryptToken(account.encrypted_api_token);
     const actorId = source.scraper_actor_id || 'apify/instagram-scraper';
 

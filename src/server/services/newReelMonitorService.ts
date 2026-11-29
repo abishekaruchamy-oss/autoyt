@@ -79,11 +79,16 @@ export class NewReelMonitorService {
       return { success: false, error: 'No active Apify account configured for scraping.' };
     }
 
-    // Check monthly budget ceiling
-    if (apifyAccount.current_month_usage_usd >= apifyAccount.monthly_budget_usd) {
+    // Check monthly budget ceiling across hard $5.00/mo global cap and account ceiling
+    const budgetSummary = await Repository.getApifyMonthlyBudgetSummary(apifyAccount.id);
+    const effectiveAccountLimit = Math.min(apifyAccount.monthly_budget_usd || 5.0, 5.0);
+    if (
+      budgetSummary.accountSpentUsd >= effectiveAccountLimit ||
+      budgetSummary.monthlyRemainingUsd <= 0
+    ) {
       return {
         success: false,
-        error: `Monthly budget limit reached for account '${apifyAccount.account_name}' ($${apifyAccount.current_month_usage_usd} / $${apifyAccount.monthly_budget_usd}). Scraping paused.`,
+        error: `Monthly budget limit reached ($${budgetSummary.monthlySpentUsd.toFixed(2)} / $${budgetSummary.hardMonthlyCeilingUsd.toFixed(2)} workspace cap; account '${apifyAccount.account_name}' $${budgetSummary.accountSpentUsd.toFixed(2)} / $${effectiveAccountLimit.toFixed(2)}). Scraping paused.`,
       };
     }
 
@@ -360,6 +365,67 @@ export class NewReelMonitorService {
       success: true,
       message: `Processed ${items.length} dataset items. ${discoveryResult.newlyDiscoveredCount} newly discovered Reels queued.`,
       result: discoveryResult,
+    };
+  }
+
+  /**
+   * Executes due interval-based monitoring runs across all enabled Instagram sources.
+   * Respects paused sources, monitoring_frequency_hours intervals, and $5.00/month budget limits.
+   */
+  static async runDueMonitoringPolls(
+    options: {
+      webhookBaseUrl?: string;
+      fetchFn?: typeof fetch;
+      nowMs?: number;
+    } = {}
+  ): Promise<{
+    sourcesEvaluated: number;
+    triggered: number;
+    skippedPausedOrRecent: number;
+    failed: number;
+    results: Array<{ sourceId: string; username: string; status: 'TRIGGERED' | 'SKIPPED' | 'FAILED'; reason?: string; runId?: string }>;
+  }> {
+    const nowMs = options.nowMs ?? Date.now();
+    const sources = await Repository.listInstagramSources();
+    const results: Array<{ sourceId: string; username: string; status: 'TRIGGERED' | 'SKIPPED' | 'FAILED'; reason?: string; runId?: string }> = [];
+    let triggered = 0;
+    let skipped = 0;
+    let failed = 0;
+
+    for (const source of sources) {
+      if (!source.is_monitoring_enabled) {
+        skipped += 1;
+        results.push({ sourceId: source.id, username: source.username, status: 'SKIPPED', reason: 'Monitoring paused' });
+        continue;
+      }
+
+      const intervalMs = Math.max(1, source.monitoring_frequency_hours || 6) * 3600 * 1000;
+      const lastMonitoredMs = source.last_monitored_at ? Date.parse(source.last_monitored_at) : 0;
+      if (lastMonitoredMs > 0 && nowMs - lastMonitoredMs < intervalMs) {
+        skipped += 1;
+        results.push({ sourceId: source.id, username: source.username, status: 'SKIPPED', reason: 'Interval not elapsed' });
+        continue;
+      }
+
+      const runRes = await this.triggerMonitoringRun(source.id, {
+        webhookBaseUrl: options.webhookBaseUrl,
+        fetchFn: options.fetchFn,
+      });
+      if (runRes.success) {
+        triggered += 1;
+        results.push({ sourceId: source.id, username: source.username, status: 'TRIGGERED', runId: runRes.runId });
+      } else {
+        failed += 1;
+        results.push({ sourceId: source.id, username: source.username, status: 'FAILED', reason: runRes.error });
+      }
+    }
+
+    return {
+      sourcesEvaluated: sources.length,
+      triggered,
+      skippedPausedOrRecent: skipped,
+      failed,
+      results,
     };
   }
 }

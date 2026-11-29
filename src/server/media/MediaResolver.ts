@@ -24,8 +24,8 @@ import {
 } from './streamValidation';
 
 export { isValidPublicMediaUrl };
-import type { MediaResolutionStatus } from '@/types';
-export type { MediaResolutionStatus };
+import type { MediaResolutionStatus, MediaAcquisitionProviderChoice } from '@/types';
+export type { MediaResolutionStatus, MediaAcquisitionProviderChoice };
 
 export interface MediaResolutionResult {
   success: boolean;
@@ -78,6 +78,20 @@ export interface IMediaProvider {
  * - https://instagr.am/reel/C3b4XyzABC1
  * - Shortcode directly: C3b4XyzABC1
  */
+const PERMITTED_INSTAGRAM_HOSTS = new Set([
+  'instagram.com',
+  'www.instagram.com',
+  'm.instagram.com',
+  'l.instagram.com',
+  'instagr.am',
+  'www.instagr.am',
+]);
+
+function isPermittedInstagramHostname(host: string): boolean {
+  const normalized = host.toLowerCase();
+  return PERMITTED_INSTAGRAM_HOSTS.has(normalized) || normalized.endsWith('.instagram.com');
+}
+
 export function extractReelShortcode(input: string): {
   isValid: boolean;
   shortcode: string | null;
@@ -99,12 +113,18 @@ export function extractReelShortcode(input: string): {
     };
   }
 
-  // Pattern 2: Standard Instagram URLs
+  // Pattern 2: Standard Instagram URLs (strict protocol + exact domain allowlist + no userinfo spoofing)
   try {
-    const parsed = new URL(trimmed.startsWith('http') ? trimmed : `https://${trimmed}`);
-    const host = parsed.hostname.toLowerCase();
+    const parsed = new URL(trimmed.includes('://') ? trimmed : `https://${trimmed}`);
+    if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') {
+      return { isValid: false, shortcode: null, canonicalUrl: null, error: 'URL protocol must be https:// or http://' };
+    }
+    if (parsed.username || parsed.password) {
+      return { isValid: false, shortcode: null, canonicalUrl: null, error: 'Embedded URL credentials are not permitted' };
+    }
 
-    if (!host.includes('instagram.com') && !host.includes('instagr.am')) {
+    const host = parsed.hostname.toLowerCase();
+    if (!isPermittedInstagramHostname(host)) {
       return { isValid: false, shortcode: null, canonicalUrl: null, error: 'Domain must be instagram.com or instagr.am' };
     }
 
@@ -121,15 +141,11 @@ export function extractReelShortcode(input: string): {
       }
     }
   } catch {
-    // Fallback regex
-  }
-
-  const regexMatch = trimmed.match(/(?:reel|reels|p|tv)\/([A-Za-z0-9_-]{9,25})/i);
-  if (regexMatch && regexMatch[1]) {
     return {
-      isValid: true,
-      shortcode: regexMatch[1],
-      canonicalUrl: `https://www.instagram.com/reel/${regexMatch[1]}/`,
+      isValid: false,
+      shortcode: null,
+      canonicalUrl: null,
+      error: 'Invalid Instagram Reel URL format. Example: https://www.instagram.com/reel/C3b4XyzABC1/',
     };
   }
 
@@ -484,6 +500,7 @@ export class MediaResolver {
     options?: {
       directVideoUrl?: string;
       driveFileId?: string;
+      acquisitionProvider?: MediaAcquisitionProviderChoice;
       confirmedRights?: boolean;
       metaToken?: string;
       sandbox?: boolean;
@@ -508,6 +525,28 @@ export class MediaResolver {
     }
 
     const { shortcode } = extraction;
+    const canonicalUrl = extraction.canonicalUrl || `https://www.instagram.com/reel/${shortcode}/`;
+    const requestedProvider = options?.acquisitionProvider;
+    const isExplicitProvider = Boolean(requestedProvider && requestedProvider !== 'AUTO');
+
+    if (isExplicitProvider) {
+      const targetProviderName =
+        requestedProvider === 'GOOGLE_DRIVE_SOURCE' ? 'USER_DIRECT_STREAM' : requestedProvider;
+      const selectedProvider = this.providers.find((p) => p.providerName === targetProviderName);
+      if (!selectedProvider || !selectedProvider.canResolve(inputUrl, options)) {
+        return {
+          success: false,
+          shortcode,
+          canonicalUrl,
+          provider: requestedProvider === 'USER_DIRECT_STREAM' ? 'USER_DIRECT_STREAM' : 'PUBLIC_PROBE',
+          status: 'WAITING_FOR_AUTHORIZED_MEDIA',
+          reason: `Requested acquisition provider "${requestedProvider}" is not configured or missing required inputs (e.g. directVideoUrl, driveFileId, META_ACCESS_TOKEN, MEDIA_RESOLVER_URL, or RECLIP_SERVICE_URL).`,
+          requiresManualMedia: true,
+        };
+      }
+      return selectedProvider.resolve(inputUrl, shortcode, options);
+    }
+
     let lastFailure: MediaResolutionResult | null = null;
 
     // Evaluate providers in priority order with automatic fallback on failure

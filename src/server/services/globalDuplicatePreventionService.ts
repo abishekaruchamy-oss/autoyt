@@ -461,7 +461,7 @@ export class GlobalDuplicatePreventionService {
     driveFileId: string
   ): string {
     const stem = (driveFilename || '').replace(/\.[^/.]+$/, '').trim();
-    const reelPrefixed = stem.match(/^reel_([A-Za-z0-9_-]{6,25})(?:_.*)?$/);
+    const reelPrefixed = stem.match(/^reel_(?:reel_)?([A-Za-z0-9-]{6,25})(?:_.*)?$/);
     if (reelPrefixed?.[1]) {
       return reelPrefixed[1];
     }

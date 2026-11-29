@@ -40,6 +40,7 @@ import {
 } from '../metadata/TopicMetadataService';
 import { GlobalDuplicatePreventionService } from './globalDuplicatePreventionService';
 import { GlobalPublishingGateService } from './globalPublishingGateService';
+import { UnifiedIngestionService } from '../ingestion/unifiedIngestion';
 
 function cleanCaptionText(rawCaption: string | undefined, shortcode: string): string {
   const stripped = stripCreatorAttribution(rawCaption || '');
@@ -1411,6 +1412,24 @@ export class PipelineService {
 
     const { shortcode, canonicalUrl } = extraction;
 
+    // 2b. Submission Idempotency Key Guard (returns deterministic existing job for retried client POSTs)
+    if (payload.idempotencyKey && payload.idempotencyKey.trim()) {
+      const cleanIdem = payload.idempotencyKey.trim();
+      const allJobs = await Repository.getUploadJobs();
+      const matchedIdem = allJobs.find((j) => {
+        if (!j.stage_retries_json) return false;
+        try {
+          const meta = JSON.parse(j.stage_retries_json) as { idempotency_key?: string };
+          return meta.idempotency_key === cleanIdem;
+        } catch {
+          return false;
+        }
+      });
+      if (matchedIdem) {
+        return matchedIdem;
+      }
+    }
+
     // 3. Global Deduplication Check across upload_registry, master_reels, and upload_jobs
     const globalDup = await GlobalDuplicatePreventionService.checkGlobalDuplicate(shortcode);
     if (globalDup.isDuplicate) {
@@ -1512,6 +1531,19 @@ export class PipelineService {
         ? existing.account_username
         : 'creator');
 
+    const requestedMediaSourceType = payload.directVideoUrl
+      ? 'USER_DIRECT_STREAM'
+      : payload.driveFileId
+      ? 'GOOGLE_DRIVE_SOURCE'
+      : payload.acquisitionProvider && payload.acquisitionProvider !== 'AUTO'
+      ? payload.acquisitionProvider
+      : 'PUBLIC_IG_NATIVE';
+
+    const idempotencyMeta = {
+      ...(payload.idempotencyKey?.trim() ? { idempotency_key: payload.idempotencyKey.trim() } : {}),
+      requested_provider: payload.acquisitionProvider || 'AUTO',
+    };
+
     let job: UploadJob;
     if (existing) {
       job = (await Repository.updateUploadJob(existing.id, {
@@ -1519,11 +1551,8 @@ export class PipelineService {
         caption: payload.captionOverride || existing.caption,
         account_username: initialUsername,
         rights_confirmed: true,
-        media_source_type: payload.directVideoUrl
-          ? 'USER_DIRECT_STREAM'
-          : payload.driveFileId
-          ? 'GOOGLE_DRIVE_SOURCE'
-          : 'PUBLIC_IG_NATIVE',
+        media_source_type: requestedMediaSourceType,
+        stage_retries_json: JSON.stringify(idempotencyMeta),
         error_details: null,
       })) || existing;
     } else {
@@ -1535,11 +1564,8 @@ export class PipelineService {
         account_username: initialUsername,
         status: 'RECEIVED',
         rights_confirmed: true,
-        media_source_type: payload.directVideoUrl
-          ? 'USER_DIRECT_STREAM'
-          : payload.driveFileId
-          ? 'GOOGLE_DRIVE_SOURCE'
-          : 'PUBLIC_IG_NATIVE',
+        media_source_type: requestedMediaSourceType,
+        stage_retries_json: JSON.stringify(idempotencyMeta),
       });
     }
 
@@ -1549,10 +1575,11 @@ export class PipelineService {
     await Repository.updateUploadJob(job.id, { status: 'RESOLVING_CREATOR' });
     await Repository.updateUploadJob(job.id, { status: 'RESOLVING_MEDIA' });
 
-    // 6. Automated Media Resolution (no manual direct MP4 URL required)
+    // 6. Automated Media Resolution (honors explicit acquisitionProvider when specified)
     const resolution = await MediaResolver.resolveReel(payload.reelUrl, {
       directVideoUrl: payload.directVideoUrl,
       driveFileId: payload.driveFileId,
+      acquisitionProvider: payload.acquisitionProvider,
       confirmedRights: true,
       sandbox: options?.sandbox,
       caption: payload.captionOverride,
@@ -1577,6 +1604,7 @@ export class PipelineService {
         resolved_provider: resolution.provider,
         error_details: formattedReason,
         stage_retries_json: JSON.stringify({
+          ...idempotencyMeta,
           resolution_status: resolution.status,
           retry_after_seconds: resolution.retryAfterSeconds,
           gating_ruling: resolution.gatingRuling,
@@ -1614,6 +1642,7 @@ export class PipelineService {
         resolved_provider: resolution.provider,
         error_details: formattedReason,
         stage_retries_json: JSON.stringify({
+          ...idempotencyMeta,
           resolution_status: resolution.status,
           retry_after_seconds: resolution.retryAfterSeconds,
         }),
@@ -2041,10 +2070,16 @@ export class PipelineService {
    * when Drive is connected. Never fabricates quota numbers when unavailable.
    */
   static async getEnrichedDashboardMetrics(): Promise<DashboardMetrics> {
-    const metrics = await Repository.getDashboardMetrics();
+    const [metrics, ingestion] = await Promise.all([
+      Repository.getDashboardMetrics(),
+      UnifiedIngestionService.getOverview().catch(() => undefined),
+    ]);
 
     if (!metrics.storage.connected || process.env.NODE_ENV === 'test') {
-      return metrics;
+      return {
+        ...metrics,
+        ingestion,
+      };
     }
 
     try {
@@ -2053,6 +2088,7 @@ export class PipelineService {
       if (quota.available && quota.usedBytes !== null && quota.totalBytes !== null && quota.totalBytes > 0) {
         return {
           ...metrics,
+          ingestion,
           storage: {
             ...metrics.storage,
             available: true,
@@ -2069,6 +2105,7 @@ export class PipelineService {
 
       return {
         ...metrics,
+        ingestion,
         storage: {
           ...metrics.storage,
           note: quota.note || metrics.storage.note,
@@ -2077,6 +2114,7 @@ export class PipelineService {
     } catch {
       return {
         ...metrics,
+        ingestion,
         storage: {
           ...metrics.storage,
           note: 'Google Drive OAuth token requires reauthorization to query storage quota.',

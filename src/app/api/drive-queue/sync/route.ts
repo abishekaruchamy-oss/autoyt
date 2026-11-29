@@ -39,7 +39,9 @@ export async function POST(req: NextRequest) {
       );
     }
 
-    const result = await DriveFifoQueueService.syncDriveFolderToQueue(folderId, accessToken);
+    const result = await DriveFifoQueueService.syncDriveFolderToQueue(folderId, accessToken, {
+      reconcileMissingPending: true,
+    });
 
     return NextResponse.json(
       {

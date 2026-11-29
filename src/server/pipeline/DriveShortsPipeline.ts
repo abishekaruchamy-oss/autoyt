@@ -171,6 +171,34 @@ export class DriveShortsPipeline {
         if (!youtubeToken) {
           throw new Error('YouTube access token is not available or account is disconnected');
         }
+
+        const automation = await Repository.getAutomationSettings();
+        const driveCheck = await DriveFifoQueueService.validateDriveFileForExecution(
+          queueItem,
+          driveToken,
+          { expectedFolderId: automation.drive_folder_id || undefined }
+        );
+        if (!driveCheck.valid) {
+          if (driveCheck.permanent) {
+            await DriveFifoQueueService.skipQueueItemAndReleaseLease(
+              queueItem.drive_file_id,
+              driveCheck.reason,
+              leaseToken
+            );
+          } else {
+            await DriveFifoQueueService.releaseVideoLease(
+              queueItem.drive_file_id,
+              leaseToken,
+              false,
+              driveCheck.reason
+            );
+          }
+          return {
+            success: false,
+            driveFileId: queueItem.drive_file_id,
+            error: driveCheck.reason,
+          };
+        }
       } else {
         driveToken = driveToken || 'mock_drive_access_token';
         youtubeToken = youtubeToken || 'mock_youtube_access_token';

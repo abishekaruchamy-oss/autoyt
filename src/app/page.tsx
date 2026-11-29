@@ -10,6 +10,7 @@ import { QuickControls } from '@/components/dashboard/QuickControls';
 import { BulkQueueSection } from '@/components/dashboard/BulkQueueSection';
 import { SequentialBatchCard } from '@/components/dashboard/SequentialBatchCard';
 import { DriveQueueOverview } from '@/components/dashboard/DriveQueueOverview';
+import { UnifiedIngestionPanel } from '@/components/dashboard/UnifiedIngestionPanel';
 import { RecentActivityFeed } from '@/components/dashboard/RecentActivityFeed';
 import { fetchJsonWithTimeout } from '@/lib/apiClient';
 import {
@@ -168,6 +169,9 @@ export default function DashboardPage() {
 
         {/* 1. KPI Metrics Grid */}
         <MetricsGrid metrics={metrics} />
+
+        {/* 1b. Unified 3-Source Ingestion Telemetry & Apify Budget Panel */}
+        <UnifiedIngestionPanel ingestion={metrics.ingestion} />
 
         {/* 2. Active Instagram Source Account Card (with 1-click switcher) */}
         <ActiveSourceCard

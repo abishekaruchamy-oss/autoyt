@@ -42,6 +42,8 @@ export interface ReelSubmissionPayload {
   reelUrl: string;
   directVideoUrl?: string;
   driveFileId?: string;
+  acquisitionProvider?: MediaAcquisitionProviderChoice;
+  idempotencyKey?: string;
   captionOverride?: string;
   visibility?: PublishingVisibility;
   confirmedRights?: boolean;
@@ -264,6 +266,7 @@ export interface DashboardMetrics {
   storage: StorageMetrics;
   automation: AutomationSettings;
   recent_activity: ActivityLog[];
+  ingestion?: UnifiedIngestionOverview;
 }
 
 export interface IntegrationStatus {
@@ -922,6 +925,161 @@ export interface UploadRegistryRecord {
   upload_timestamp?: string | null;
   created_at: string;
   updated_at: string;
+}
+
+export type UnifiedIngestionSourceType =
+  | 'DRIVE_FIFO'
+  | 'DIRECT_REEL_URL'
+  | 'PROFILE_MONITOR';
+
+export type MediaAcquisitionProviderChoice =
+  | 'AUTO'
+  | 'CREATOR_AUTHORIZED_URL'
+  | 'USER_DIRECT_STREAM'
+  | 'GOOGLE_DRIVE_SOURCE'
+  | 'PUBLIC_IG_NATIVE'
+  | 'EXTERNAL_CLOUD_RESOLVER'
+  | 'RECLIP_YT_DLP'
+  | 'META_GRAPH_API'
+  | 'INSTAGRAM_BUSINESS_DISCOVERY';
+
+export type UnifiedAcquisitionStage =
+  | 'URL_ACCEPTED'
+  | 'METADATA_EXTRACTED'
+  | 'MEDIA_RETRIEVED'
+  | 'VIDEO_ARCHIVED'
+  | 'READY_FOR_PUBLISHING'
+  | 'PUBLISHED'
+  | 'BLOCKED_OR_WAITING'
+  | 'FAILED'
+  | 'SKIPPED'
+  | 'AMBIGUOUS';
+
+export type UnifiedProcessingStatus =
+  | 'PENDING'
+  | 'QUEUED'
+  | 'RESOLVING'
+  | 'ARCHIVED_DRIVE'
+  | 'PUBLISHING'
+  | 'PUBLISHED'
+  | 'WAITING_MEDIA'
+  | 'DUPLICATE_BLOCKED'
+  | 'FAILED'
+  | 'SKIPPED'
+  | 'AMBIGUOUS';
+
+export interface UnifiedIngestionJob {
+  id: string;
+  sourceType: UnifiedIngestionSourceType;
+  sourceIdentifier: string;
+  contentIdentifier: string;
+  submittedAt: string;
+  updatedAt: string;
+  acquisitionStatus: string;
+  stage: UnifiedAcquisitionStage;
+  rightsConfirmed: boolean;
+  rightsProvenance: string;
+  duplicateFingerprint: string;
+  processingStatus: UnifiedProcessingStatus;
+  resolvedProvider?: string | null;
+  failureReason: string | null;
+  retryCount: number;
+  maxRetries: number;
+  driveFileId?: string | null;
+  driveFileUrl?: string | null;
+  youtubeVideoId?: string | null;
+  youtubeVideoUrl?: string | null;
+  canonicalUrl?: string | null;
+  titleOrCaption?: string | null;
+}
+
+export interface UnifiedIngestionDuplicateEvent {
+  fingerprint: string;
+  contentIdentifier: string;
+  sourceType: UnifiedIngestionSourceType;
+  reason: string;
+  timestamp: string;
+}
+
+export interface UnifiedIngestionOverview {
+  generatedAt: string;
+  sources: {
+    driveFifo: {
+      enabled: boolean;
+      connected: boolean;
+      folderId: string;
+      folderName: string;
+      total: number;
+      pending: number;
+      processing: number;
+      published: number;
+      failed: number;
+      skipped: number;
+      lastSyncedAt: string | null;
+    };
+    directUrl: {
+      total: number;
+      acceptedOrResolving: number;
+      archivedInDrive: number;
+      readyForPublishing: number;
+      waitingMedia: number;
+      published: number;
+      failed: number;
+      ambiguous: number;
+    };
+    profileMonitoring: {
+      totalProfiles: number;
+      activeProfiles: number;
+      pausedProfiles: number;
+      restrictedOrErrorProfiles: number;
+      configuredSources: number;
+      enabledSources: number;
+      pausedSources: number;
+      totalReelsDiscovered: number;
+      apifyConnected: boolean;
+    };
+  };
+  stages: {
+    urlAccepted: number;
+    metadataExtracted: number;
+    mediaRetrieved: number;
+    videoArchived: number;
+    readyForPublishing: number;
+    published: number;
+    waitingMedia: number;
+    duplicateBlocked: number;
+    failed: number;
+    retrying: number;
+    skipped: number;
+    ambiguous: number;
+  };
+  duplicates: {
+    totalDetected: number;
+    recentEvents: UnifiedIngestionDuplicateEvent[];
+  };
+  failuresAndRetries: {
+    failedCount: number;
+    retryingCount: number;
+    awaitingMediaCount: number;
+    ambiguousCount: number;
+  };
+  rights: {
+    standingActive: boolean;
+    policyVersion: string | null;
+    declaredAt: string | null;
+    confirmedJobsCount: number;
+    unconfirmedJobsCount: number;
+  };
+  apifyBudget: {
+    hardMonthlyCeilingUsd: number;
+    monthlySpentUsd: number;
+    monthlyRemainingUsd: number;
+    percentageUsed: number;
+    budgetExhausted: boolean;
+    activeAccountsCount: number;
+    totalUsageRecordsThisMonth: number;
+  };
+  jobs: UnifiedIngestionJob[];
 }
 
 

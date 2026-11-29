@@ -5,6 +5,7 @@ import { PipelineService } from '@/server/services/pipelineService';
 import { Repository } from '@/server/db/repository';
 import { ReelSubmissionPayload } from '@/types';
 import { extractReelShortcode } from '@/server/media/MediaResolver';
+import { buildSubmissionStageSummary } from '@/server/ingestion/unifiedIngestion';
 
 export async function POST(request: NextRequest) {
   const authError = requireAdminApi(request);
@@ -17,6 +18,8 @@ export async function POST(request: NextRequest) {
       reelUrl,
       directVideoUrl,
       driveFileId,
+      acquisitionProvider,
+      idempotencyKey,
       captionOverride,
       visibility,
       confirmedRights,
@@ -68,6 +71,8 @@ export async function POST(request: NextRequest) {
       reelUrl,
       directVideoUrl: directVideoUrl || undefined,
       driveFileId: driveFileId || undefined,
+      acquisitionProvider: acquisitionProvider || 'AUTO',
+      idempotencyKey: idempotencyKey || undefined,
       captionOverride: captionOverride || undefined,
       visibility: visibility || undefined,
       confirmedRights: Boolean(confirmedRights || standingRightsActive),
@@ -77,19 +82,27 @@ export async function POST(request: NextRequest) {
       sandbox: Boolean(sandbox),
     });
 
+    const stageSummary = buildSubmissionStageSummary(job);
     const isDuplicate = Boolean(job.youtube_video_id && job.status === 'COMPLETED' && job.id.startsWith('dup_'));
     const isPaused = job.status === 'MEDIA_AVAILABLE' && Boolean(job.error_details?.includes('Publishing schedule is currently paused'));
+    const isWaitingForMedia = job.status === 'WAITING_FOR_AUTHORIZED_MEDIA';
     const message = isDuplicate
       ? `Reel #${extraction.shortcode} was already published to YouTube (Video ID: ${job.youtube_video_id}). Duplicate upload prevented.`
       : isPaused
-      ? `Reel #${extraction.shortcode} received and media verified. Publishing schedule is currently paused (is_enabled = 0). Held in MEDIA_AVAILABLE without publishing.`
-      : `Reel #${extraction.shortcode} submitted successfully. Current state: ${job.status}`;
+      ? `Reel #${extraction.shortcode} received, archived/validated cleanly. Publishing schedule is currently paused (is_enabled = 0). Held ready without publishing.`
+      : isWaitingForMedia
+      ? stageSummary.honestMessage
+      : `Reel #${extraction.shortcode} processed (${stageSummary.currentStage}). Current state: ${job.status}`;
 
     return NextResponse.json(
       {
         success: true,
         duplicate: isDuplicate,
         paused: isPaused,
+        requiresManualMedia: stageSummary.requiresManualAction,
+        mediaRetrieved: stageSummary.mediaRetrieved,
+        stage: stageSummary.currentStage,
+        stageSummary,
         status: isDuplicate ? 'DUPLICATE_ALREADY_PUBLISHED' : job.status,
         message,
         youtube_video_id: job.youtube_video_id,

@@ -1,0 +1,462 @@
+'use client';
+
+import React, { useMemo, useState } from 'react';
+import Link from 'next/link';
+import {
+  Layers,
+  HardDrive,
+  Link2,
+  Users,
+  ShieldCheck,
+  ShieldAlert,
+  CopyCheck,
+  AlertTriangle,
+  RotateCw,
+  DollarSign,
+  ArrowUpRight,
+  ExternalLink,
+} from 'lucide-react';
+import {
+  UnifiedIngestionOverview,
+  UnifiedIngestionSourceType,
+  UnifiedIngestionJob,
+} from '@/types';
+import { formatRelativeTime } from '@/lib/utils';
+
+interface UnifiedIngestionPanelProps {
+  ingestion?: UnifiedIngestionOverview;
+}
+
+type SourceFilter = 'ALL' | UnifiedIngestionSourceType;
+
+const SOURCE_BADGE_MAP: Record<
+  UnifiedIngestionSourceType,
+  { label: string; badgeClass: string }
+> = {
+  DRIVE_FIFO: {
+    label: 'Drive FIFO',
+    badgeClass: 'bg-cyan-500/10 text-cyan-300 border-cyan-500/20',
+  },
+  DIRECT_REEL_URL: {
+    label: 'Direct URL',
+    badgeClass: 'bg-rose-500/10 text-rose-300 border-rose-500/20',
+  },
+  PROFILE_MONITOR: {
+    label: 'Profile Monitor',
+    badgeClass: 'bg-purple-500/10 text-purple-300 border-purple-500/20',
+  },
+};
+
+function getStageBadgeClass(job: UnifiedIngestionJob): string {
+  switch (job.stage) {
+    case 'PUBLISHED':
+      return 'bg-emerald-500/10 text-emerald-300 border-emerald-500/20';
+    case 'READY_FOR_PUBLISHING':
+    case 'VIDEO_ARCHIVED':
+      return 'bg-cyan-500/10 text-cyan-300 border-cyan-500/20';
+    case 'BLOCKED_OR_WAITING':
+      return 'bg-amber-500/10 text-amber-300 border-amber-500/20';
+    case 'FAILED':
+    case 'AMBIGUOUS':
+      return 'bg-rose-500/10 text-rose-300 border-rose-500/20';
+    case 'SKIPPED':
+      return 'bg-zinc-800 text-zinc-400 border-zinc-700';
+    default:
+      return 'bg-blue-500/10 text-blue-300 border-blue-500/20';
+  }
+}
+
+export function UnifiedIngestionPanel({ ingestion }: UnifiedIngestionPanelProps) {
+  const [sourceFilter, setSourceFilter] = useState<SourceFilter>('ALL');
+
+  const filteredJobs = useMemo(() => {
+    if (!ingestion?.jobs) return [];
+    if (sourceFilter === 'ALL') return ingestion.jobs.slice(0, 12);
+    return ingestion.jobs.filter((j) => j.sourceType === sourceFilter).slice(0, 12);
+  }, [ingestion, sourceFilter]);
+
+  if (!ingestion) {
+    return null;
+  }
+
+  const { sources, stages, duplicates, failuresAndRetries, rights, apifyBudget } = ingestion;
+
+  return (
+    <section
+      aria-label="Unified Multi-Source Ingestion Overview"
+      className="bg-zinc-900/60 border border-zinc-800 rounded-2xl p-5 sm:p-6 space-y-6"
+    >
+      {/* Panel Header */}
+      <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 border-b border-zinc-800 pb-4">
+        <div className="flex items-start sm:items-center gap-3">
+          <div className="w-9 h-9 rounded-xl bg-gradient-to-tr from-cyan-500/20 to-rose-500/20 border border-cyan-500/30 flex items-center justify-center text-cyan-300 shrink-0">
+            <Layers className="w-4 h-4" />
+          </div>
+          <div>
+            <h2 className="text-base sm:text-lg font-bold text-white">
+              Unified Multi-Source Ingestion
+            </h2>
+            <p className="text-xs text-zinc-400">
+              Live normalized state across Google Drive FIFO, Direct Reel URLs, and Public Profile Monitoring.
+            </p>
+          </div>
+        </div>
+        <div className="flex flex-wrap items-center gap-2 text-[11px]">
+          <span
+            className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full border font-semibold ${
+              rights.standingActive
+                ? 'bg-emerald-500/10 text-emerald-300 border-emerald-500/20'
+                : 'bg-amber-500/10 text-amber-300 border-amber-500/20'
+            }`}
+          >
+            {rights.standingActive ? (
+              <ShieldCheck className="w-3.5 h-3.5" />
+            ) : (
+              <ShieldAlert className="w-3.5 h-3.5" />
+            )}
+            Rights:{' '}
+            {rights.standingActive
+              ? `Confirmed (v${rights.policyVersion || '1.0.0'})`
+              : 'Confirmation Required'}
+          </span>
+          <span
+            className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full border font-semibold ${
+              apifyBudget.budgetExhausted
+                ? 'bg-rose-500/10 text-rose-300 border-rose-500/20'
+                : 'bg-zinc-800 text-zinc-200 border-zinc-700'
+            }`}
+          >
+            <DollarSign className="w-3.5 h-3.5 text-emerald-400" />
+            Apify: ${apifyBudget.monthlySpentUsd.toFixed(2)} / ${apifyBudget.hardMonthlyCeilingUsd.toFixed(2)}
+            {' • '}
+            <span className="text-emerald-300">
+              ${apifyBudget.monthlyRemainingUsd.toFixed(2)} left
+            </span>
+          </span>
+        </div>
+      </div>
+
+      {/* 3 Independent Ingestion Sources */}
+      <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
+        {/* Source 1: Drive FIFO */}
+        <div className="bg-zinc-950/70 border border-zinc-800 rounded-xl p-4 space-y-3">
+          <div className="flex items-center justify-between gap-2">
+            <div className="flex items-center gap-2">
+              <HardDrive className="w-4 h-4 text-cyan-400" />
+              <span className="text-xs font-bold uppercase tracking-wider text-zinc-300">
+                Drive FIFO Queue
+              </span>
+            </div>
+            <span
+              className={`text-[10px] px-2 py-0.5 rounded-full border font-semibold ${
+                sources.driveFifo.connected
+                  ? 'bg-emerald-500/10 text-emerald-300 border-emerald-500/20'
+                  : 'bg-amber-500/10 text-amber-300 border-amber-500/20'
+              }`}
+            >
+              {sources.driveFifo.connected ? 'Drive Connected' : 'Drive Disconnected'}
+            </span>
+          </div>
+          <div className="grid grid-cols-3 gap-2 text-center">
+            <div className="p-2 rounded-lg bg-zinc-900 border border-zinc-800/80">
+              <span className="text-lg font-bold text-white block">{sources.driveFifo.pending}</span>
+              <span className="text-[10px] text-zinc-400">Pending</span>
+            </div>
+            <div className="p-2 rounded-lg bg-zinc-900 border border-zinc-800/80">
+              <span className="text-lg font-bold text-emerald-400 block">{sources.driveFifo.published}</span>
+              <span className="text-[10px] text-zinc-400">Published</span>
+            </div>
+            <div className="p-2 rounded-lg bg-zinc-900 border border-zinc-800/80">
+              <span className="text-lg font-bold text-rose-400 block">
+                {sources.driveFifo.failed + sources.driveFifo.skipped}
+              </span>
+              <span className="text-[10px] text-zinc-400">Fail / Skip</span>
+            </div>
+          </div>
+          <div className="flex items-center justify-between text-[11px] text-zinc-400 pt-1">
+            <span className="truncate">Folder: {sources.driveFifo.folderName}</span>
+            <span className="shrink-0">Total: {sources.driveFifo.total}</span>
+          </div>
+        </div>
+
+        {/* Source 2: Direct Reel URL Submissions */}
+        <div className="bg-zinc-950/70 border border-zinc-800 rounded-xl p-4 space-y-3">
+          <div className="flex items-center justify-between gap-2">
+            <div className="flex items-center gap-2">
+              <Link2 className="w-4 h-4 text-rose-400" />
+              <span className="text-xs font-bold uppercase tracking-wider text-zinc-300">
+                Direct Reel URLs
+              </span>
+            </div>
+            <Link
+              href="/submit-reel"
+              className="text-[11px] text-rose-400 hover:text-rose-300 inline-flex items-center gap-0.5 font-medium"
+            >
+              Submit <ArrowUpRight className="w-3 h-3" />
+            </Link>
+          </div>
+          <div className="grid grid-cols-3 gap-2 text-center">
+            <div className="p-2 rounded-lg bg-zinc-900 border border-zinc-800/80">
+              <span className="text-lg font-bold text-cyan-300 block">
+                {sources.directUrl.archivedInDrive + sources.directUrl.acceptedOrResolving}
+              </span>
+              <span className="text-[10px] text-zinc-400">In Pipeline</span>
+            </div>
+            <div className="p-2 rounded-lg bg-zinc-900 border border-zinc-800/80">
+              <span className="text-lg font-bold text-amber-300 block">{sources.directUrl.waitingMedia}</span>
+              <span className="text-[10px] text-zinc-400">Awaiting Media</span>
+            </div>
+            <div className="p-2 rounded-lg bg-zinc-900 border border-zinc-800/80">
+              <span className="text-lg font-bold text-emerald-400 block">{sources.directUrl.published}</span>
+              <span className="text-[10px] text-zinc-400">Published</span>
+            </div>
+          </div>
+          <div className="flex items-center justify-between text-[11px] text-zinc-400 pt-1">
+            <span>Ready: {sources.directUrl.readyForPublishing}</span>
+            <span>Failed: {sources.directUrl.failed} • Total: {sources.directUrl.total}</span>
+          </div>
+        </div>
+
+        {/* Source 3: Monitored Instagram Profiles */}
+        <div className="bg-zinc-950/70 border border-zinc-800 rounded-xl p-4 space-y-3">
+          <div className="flex items-center justify-between gap-2">
+            <div className="flex items-center gap-2">
+              <Users className="w-4 h-4 text-purple-400" />
+              <span className="text-xs font-bold uppercase tracking-wider text-zinc-300">
+                Profile Monitoring
+              </span>
+            </div>
+            <Link
+              href="/profiles"
+              className="text-[11px] text-purple-400 hover:text-purple-300 inline-flex items-center gap-0.5 font-medium"
+            >
+              Manage <ArrowUpRight className="w-3 h-3" />
+            </Link>
+          </div>
+          <div className="grid grid-cols-3 gap-2 text-center">
+            <div className="p-2 rounded-lg bg-zinc-900 border border-zinc-800/80">
+              <span className="text-lg font-bold text-emerald-400 block">
+                {sources.profileMonitoring.activeProfiles}
+              </span>
+              <span className="text-[10px] text-zinc-400">Active</span>
+            </div>
+            <div className="p-2 rounded-lg bg-zinc-900 border border-zinc-800/80">
+              <span className="text-lg font-bold text-zinc-300 block">
+                {sources.profileMonitoring.pausedProfiles + sources.profileMonitoring.pausedSources}
+              </span>
+              <span className="text-[10px] text-zinc-400">Paused</span>
+            </div>
+            <div className="p-2 rounded-lg bg-zinc-900 border border-zinc-800/80">
+              <span className="text-lg font-bold text-purple-300 block">
+                {sources.profileMonitoring.totalReelsDiscovered}
+              </span>
+              <span className="text-[10px] text-zinc-400">Discovered</span>
+            </div>
+          </div>
+          <div className="flex items-center justify-between text-[11px] text-zinc-400 pt-1">
+            <span>
+              Sources: {sources.profileMonitoring.enabledSources}/{sources.profileMonitoring.configuredSources} on
+            </span>
+            <span>
+              {sources.profileMonitoring.apifyConnected ? 'Apify Configured' : 'Apify Idle'}
+            </span>
+          </div>
+        </div>
+      </div>
+
+      {/* Stage Breakdown & Guardrail Telemetry Row */}
+      <div className="grid grid-cols-1 lg:grid-cols-12 gap-4">
+        {/* Processing Stages */}
+        <div className="lg:col-span-7 bg-zinc-950/60 border border-zinc-800 rounded-xl p-4 space-y-3">
+          <div className="flex items-center justify-between text-xs">
+            <span className="font-bold uppercase tracking-wider text-zinc-300">
+              Processing Stages
+            </span>
+            <span className="text-zinc-400">Honest Pipeline Progression</span>
+          </div>
+          <div className="grid grid-cols-2 sm:grid-cols-5 gap-2 text-center">
+            {[
+              { label: 'Accepted', value: stages.urlAccepted, color: 'text-zinc-200' },
+              { label: 'Metadata', value: stages.metadataExtracted, color: 'text-blue-300' },
+              { label: 'Retrieved', value: stages.mediaRetrieved, color: 'text-indigo-300' },
+              { label: 'Archived', value: stages.videoArchived + stages.readyForPublishing, color: 'text-cyan-300' },
+              { label: 'Published', value: stages.published, color: 'text-emerald-400' },
+            ].map((st) => (
+              <div key={st.label} className="p-2 rounded-lg bg-zinc-900 border border-zinc-800">
+                <span className={`text-base font-bold block ${st.color}`}>{st.value}</span>
+                <span className="text-[10px] text-zinc-400">{st.label}</span>
+              </div>
+            ))}
+          </div>
+          <div className="flex flex-wrap items-center gap-3 pt-1 text-[11px] text-zinc-400">
+            <span className="inline-flex items-center gap-1 text-amber-300">
+              <CopyCheck className="w-3.5 h-3.5" />
+              Duplicates Blocked: <strong className="text-white">{duplicates.totalDetected}</strong>
+            </span>
+            <span className="inline-flex items-center gap-1 text-rose-300">
+              <AlertTriangle className="w-3.5 h-3.5" />
+              Failed: <strong className="text-white">{failuresAndRetries.failedCount}</strong>
+            </span>
+            <span className="inline-flex items-center gap-1 text-cyan-300">
+              <RotateCw className="w-3.5 h-3.5" />
+              Retries Active: <strong className="text-white">{failuresAndRetries.retryingCount}</strong>
+            </span>
+            <span className="text-zinc-400">
+              Waiting Media: <strong className="text-white">{failuresAndRetries.awaitingMediaCount}</strong>
+            </span>
+          </div>
+        </div>
+
+        {/* Apify Budget & Rights Compliance Card */}
+        <div className="lg:col-span-5 bg-zinc-950/60 border border-zinc-800 rounded-xl p-4 space-y-3">
+          <div className="flex items-center justify-between text-xs">
+            <span className="font-bold uppercase tracking-wider text-zinc-300">
+              Apify Budget &amp; Compliance
+            </span>
+            <Link href="/settings" className="text-cyan-400 hover:underline font-medium">
+              Configure
+            </Link>
+          </div>
+          <div className="space-y-1.5">
+            <div className="flex items-center justify-between text-xs">
+              <span className="text-zinc-400">
+                Spent this month:{' '}
+                <strong className="text-white">${apifyBudget.monthlySpentUsd.toFixed(2)}</strong>
+              </span>
+              <span className="text-emerald-300 font-semibold">
+                Remaining: ${apifyBudget.monthlyRemainingUsd.toFixed(2)} / $
+                {apifyBudget.hardMonthlyCeilingUsd.toFixed(2)}
+              </span>
+            </div>
+            <div className="w-full h-2 rounded-full bg-zinc-800 overflow-hidden">
+              <div
+                className={`h-full rounded-full transition-all duration-500 ${
+                  apifyBudget.percentageUsed >= 90
+                    ? 'bg-rose-500'
+                    : apifyBudget.percentageUsed >= 60
+                    ? 'bg-amber-400'
+                    : 'bg-emerald-500'
+                }`}
+                style={{ width: `${Math.min(100, apifyBudget.percentageUsed)}%` }}
+              />
+            </div>
+          </div>
+          <div className="flex items-center justify-between text-[11px] text-zinc-400 pt-1 border-t border-zinc-800/80">
+            <span>
+              Rights Confirmed Jobs:{' '}
+              <strong className="text-emerald-300">{rights.confirmedJobsCount}</strong>
+              {rights.unconfirmedJobsCount > 0 ? ` (${rights.unconfirmedJobsCount} unconfirmed)` : ''}
+            </span>
+            <span>Accounts: {apifyBudget.activeAccountsCount}</span>
+          </div>
+        </div>
+      </div>
+
+      {/* Normalized Cross-Source Job Feed */}
+      <div className="space-y-3">
+        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+          <h3 className="text-xs font-bold uppercase tracking-wider text-zinc-300">
+            Recent Normalized Ingestion Jobs ({filteredJobs.length})
+          </h3>
+          <div className="flex flex-wrap items-center gap-1.5" role="group" aria-label="Filter ingestion source">
+            {(
+              [
+                { key: 'ALL', label: 'All Sources' },
+                { key: 'DRIVE_FIFO', label: 'Drive FIFO' },
+                { key: 'DIRECT_REEL_URL', label: 'Direct URL' },
+                { key: 'PROFILE_MONITOR', label: 'Profile Monitor' },
+              ] as ReadonlyArray<{ key: SourceFilter; label: string }>
+            ).map((tab) => (
+              <button
+                key={tab.key}
+                type="button"
+                onClick={() => setSourceFilter(tab.key)}
+                className={`px-2.5 py-1 rounded-lg text-[11px] font-medium border transition-colors ${
+                  sourceFilter === tab.key
+                    ? 'bg-cyan-500/15 text-cyan-300 border-cyan-500/30'
+                    : 'bg-zinc-900 text-zinc-400 border-zinc-800 hover:text-zinc-200'
+                }`}
+              >
+                {tab.label}
+              </button>
+            ))}
+          </div>
+        </div>
+
+        {filteredJobs.length === 0 ? (
+          <div className="p-4 rounded-xl bg-zinc-950/60 border border-zinc-800 text-center text-xs text-zinc-500">
+            No ingestion jobs recorded for this source filter yet.
+          </div>
+        ) : (
+          <div className="space-y-2">
+            {filteredJobs.map((job) => {
+              const srcMeta = SOURCE_BADGE_MAP[job.sourceType];
+              return (
+                <div
+                  key={`${job.sourceType}-${job.id}`}
+                  className="p-3 rounded-xl bg-zinc-950/70 border border-zinc-800/90 flex flex-col sm:flex-row sm:items-center justify-between gap-2 text-xs"
+                >
+                  <div className="min-w-0 space-y-1">
+                    <div className="flex flex-wrap items-center gap-2">
+                      <span
+                        className={`px-2 py-0.5 rounded-full text-[10px] font-semibold border ${srcMeta.badgeClass}`}
+                      >
+                        {srcMeta.label}
+                      </span>
+                      <span
+                        className={`px-2 py-0.5 rounded-full text-[10px] font-semibold border ${getStageBadgeClass(job)}`}
+                      >
+                        {job.stage.replace(/_/g, ' ')}
+                      </span>
+                      <span className="font-mono text-[11px] text-white truncate max-w-[180px]">
+                        {job.contentIdentifier}
+                      </span>
+                      {job.rightsConfirmed && (
+                        <span className="text-[10px] text-emerald-400 font-medium">✓ Rights</span>
+                      )}
+                      {job.retryCount > 0 && (
+                        <span className="text-[10px] text-amber-300 font-mono">
+                          Retries: {job.retryCount}/{job.maxRetries}
+                        </span>
+                      )}
+                    </div>
+                    <p className="text-[11px] text-zinc-400 truncate">
+                      Fingerprint: <span className="font-mono">{job.duplicateFingerprint}</span> •{' '}
+                      {job.acquisitionStatus} • {formatRelativeTime(job.updatedAt || job.submittedAt)}
+                    </p>
+                    {job.failureReason && (
+                      <p className="text-[11px] text-rose-300 break-words">{job.failureReason}</p>
+                    )}
+                  </div>
+
+                  <div className="flex items-center gap-2 shrink-0 text-[11px]">
+                    {job.driveFileUrl && (
+                      <a
+                        href={job.driveFileUrl}
+                        target="_blank"
+                        rel="noreferrer"
+                        className="inline-flex items-center gap-1 px-2 py-1 rounded bg-zinc-900 border border-zinc-700 text-cyan-300 hover:bg-zinc-800"
+                      >
+                        Drive <ExternalLink className="w-2.5 h-2.5" />
+                      </a>
+                    )}
+                    {job.youtubeVideoUrl && (
+                      <a
+                        href={job.youtubeVideoUrl}
+                        target="_blank"
+                        rel="noreferrer"
+                        className="inline-flex items-center gap-1 px-2 py-1 rounded bg-zinc-900 border border-zinc-700 text-emerald-300 hover:bg-zinc-800"
+                      >
+                        Short <ExternalLink className="w-2.5 h-2.5" />
+                      </a>
+                    )}
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+        )}
+      </div>
+    </section>
+  );
+}

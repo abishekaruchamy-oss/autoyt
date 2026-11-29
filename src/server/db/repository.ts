@@ -4596,6 +4596,63 @@ export class Repository {
     }
   }
 
+  /**
+   * Marks a Drive FIFO queue item as SKIPPED when the underlying Drive file is deleted,
+   * trashed, moved out of the configured folder, or permanently invalid.
+   * Clears any active execution lease so FIFO advances cleanly to the next item.
+   */
+  static async skipDriveQueueItem(
+    driveFileId: string,
+    errorDetails: string,
+    leaseToken?: string
+  ): Promise<boolean> {
+    const nowIso = new Date().toISOString();
+    const d1 = getD1Database();
+    if (d1) {
+      const query = leaseToken
+        ? `
+          UPDATE drive_video_queue
+          SET queue_status = 'SKIPPED',
+              lease_token = NULL,
+              lease_expires_at = NULL,
+              error_details = ?,
+              updated_at = ?
+          WHERE drive_file_id = ?
+            AND (lease_token = ? OR queue_status IN ('PENDING', 'PROCESSING'))
+        `
+        : `
+          UPDATE drive_video_queue
+          SET queue_status = 'SKIPPED',
+              lease_token = NULL,
+              lease_expires_at = NULL,
+              error_details = ?,
+              updated_at = ?
+          WHERE drive_file_id = ?
+            AND queue_status IN ('PENDING', 'PROCESSING', 'FAILED')
+        `;
+      const stmt = d1.prepare(query);
+      const res = leaseToken
+        ? await stmt.bind(errorDetails, nowIso, driveFileId, leaseToken).run()
+        : await stmt.bind(errorDetails, nowIso, driveFileId).run();
+      return (res.meta?.changes ?? 0) > 0;
+    }
+
+    const item = store.driveVideoQueue.find((x) => x.drive_file_id === driveFileId);
+    if (!item) return false;
+    if (
+      item.queue_status === 'PUBLISHED' ||
+      (leaseToken && item.queue_status === 'PROCESSING' && item.lease_token && item.lease_token !== leaseToken)
+    ) {
+      return false;
+    }
+    item.queue_status = 'SKIPPED';
+    item.lease_token = null;
+    item.lease_expires_at = null;
+    item.error_details = errorDetails;
+    item.updated_at = nowIso;
+    return true;
+  }
+
   // ==========================================
   // Configurable Publishing Schedule Settings
   // ==========================================
@@ -7293,6 +7350,86 @@ export class Repository {
       const totalUsd = matches.reduce((sum, r) => sum + r.charge_usd, 0);
       return { totalUsd, recordsCount: matches.length };
     }
+  }
+
+  /**
+   * Computes current UTC calendar month Apify spend and remaining budget across
+   * either a specific account or the entire workspace against the hard $5.00/mo ceiling.
+   */
+  static async getApifyMonthlyBudgetSummary(accountId?: string): Promise<{
+    hardMonthlyCeilingUsd: number;
+    monthlySpentUsd: number;
+    monthlyRemainingUsd: number;
+    totalUsageRecordsThisMonth: number;
+    accountSpentUsd: number;
+  }> {
+    const HARD_CEILING = 5.0;
+    const now = new Date();
+    const monthStartIso = `${now.getUTCFullYear()}-${String(now.getUTCMonth() + 1).padStart(2, '0')}-01T00:00:00.000Z`;
+    const accounts = await this.listApifyAccounts();
+    const activeAccounts = accounts.filter((a) => a.is_active);
+    const configuredMonthlyMax = activeAccounts.reduce(
+      (maxSum, acc) => maxSum + Math.min(Math.max(0, Number(acc.monthly_budget_usd || 0)), HARD_CEILING),
+      0
+    );
+    const effectiveCeiling =
+      activeAccounts.length > 0 ? Math.min(HARD_CEILING, configuredMonthlyMax || HARD_CEILING) : HARD_CEILING;
+
+    const d1 = getD1Database();
+    let recordsTotalAllUsd = 0;
+    let recordsCount = 0;
+    let recordsAccountUsd = 0;
+
+    if (d1) {
+      const globalRow = await d1
+        .prepare(
+          'SELECT COALESCE(SUM(charge_usd), 0) as totalUsd, COUNT(*) as count FROM apify_usage_records WHERE recorded_at >= ?'
+        )
+        .bind(monthStartIso)
+        .first<any>();
+      recordsTotalAllUsd = Number(globalRow?.totalUsd || 0);
+      recordsCount = Number(globalRow?.count || 0);
+
+      if (accountId) {
+        const accRow = await d1
+          .prepare(
+            'SELECT COALESCE(SUM(charge_usd), 0) as totalUsd FROM apify_usage_records WHERE apify_account_id = ? AND recorded_at >= ?'
+          )
+          .bind(accountId, monthStartIso)
+          .first<any>();
+        recordsAccountUsd = Number(accRow?.totalUsd || 0);
+      }
+    } else {
+      const monthRecords = store.apifyUsageRecords.filter((r) => r.recorded_at >= monthStartIso);
+      recordsTotalAllUsd = monthRecords.reduce((sum, r) => sum + Number(r.charge_usd || 0), 0);
+      recordsCount = monthRecords.length;
+      if (accountId) {
+        recordsAccountUsd = monthRecords
+          .filter((r) => r.apify_account_id === accountId)
+          .reduce((sum, r) => sum + Number(r.charge_usd || 0), 0);
+      }
+    }
+
+    const accountFieldTotalUsd = accounts.reduce(
+      (sum, acc) => sum + Math.max(0, Number(acc.current_month_usage_usd || 0)),
+      0
+    );
+    const targetAcc = accountId ? accounts.find((a) => a.id === accountId) : undefined;
+    const accountSpentUsd = targetAcc
+      ? Math.max(Number(targetAcc.current_month_usage_usd || 0), recordsAccountUsd)
+      : 0;
+
+    // Reconcile ledger sum and persisted account counter defensively (never under-report spend)
+    const monthlySpentUsd = Number(Math.max(recordsTotalAllUsd, accountFieldTotalUsd).toFixed(4));
+    const monthlyRemainingUsd = Number(Math.max(0, effectiveCeiling - monthlySpentUsd).toFixed(4));
+
+    return {
+      hardMonthlyCeilingUsd: HARD_CEILING,
+      monthlySpentUsd,
+      monthlyRemainingUsd,
+      totalUsageRecordsThisMonth: recordsCount,
+      accountSpentUsd: Number(accountSpentUsd.toFixed(4)),
+    };
   }
 
   // --- Old Videos Publishing Settings ---

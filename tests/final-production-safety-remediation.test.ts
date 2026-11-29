@@ -355,13 +355,15 @@ async function runTests() {
     await Repository.updatePublishingScheduleSettings({ is_enabled: true });
     await Repository.updateAutomationSettings({ default_visibility: 'private' });
 
+    const futureVisDate = new Date(Date.now() + 48 * 3600 * 1000).toISOString().slice(0, 10);
+
     const prodSubPrivate = await PipelineService.processSubmission(
       {
         reelUrl: 'https://www.instagram.com/reel/VisProdPriv01/',
         directVideoUrl: 'https://example.com/vis.mp4',
         confirmedRights: true,
       },
-      { nowMs: istTimeToUtcMs('2026-11-29', '12:00') }
+      { nowMs: istTimeToUtcMs(futureVisDate, '12:00') }
     );
     assert.strictEqual(prodSubPrivate.status, 'COMPLETED');
     assert.strictEqual(sentPrivacies[sentPrivacies.length - 1], 'private', 'Omitted visibility must honor automation.default_visibility=private in Production');
@@ -394,7 +396,7 @@ async function runTests() {
     });
     const retried = await PipelineService.retryJob(jobToRetry.id, {
       visibility: 'public',
-      nowMs: istTimeToUtcMs('2026-11-29', '18:30'),
+      nowMs: istTimeToUtcMs(futureVisDate, '18:30'),
     });
     assert.strictEqual(retried.status, 'COMPLETED');
     assert.strictEqual(sentPrivacies[sentPrivacies.length - 1], 'private', 'Staging retryJob must enforce private visibility');
