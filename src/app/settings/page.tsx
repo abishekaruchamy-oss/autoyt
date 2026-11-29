@@ -140,6 +140,11 @@ function SettingsContent() {
     router.replace('/settings', { scroll: false });
   };
 
+  const reauthBothStep = searchParams.get('reauth_both');
+  const handleDismissReauthFlow = () => {
+    router.replace('/settings', { scroll: false });
+  };
+
   const handleSignOut = async () => {
     await authFetch('/api/auth/session', { method: 'DELETE' });
     redirectToPath('/login');
@@ -203,6 +208,8 @@ function SettingsContent() {
         cronSchedule={cronSchedule}
         isPassive={isPassive}
         oauthBanner={activeOAuthBanner}
+        reauthBothStep={reauthBothStep}
+        onDismissReauthFlow={handleDismissReauthFlow}
         onDismissOAuthBanner={handleDismissOAuthBanner}
         onUpdate={fetchData}
       />

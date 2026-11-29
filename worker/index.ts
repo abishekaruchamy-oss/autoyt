@@ -12,6 +12,7 @@ import { extractReelShortcode, MediaResolver } from '../src/server/media/MediaRe
 import {
   getValidDriveAccessToken,
   getValidYouTubeAccessToken,
+  runScheduledOAuthRenewalCheck,
 } from '../src/server/services/googleAuthService';
 import { GoogleDriveService } from '../src/server/services/googleDriveService';
 import { YouTubeService } from '../src/server/services/youtubeService';
@@ -699,6 +700,18 @@ export default {
         try {
           const nowMs = event.scheduledTime || Date.now();
           const cronExpr = event.cron || '';
+
+          // Monitor Google OAuth Testing-mode grants independently of publishing gate so
+          // renewal warnings and monitor failures alert operators even while publishing is paused.
+          try {
+            await runScheduledOAuthRenewalCheck({ nowMs });
+          } catch (oauthMonitorErr) {
+            console.warn(
+              `[Cloudflare Cron] OAuth renewal monitor check error:`,
+              oauthMonitorErr instanceof Error ? oauthMonitorErr.message : String(oauthMonitorErr)
+            );
+          }
+
           const gate = await GlobalPublishingGateService.evaluatePublishGate({ nowMs });
 
           // Hard global pause, daily/weekly cap, interval & slot boundary across every scheduled trigger

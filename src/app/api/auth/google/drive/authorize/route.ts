@@ -26,12 +26,14 @@ export async function GET(request: NextRequest) {
 
   const redirectUri =
     process.env.GOOGLE_REDIRECT_URI || `${request.nextUrl.origin}/api/auth/google/callback`;
+  const flow = request.nextUrl.searchParams.get('flow')?.trim().toLowerCase();
+  const provider = flow === 'both' ? 'google_drive:reauth_both' : 'google_drive';
 
   try {
     const { url, state } = getGoogleDriveAuthUrl(redirectUri);
 
-    // Persist OAuth CSRF state binding service to 'google_drive'
-    await Repository.saveOAuthState(state, redirectUri, 600000, 'google_drive');
+    // Persist OAuth CSRF state binding service to 'google_drive' (preserving optional reauth_both flow tag)
+    await Repository.saveOAuthState(state, redirectUri, 600000, provider);
 
     const signedCookieState = signOAuthStateCookieValue(state, auth.session.jti);
     const response = NextResponse.redirect(url, { headers: NO_STORE_HEADERS });

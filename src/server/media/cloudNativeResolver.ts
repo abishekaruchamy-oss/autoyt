@@ -56,7 +56,8 @@ async function performPublicHttpsGet(
   targetUrl: string,
   extraHeaders?: Record<string, string>,
   timeoutMs: number = 12000,
-  externalSignal?: AbortSignal
+  externalSignal?: AbortSignal,
+  fetchFn: typeof fetch = fetch
 ): Promise<PublicHttpResponse> {
   if (externalSignal?.aborted) {
     throw new Error('[ABORT] Outbound request cancelled before dispatch: ' + (externalSignal.reason || 'aborted'));
@@ -75,7 +76,7 @@ async function performPublicHttpsGet(
     });
   }
   try {
-    const res = await fetch(targetUrl, {
+    const res = await fetchFn(targetUrl, {
       method: 'GET',
       headers,
       redirect: 'follow',
@@ -341,9 +342,11 @@ export class CloudNativePublicReelProvider implements IMediaProvider {
       username?: string;
       sandbox?: boolean;
       queueContext?: { itemId: string; leaseToken: string };
+      fetchFn?: typeof fetch;
     }
   ): Promise<MediaResolutionResult> {
     const canonicalUrl = `https://www.instagram.com/reel/${shortcode}/`;
+    const fetchImpl = options?.fetchFn || fetch;
 
     // 1. Circuit Breaker Check to protect upstream against repeated failures
     const cbCheck = publicResolverCircuitBreaker.canExecute();
@@ -383,7 +386,7 @@ export class CloudNativePublicReelProvider implements IMediaProvider {
 
     try {
       // 3. Obtain anonymous public session cookies from Instagram landing page
-      const initRes = await performPublicHttpsGet('https://www.instagram.com/', undefined, 10000);
+      const initRes = await performPublicHttpsGet('https://www.instagram.com/', undefined, 10000, undefined, fetchImpl);
       if (initRes.status === 429) {
         publicResolverCircuitBreaker.recordFailure(
           'RATE_LIMITED',
@@ -410,7 +413,9 @@ export class CloudNativePublicReelProvider implements IMediaProvider {
       const postRes = await performPublicHttpsGet(
         `https://www.instagram.com/p/${shortcode}`,
         cookieHeader ? { Cookie: cookieHeader } : undefined,
-        12000
+        12000,
+        undefined,
+        fetchImpl
       );
 
       // 5. Handle HTTP 404 (Media Not Found)

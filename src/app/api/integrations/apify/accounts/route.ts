@@ -4,6 +4,7 @@ import { requireAdminApi } from '@/lib/auth';
 import { NO_STORE_HEADERS, sanitizeErrorMessage } from '@/lib/security';
 import { Repository } from '@/server/db/repository';
 import { ApifyService, validateApifyMonthlyBudget } from '@/server/services/apifyService';
+import { ApifyReelFallbackProvider } from '@/server/media/apifyFallbackProvider';
 import { encryptToken, decryptToken } from '@/lib/crypto';
 import { ApifyAccount, ApifyAccountPublicDto } from '@/types';
 
@@ -11,14 +12,22 @@ export const runtime = 'nodejs';
 
 /**
  * GET /api/integrations/apify/accounts
- * Lists all connected Apify accounts with masked token previews.
+ * Lists all connected Apify accounts with masked token previews and budget telemetry.
  */
 export async function GET(req: NextRequest) {
   const authError = requireAdminApi(req);
   if (authError) return authError;
 
   try {
-    const accounts = await Repository.listApifyAccounts();
+    const envSecretConfigured = Boolean(process.env.APIFY_API_TOKEN?.trim());
+    if (envSecretConfigured) {
+      await ApifyReelFallbackProvider.ensureApifyAccountFromEnvSecret().catch(() => null);
+    }
+
+    const [accounts, budgetSummary] = await Promise.all([
+      Repository.listApifyAccounts(),
+      Repository.getApifyMonthlyBudgetSummary(),
+    ]);
 
     const dtos: ApifyAccountPublicDto[] = accounts.map((acc) => {
       let preview = '••••••••';
@@ -49,7 +58,15 @@ export async function GET(req: NextRequest) {
       };
     });
 
-    return NextResponse.json({ success: true, accounts: dtos }, { headers: NO_STORE_HEADERS });
+    return NextResponse.json(
+      {
+        success: true,
+        accounts: dtos,
+        envSecretConfigured,
+        budgetSummary,
+      },
+      { headers: NO_STORE_HEADERS }
+    );
   } catch (err: unknown) {
     return NextResponse.json(
       { success: false, error: sanitizeErrorMessage(err, 'Failed to list Apify accounts') },
@@ -60,7 +77,7 @@ export async function GET(req: NextRequest) {
 
 /**
  * POST /api/integrations/apify/accounts
- * Connects, validates, encrypts, and registers a new Apify account.
+ * Connects, validates, encrypts, and registers a new Apify account (or syncs APIFY_API_TOKEN).
  */
 export async function POST(req: NextRequest) {
   const authError = requireAdminApi(req);
@@ -68,7 +85,13 @@ export async function POST(req: NextRequest) {
 
   try {
     const body: any = await req.json();
-    const { accountName, apiToken, monthlyBudgetUsd = 5.0, isDefault = false } = body;
+    const {
+      accountName,
+      apiToken,
+      monthlyBudgetUsd = 5.0,
+      isDefault = false,
+      syncWorkerSecret = false,
+    } = body;
 
     const budgetCheck = validateApifyMonthlyBudget(monthlyBudgetUsd, 5.0);
     if (!budgetCheck.ok) {
@@ -79,15 +102,25 @@ export async function POST(req: NextRequest) {
     }
     const safeBudgetUsd = budgetCheck.value;
 
-    if (!apiToken || typeof apiToken !== 'string' || apiToken.trim().length === 0) {
+    const rawCandidate =
+      syncWorkerSecret && !apiToken ? process.env.APIFY_API_TOKEN || '' : apiToken || '';
+
+    if (typeof rawCandidate !== 'string' || rawCandidate.trim().length === 0) {
       return NextResponse.json(
-        { success: false, error: 'Apify API token is required.' },
+        {
+          success: false,
+          error: syncWorkerSecret
+            ? 'Worker secret APIFY_API_TOKEN is not configured.'
+            : 'Apify API token is required.',
+        },
         { status: 400, headers: NO_STORE_HEADERS }
       );
     }
 
-    const cleanToken = apiToken.trim();
-    const cleanName = (accountName || 'Apify Account').trim();
+    const cleanToken = rawCandidate.trim();
+    const cleanName = (
+      accountName || (syncWorkerSecret ? 'Production Apify (Worker Secret)' : 'Apify Account')
+    ).trim();
 
     // 1. Live Validation against Apify API
     const validation = await ApifyService.validateToken(cleanToken);
@@ -149,7 +182,17 @@ export async function POST(req: NextRequest) {
       await Repository.addApifyAccount(newAccount);
     }
 
-    const savedAccount = await Repository.getApifyAccount(targetId);
+    const [savedAccount, budgetSummary] = await Promise.all([
+      Repository.getApifyAccount(targetId),
+      Repository.getApifyMonthlyBudgetSummary(),
+    ]);
+
+    await Repository.logActivity(
+      'SETTINGS_UPDATED',
+      `Apify account "${cleanName}" (@${validation.user.username}) verified and connected ($${safeBudgetUsd.toFixed(2)}/mo cap)`,
+      undefined,
+      { accountId: targetId, username: validation.user.username, monthlyBudgetUsd: safeBudgetUsd }
+    );
 
     const dto: ApifyAccountPublicDto = {
       id: targetId,
@@ -171,8 +214,9 @@ export async function POST(req: NextRequest) {
     return NextResponse.json(
       {
         success: true,
-        message: `Apify account @${validation.user.username} connected successfully.`,
+        message: `Apify account @${validation.user.username} connected securely.`,
         account: dto,
+        budgetSummary,
       },
       { headers: NO_STORE_HEADERS }
     );

@@ -19,6 +19,12 @@ import { fetchJsonWithTimeout } from '@/lib/apiClient';
 
 export function ApifyAccountsSection() {
   const [accounts, setAccounts] = useState<ApifyAccountPublicDto[]>([]);
+  const [envSecretConfigured, setEnvSecretConfigured] = useState(false);
+  const [budgetSummary, setBudgetSummary] = useState<{
+    hardMonthlyCeilingUsd: number;
+    monthlySpentUsd: number;
+    monthlyRemainingUsd: number;
+  } | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [successMsg, setSuccessMsg] = useState<string | null>(null);
@@ -39,11 +45,19 @@ export function ApifyAccountsSection() {
       const res = await fetchJsonWithTimeout<{
         success: boolean;
         accounts?: ApifyAccountPublicDto[];
+        envSecretConfigured?: boolean;
+        budgetSummary?: {
+          hardMonthlyCeilingUsd: number;
+          monthlySpentUsd: number;
+          monthlyRemainingUsd: number;
+        };
         error?: string;
       }>('/api/integrations/apify/accounts');
 
       if (res.ok && res.data?.success && res.data.accounts) {
         setAccounts(res.data.accounts);
+        setEnvSecretConfigured(Boolean(res.data.envSecretConfigured));
+        setBudgetSummary(res.data.budgetSummary || null);
         setError(null);
       } else {
         setError(res.error || res.data?.error || 'Failed to load Apify accounts');
@@ -52,6 +66,30 @@ export function ApifyAccountsSection() {
       setLoading(false);
     }
   }, []);
+
+  const handleSyncWorkerSecret = async () => {
+    try {
+      setActionInProgress('worker-secret');
+      setError(null);
+      setSuccessMsg(null);
+      const res = await fetchJsonWithTimeout<{ success: boolean; message?: string; error?: string }>(
+        '/api/integrations/apify/accounts',
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ syncWorkerSecret: true, isDefault: true, monthlyBudgetUsd: 5.0 }),
+        }
+      );
+      if (res.ok && res.data?.success) {
+        setSuccessMsg(res.data.message || 'Worker secret APIFY_API_TOKEN synced into encrypted D1 account.');
+        await fetchAccounts();
+      } else {
+        setError(res.error || res.data?.error || 'Failed to sync Worker secret APIFY_API_TOKEN.');
+      }
+    } finally {
+      setActionInProgress(null);
+    }
+  };
 
   useEffect(() => {
     fetchAccounts();
@@ -206,6 +244,28 @@ export function ApifyAccountsSection() {
         </div>
       )}
 
+      {/* Workspace Budget & Secret Status Summary */}
+      <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 text-xs bg-zinc-950/60 border border-zinc-800/80 rounded-2xl p-3.5">
+        <div className="flex items-center justify-between sm:block">
+          <span className="text-zinc-400 block">Monthly Hard Budget Cap</span>
+          <span className="font-bold text-white mt-0.5 block">
+            ${(budgetSummary?.monthlySpentUsd ?? 0).toFixed(2)} / ${(budgetSummary?.hardMonthlyCeilingUsd ?? 5).toFixed(2)} USD
+          </span>
+        </div>
+        <div className="flex items-center justify-between sm:block">
+          <span className="text-zinc-400 block">Remaining Budget</span>
+          <span className="font-bold text-emerald-400 mt-0.5 block">
+            ${(budgetSummary?.monthlyRemainingUsd ?? 5).toFixed(2)} USD
+          </span>
+        </div>
+        <div className="flex items-center justify-between sm:block">
+          <span className="text-zinc-400 block">Worker Secret (APIFY_API_TOKEN)</span>
+          <span className={`font-semibold mt-0.5 block ${envSecretConfigured ? 'text-emerald-400' : 'text-amber-300'}`}>
+            {envSecretConfigured ? 'Configured on Worker' : 'Not Set on Worker'}
+          </span>
+        </div>
+      </div>
+
       {/* Account List */}
       <div className="space-y-3">
         {loading ? (
@@ -214,12 +274,42 @@ export function ApifyAccountsSection() {
             <span>Loading connected accounts...</span>
           </div>
         ) : accounts.length === 0 ? (
-          <div className="bg-zinc-950/60 border border-dashed border-zinc-800 rounded-2xl p-8 text-center">
-            <KeyRound className="w-8 h-8 text-zinc-600 mx-auto mb-2" />
-            <p className="text-xs font-medium text-zinc-400">No Apify accounts connected yet.</p>
-            <p className="text-[11px] text-zinc-500 mt-1">
-              Add your Apify API token to start automated Instagram Reel discovery and historical backfill.
-            </p>
+          <div className="bg-amber-500/5 border border-amber-500/30 rounded-2xl p-6 text-center space-y-3">
+            <KeyRound className="w-8 h-8 text-amber-400 mx-auto" />
+            <div className="space-y-1 max-w-lg mx-auto">
+              <p className="text-xs font-bold text-amber-200">
+                One-Time Apify Credential Setup Required for Fallback &amp; Profile Recovery
+              </p>
+              <p className="text-[11px] text-zinc-300 leading-relaxed">
+                Public Instagram URL probes are frequently rate-limited or login-gated. Enter your Apify API token once below (validated live against <code className="text-zinc-100">/v2/users/me</code> and stored AES-256-GCM encrypted with a strict $5.00/mo ceiling), or configure <code className="text-zinc-100">APIFY_API_TOKEN</code> via Wrangler secrets.
+              </p>
+            </div>
+            <div className="flex flex-wrap items-center justify-center gap-2.5 pt-1">
+              <button
+                type="button"
+                onClick={() => {
+                  setModalError(null);
+                  setIsDefault(true);
+                  setAccountName('Production Apify');
+                  setIsModalOpen(true);
+                }}
+                className="px-4 py-2 rounded-xl text-xs font-bold bg-amber-500 hover:bg-amber-400 text-zinc-950 inline-flex items-center gap-2 transition-all"
+              >
+                <Plus className="w-3.5 h-3.5" />
+                <span>Enter Apify Token Once</span>
+              </button>
+              {envSecretConfigured && (
+                <button
+                  type="button"
+                  disabled={actionInProgress === 'worker-secret'}
+                  onClick={handleSyncWorkerSecret}
+                  className="px-4 py-2 rounded-xl text-xs font-semibold bg-zinc-900 hover:bg-zinc-800 text-zinc-200 border border-zinc-700 inline-flex items-center gap-2"
+                >
+                  <RefreshCw className={`w-3.5 h-3.5 ${actionInProgress === 'worker-secret' ? 'animate-spin' : ''}`} />
+                  <span>Sync Worker Secret Account</span>
+                </button>
+              )}
+            </div>
           </div>
         ) : (
           accounts.map((acc) => (

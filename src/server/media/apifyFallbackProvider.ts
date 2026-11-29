@@ -14,7 +14,7 @@ import { randomUUID } from 'node:crypto';
 import type { IMediaProvider, MediaResolutionResult, MediaResolutionStatus } from './MediaResolver';
 import { ApifyDatasetItem, ApifyService } from '../services/apifyService';
 import { Repository } from '../db/repository';
-import { decryptToken } from '@/lib/crypto';
+import { decryptToken, encryptToken } from '@/lib/crypto';
 import { sanitizeErrorMessage } from '@/lib/security';
 import { calculateExponentialBackoff } from './rateLimiter';
 import {
@@ -270,17 +270,109 @@ export class ApifyReelFallbackProvider implements IMediaProvider {
   readonly providerName = 'APIFY_FALLBACK';
 
   private static inFlightResolves = new Map<string, Promise<MediaResolutionResult>>();
+  private static secretSyncPromise: Promise<ApifyAccount | null> | null = null;
+
+  /**
+   * Provisions a persistent, encrypted `apify_accounts` row when `APIFY_API_TOKEN`
+   * Worker secret is configured and D1 has no active Apify account yet, so secret-only
+   * environments inherit full atomic $5.00/mo budget reservations and UI telemetry.
+   */
+  static async ensureApifyAccountFromEnvSecret(
+    fetchFn: typeof fetch = fetch
+  ): Promise<ApifyAccount | null> {
+    const envToken = process.env.APIFY_API_TOKEN?.trim();
+    if (!envToken) return null;
+
+    const accounts = await Repository.listApifyAccounts().catch(() => [] as ApifyAccount[]);
+    const activeExisting = accounts.find(
+      (a: ApifyAccount) => a.is_active && a.connection_status !== 'DISCONNECTED' && Boolean(a.encrypted_api_token)
+    );
+    if (activeExisting) return activeExisting;
+
+    if (ApifyReelFallbackProvider.secretSyncPromise) {
+      return ApifyReelFallbackProvider.secretSyncPromise;
+    }
+
+    const syncWork = (async (): Promise<ApifyAccount | null> => {
+      try {
+        const validation = await ApifyService.validateToken(envToken, fetchFn);
+        if (!validation.valid || !validation.user) {
+          return null;
+        }
+        const encryptedToken = encryptToken(envToken);
+        const nowIso = new Date().toISOString();
+        const safePlan =
+          typeof validation.user.plan === 'string'
+            ? validation.user.plan.trim()
+            : (validation.user.plan as any)?.id || 'FREE';
+
+        const matched = accounts.find(
+          (a) =>
+            a.user_id === validation.user?.id ||
+            (a.username && validation.user?.username && a.username === validation.user.username)
+        );
+        if (matched) {
+          await Repository.updateApifyAccount(matched.id, {
+            encrypted_api_token: encryptedToken,
+            plan_type: String(safePlan),
+            monthly_budget_usd: 5.0,
+            is_default: true,
+            is_active: true,
+            connection_status: 'CONNECTED',
+            last_validated_at: nowIso,
+            last_error: null,
+          });
+          return (await Repository.getApifyAccount(matched.id)) || matched;
+        }
+
+        const created: ApifyAccount = {
+          id: `apify_${randomUUID()}`,
+          account_name: 'Production Apify (Worker Secret)',
+          user_id: validation.user.id,
+          username: validation.user.username,
+          encrypted_api_token: encryptedToken,
+          plan_type: String(safePlan),
+          monthly_budget_usd: 5.0,
+          current_month_usage_usd: 0.0,
+          is_default: true,
+          is_active: true,
+          connection_status: 'CONNECTED',
+          last_validated_at: nowIso,
+          created_at: nowIso,
+          updated_at: nowIso,
+        };
+        await Repository.addApifyAccount(created);
+        return created;
+      } catch {
+        return null;
+      }
+    })().finally(() => {
+      ApifyReelFallbackProvider.secretSyncPromise = null;
+    });
+
+    ApifyReelFallbackProvider.secretSyncPromise = syncWork;
+    return syncWork;
+  }
 
   /**
    * Resolves active Apify credentials from encrypted D1 account store or Cloudflare secret fallback.
    * Never exposes or logs raw tokens.
    */
-  static async resolveCredential(): Promise<ResolvedApifyCredential | null> {
+  static async resolveCredential(
+    fetchFn: typeof fetch = fetch
+  ): Promise<ResolvedApifyCredential | null> {
     try {
-      const accounts = await Repository.listApifyAccounts();
-      const activeAccounts = accounts.filter(
+      let accounts = await Repository.listApifyAccounts();
+      let activeAccounts = accounts.filter(
         (a: ApifyAccount) => a.is_active && a.connection_status !== 'DISCONNECTED' && Boolean(a.encrypted_api_token)
       );
+      if (activeAccounts.length === 0 && process.env.APIFY_API_TOKEN?.trim()) {
+        await this.ensureApifyAccountFromEnvSecret(fetchFn);
+        accounts = await Repository.listApifyAccounts();
+        activeAccounts = accounts.filter(
+          (a: ApifyAccount) => a.is_active && a.connection_status !== 'DISCONNECTED' && Boolean(a.encrypted_api_token)
+        );
+      }
       const chosen = activeAccounts.find((a) => a.is_default) || activeAccounts[0] || null;
       if (chosen) {
         try {
@@ -381,7 +473,7 @@ export class ApifyReelFallbackProvider implements IMediaProvider {
     const fetchFn = options?.fetchFn || fetch;
 
     // 1. Resolve configured Apify credentials (needed both for cached dataset inspection & fallback runs)
-    const cred = await ApifyReelFallbackProvider.resolveCredential();
+    const cred = await ApifyReelFallbackProvider.resolveCredential(fetchFn);
 
     // 1b. Check recent cached Apify resolution in master_reels before spending credits
     let cachedDatasetAudioFailure: { status: MediaResolutionStatus; reason: string } | null = null;

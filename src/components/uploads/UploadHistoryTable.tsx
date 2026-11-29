@@ -232,6 +232,27 @@ export function UploadHistoryTable({
     }
   };
 
+  const handleRecoverMedia = async (jobId: string) => {
+    try {
+      setRetryingId(jobId);
+      setActionError(null);
+      const res = await authFetch(`/api/uploads/${jobId}/recover`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({}),
+      });
+      const data = (await res.json()) as { success: boolean; message?: string; error?: string };
+      onJobRetried();
+      if (!data.success) {
+        setActionError(data.message || data.error || 'Pending job requires Apify/authorized media to recover.');
+      }
+    } catch {
+      setActionError('Network error diagnosing pending job.');
+    } finally {
+      setRetryingId(null);
+    }
+  };
+
   return (
     <div className="space-y-4">
       {actionError && (
@@ -446,6 +467,19 @@ export function UploadHistoryTable({
                           </button>
                           {(job.status === 'WAITING_FOR_AUTHORIZED_MEDIA' ||
                             job.status === 'MEDIA_AVAILABLE' ||
+                            job.status === 'FAILED') && (
+                            <button
+                              type="button"
+                              onClick={() => handleRecoverMedia(job.id)}
+                              disabled={isRetrying}
+                              title="Diagnose media & recover verified audio+video into Drive without publishing"
+                              className="px-2.5 py-1 bg-cyan-600/15 hover:bg-cyan-600/25 text-cyan-300 border border-cyan-500/30 rounded-lg text-xs font-semibold transition-colors disabled:opacity-50"
+                            >
+                              {isRetrying ? 'Checking...' : 'Recover'}
+                            </button>
+                          )}
+                          {(job.status === 'WAITING_FOR_AUTHORIZED_MEDIA' ||
+                            job.status === 'MEDIA_AVAILABLE' ||
                             job.status === 'FAILED' ||
                             job.status === 'AMBIGUOUS_UPLOAD') && (
                             <button
@@ -574,6 +608,19 @@ export function UploadHistoryTable({
                       <Info className="w-3.5 h-3.5" />
                       <span>Details</span>
                     </button>
+
+                    {(job.status === 'WAITING_FOR_AUTHORIZED_MEDIA' ||
+                      job.status === 'MEDIA_AVAILABLE' ||
+                      job.status === 'FAILED') && (
+                      <button
+                        type="button"
+                        onClick={() => handleRecoverMedia(job.id)}
+                        disabled={isRetrying}
+                        className="px-2.5 py-1 bg-cyan-600/20 text-cyan-200 border border-cyan-500/30 rounded-lg text-xs font-semibold disabled:opacity-50"
+                      >
+                        {isRetrying ? 'Checking...' : 'Recover'}
+                      </button>
+                    )}
 
                     {(job.status === 'WAITING_FOR_AUTHORIZED_MEDIA' ||
                       job.status === 'MEDIA_AVAILABLE' ||

@@ -2338,7 +2338,11 @@ export class Repository {
       return;
     }
 
-    store.googleServiceCredentials.set(creds.service, creds);
+    const existingMem = store.googleServiceCredentials.get(creds.service);
+    store.googleServiceCredentials.set(creds.service, {
+      ...creds,
+      createdAt: creds.createdAt || existingMem?.createdAt || creds.updatedAt || new Date().toISOString(),
+    });
     if (creds.service === 'drive') {
       const hasScope = hasRequiredDriveScope(creds.scope);
       store.integrations.google_drive.connected = hasScope;
@@ -2432,13 +2436,22 @@ export class Repository {
       try {
         const res = await d1
           .prepare(
-            `SELECT details, created_at FROM activity_logs
-             WHERE event_type = 'SETTINGS_UPDATED' AND details LIKE '%hasRefreshToken%'
-             ORDER BY created_at DESC LIMIT 100`
+            `SELECT details, message, created_at FROM activity_logs
+             WHERE event_type = 'SETTINGS_UPDATED'
+               AND (details LIKE '%hasRefreshToken%' OR message LIKE 'Google Drive account%authorized%' OR message LIKE 'Google YouTube account%authorized%')
+             ORDER BY created_at DESC LIMIT 200`
           )
-          .all<{ details: string | null; created_at: string }>();
+          .all<{ details: string | null; message: string | null; created_at: string }>();
         for (const row of res.results || []) {
           considerRow(row.details, row.created_at);
+          if (!row.details) {
+            if (!result.drive && row.message?.startsWith('Google Drive account')) {
+              result.drive = row.created_at;
+            }
+            if (!result.youtube && row.message?.startsWith('Google YouTube account')) {
+              result.youtube = row.created_at;
+            }
+          }
           if (result.drive && result.youtube) break;
         }
       } catch {
@@ -2453,6 +2466,71 @@ export class Repository {
       if (result.drive && result.youtube) break;
     }
     return result;
+  }
+
+  static async getLatestOAuthMonitorStatus(): Promise<{
+    checkedAt: string;
+    ok: boolean;
+    error?: string | null;
+  } | null> {
+    const d1 = getD1Database();
+    if (d1) {
+      try {
+        const row = await d1
+          .prepare(
+            `SELECT event_type, message, details, created_at FROM activity_logs
+             WHERE event_type IN ('OAUTH_MONITOR_CHECK', 'OAUTH_MONITOR_FAILED')
+             ORDER BY created_at DESC LIMIT 1`
+          )
+          .first<{ event_type: string; message: string; details: string | null; created_at: string }>();
+        if (!row) return null;
+        return {
+          checkedAt: row.created_at,
+          ok: row.event_type === 'OAUTH_MONITOR_CHECK',
+          error: row.event_type === 'OAUTH_MONITOR_FAILED' ? row.message : null,
+        };
+      } catch {
+        return null;
+      }
+    }
+    const latest = store.activityLogs.find(
+      (l) => l.event_type === 'OAUTH_MONITOR_CHECK' || l.event_type === 'OAUTH_MONITOR_FAILED'
+    );
+    if (!latest) return null;
+    return {
+      checkedAt: latest.created_at,
+      ok: latest.event_type === 'OAUTH_MONITOR_CHECK',
+      error: latest.event_type === 'OAUTH_MONITOR_FAILED' ? latest.message : null,
+    };
+  }
+
+  static async hasLoggedOAuthWarning(
+    service: GoogleOAuthService,
+    warningStage: string,
+    grantIso: string | null
+  ): Promise<boolean> {
+    const d1 = getD1Database();
+    const keyTag = `${service}:${warningStage}:${grantIso || 'unknown'}`;
+    if (d1) {
+      try {
+        const row = await d1
+          .prepare(
+            `SELECT id FROM activity_logs
+             WHERE event_type = 'OAUTH_RENEWAL_WARNING' AND details LIKE ?
+             ORDER BY created_at DESC LIMIT 1`
+          )
+          .bind(`%${keyTag}%`)
+          .first<{ id: string }>();
+        return Boolean(row);
+      } catch {
+        return false;
+      }
+    }
+    return store.activityLogs.some((l) => {
+      if (l.event_type !== 'OAUTH_RENEWAL_WARNING') return false;
+      const detailsStr = typeof l.details === 'string' ? l.details : JSON.stringify(l.details || '');
+      return detailsStr.includes(keyTag);
+    });
   }
 
   /**

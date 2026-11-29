@@ -27,8 +27,10 @@ export async function GET(request: NextRequest) {
 
   const { searchParams } = new URL(request.url);
   const serviceParam = searchParams.get('service')?.toLowerCase();
+  const flow = searchParams.get('flow')?.trim().toLowerCase();
   const service: GoogleOAuthService = serviceParam === 'youtube' ? 'youtube' : 'drive';
-  const provider = service === 'youtube' ? 'google_youtube' : 'google_drive';
+  const baseProvider = service === 'youtube' ? 'google_youtube' : 'google_drive';
+  const provider = flow === 'both' ? `${baseProvider}:reauth_both` : baseProvider;
 
   const redirectUri =
     process.env.GOOGLE_REDIRECT_URI || `${request.nextUrl.origin}/api/auth/google/callback`;

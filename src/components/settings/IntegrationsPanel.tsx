@@ -23,6 +23,7 @@ import { Instagram } from '@/components/ui/Icons';
 import { authFetch } from '@/lib/clientAuthFetch';
 import { fetchJsonWithTimeout } from '@/lib/apiClient';
 import type { OAuthBannerFeedback } from '@/lib/oauthFeedback';
+import { OAuthRenewalManager } from '@/components/settings/OAuthRenewalManager';
 import {
   IntegrationStatus,
   AutomationSettings,
@@ -45,6 +46,8 @@ interface IntegrationsPanelProps {
   cronSchedule?: string;
   isPassive?: boolean;
   oauthBanner?: OAuthBannerFeedback | null;
+  reauthBothStep?: string | null;
+  onDismissReauthFlow?: () => void;
   onDismissOAuthBanner?: () => void;
   onUpdate: () => void;
 }
@@ -106,6 +109,8 @@ export function IntegrationsPanel({
   cronSchedule,
   isPassive,
   oauthBanner,
+  reauthBothStep,
+  onDismissReauthFlow,
   onDismissOAuthBanner,
   onUpdate,
 }: IntegrationsPanelProps) {
@@ -185,7 +190,7 @@ export function IntegrationsPanel({
     }
   };
 
-  const handleRunDiagnostics = async (service: 'drive' | 'youtube' | 'all') => {
+  const handleRunDiagnostics = async (service: 'drive' | 'youtube' | 'all'): Promise<boolean> => {
     try {
       setCheckingService(service);
       setActionBanner(null);
@@ -223,6 +228,7 @@ export function IntegrationsPanel({
           message: `Read-only OAuth refresh and API check succeeded for ${label}. No videos or settings were modified.`,
         });
         onUpdate();
+        return true;
       } else {
         const driveErr = res.data?.results?.drive?.diagnosticMessage;
         const ytErr = res.data?.results?.youtube?.diagnosticMessage;
@@ -234,6 +240,7 @@ export function IntegrationsPanel({
             res.data?.error ||
             'OAuth diagnostic verification failed. Stored credentials were preserved.',
         });
+        return false;
       }
     } finally {
       setCheckingService(null);
@@ -406,49 +413,24 @@ export function IntegrationsPanel({
         </div>
       )}
 
-      {(liveHealth?.hasExpired || liveHealth?.hasExpiringSoon || driveQuotaError) && (
+      <OAuthRenewalManager
+        oauthHealth={liveHealth}
+        reauthBothStep={reauthBothStep}
+        checkingService={checkingService}
+        diagnosticResults={diagnosticResults}
+        onRunDiagnostics={handleRunDiagnostics}
+        onDismissReauthFlow={onDismissReauthFlow}
+      />
+
+      {driveQuotaError && (
         <div
           role="alert"
-          className={`p-4 rounded-2xl border space-y-2.5 text-xs ${
-            liveHealth?.hasExpired || liveHealth?.drive.diagnosticStatus === 'INVALID_GRANT' || liveHealth?.youtube.diagnosticStatus === 'INVALID_GRANT'
-              ? 'bg-rose-500/10 border-rose-500/30 text-rose-200'
-              : 'bg-amber-500/10 border-amber-500/30 text-amber-200'
-          }`}
+          className="p-4 rounded-2xl border bg-amber-500/10 border-amber-500/30 text-amber-200 text-xs flex items-start gap-2.5"
         >
-          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
-            <div className="flex items-start gap-2.5">
-              <Clock className="w-4 h-4 shrink-0 mt-0.5" />
-              <div>
-                <p className="font-bold">
-                  {liveHealth?.hasExpired
-                    ? 'Google OAuth Testing-Mode Refresh Token Expired or Invalid'
-                    : driveQuotaError
-                    ? 'Google Drive API Verification Warning'
-                    : 'Google OAuth Testing-Mode Renewal Window Approaching (Day 5/6)'}
-                </p>
-                <p className="mt-0.5 opacity-90 leading-relaxed">
-                  {liveHealth?.hasExpired
-                    ? 'While the Google OAuth consent screen is in External / Testing mode, refresh tokens expire after 7 days. Reauthorize Drive and/or YouTube below; existing schedule settings and upload history remain preserved.'
-                    : driveQuotaError
-                    ? `${driveQuotaError} Stored credentials remain intact.`
-                    : 'Refresh tokens granted in External / Testing mode expire 7 days after authorization. Reauthorize before the deadline to prevent interrupted Drive archival or YouTube uploads.'}
-                </p>
-              </div>
-            </div>
-            <div className="flex flex-wrap items-center gap-2 shrink-0">
-              <a
-                href="/api/auth/google/drive/authorize"
-                className="px-3 py-1.5 rounded-xl bg-cyan-600/20 hover:bg-cyan-600/30 text-cyan-200 border border-cyan-500/30 font-semibold"
-              >
-                Reauthorize Drive
-              </a>
-              <a
-                href="/api/auth/google/youtube/authorize"
-                className="px-3 py-1.5 rounded-xl bg-rose-600/20 hover:bg-rose-600/30 text-rose-200 border border-rose-500/30 font-semibold"
-              >
-                Reauthorize YouTube
-              </a>
-            </div>
+          <Clock className="w-4 h-4 shrink-0 mt-0.5" />
+          <div>
+            <p className="font-bold">Google Drive API Verification Warning</p>
+            <p className="mt-0.5 opacity-90">{driveQuotaError} Stored credentials remain intact.</p>
           </div>
         </div>
       )}

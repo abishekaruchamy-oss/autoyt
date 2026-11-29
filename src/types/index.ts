@@ -183,7 +183,11 @@ export type ActivityEventType =
   | 'JOB_RETRIED'
   | 'TOKEN_EXPIRING'
   | 'SETTINGS_UPDATED'
-  | 'PIPELINE_PAUSED';
+  | 'PIPELINE_PAUSED'
+  | 'OAUTH_RENEWAL_WARNING'
+  | 'OAUTH_MONITOR_CHECK'
+  | 'OAUTH_MONITOR_FAILED'
+  | 'JOB_DIAGNOSED';
 
 export interface ActivityLog {
   id: string;
@@ -267,6 +271,7 @@ export interface DashboardMetrics {
   automation: AutomationSettings;
   recent_activity: ActivityLog[];
   ingestion?: UnifiedIngestionOverview;
+  oauth_health?: GoogleOAuthHealthSummary;
 }
 
 export interface IntegrationStatus {
@@ -326,6 +331,22 @@ export interface GoogleOAuthServiceLiveCheck {
   error?: string;
 }
 
+export type OAuthWarningStage =
+  | 'DISCONNECTED'
+  | 'EXPIRED'
+  | '24H'
+  | '48H'
+  | '5D'
+  | '7D'
+  | 'NONE'
+  | 'UNKNOWN';
+
+export interface OAuthMonitorCheckStatus {
+  checkedAt: string;
+  ok: boolean;
+  error?: string | null;
+}
+
 export interface GoogleOAuthServiceHealth {
   service: 'drive' | 'youtube';
   connected: boolean;
@@ -343,7 +364,11 @@ export interface GoogleOAuthServiceHealth {
   testingModeRenewalDeadline: string | null;
   testingModeDaysRemaining: number | null;
   testingModeHoursRemaining: number | null;
+  testingModeRemainingMs?: number | null;
   testingModeStatus: OAuthTestingModeStatus;
+  warningStage: OAuthWarningStage;
+  countdownText: string;
+  warningMessage?: string;
   diagnosticStatus?: OAuthDiagnosticStatus;
   diagnosticMessage?: string;
   checkedAt?: string;
@@ -351,14 +376,16 @@ export interface GoogleOAuthServiceHealth {
 }
 
 export interface GoogleOAuthHealthSummary {
-  consentScreenMode: 'testing';
+  consentScreenMode: 'testing' | 'production';
   testingModeWindowDays: 7;
   warningThresholdDays: 2;
   drive: GoogleOAuthServiceHealth;
   youtube: GoogleOAuthServiceHealth;
+  overallUrgency: OAuthWarningStage;
   hasExpiringSoon: boolean;
   hasExpired: boolean;
   needsReauthorization: boolean;
+  lastMonitorCheck?: OAuthMonitorCheckStatus | null;
 }
 
 /**

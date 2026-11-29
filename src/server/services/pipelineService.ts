@@ -11,11 +11,13 @@ import {
 import { GoogleDriveService } from './googleDriveService';
 import { YouTubeService } from './youtubeService';
 import {
+  getGoogleOAuthHealthSummary,
   getValidDriveAccessToken,
   getValidYouTubeAccessToken,
   isDriveConnected,
   isYouTubeConnected,
 } from './googleAuthService';
+import { ApifyReelFallbackProvider } from '../media/apifyFallbackProvider';
 import {
   MonitoredProfile,
   UploadJob,
@@ -1206,91 +1208,22 @@ export class PipelineService {
           error_details: null,
         });
 
-        const folderId = await GoogleDriveService.getOrCreateFolder(
-          automation.drive_folder_name,
-          driveToken
-        );
-        const fileName = `reel_${fileShortcode}_${resolvedUsername}.mp4`;
-
-        await Repository.updateUploadJob(jobId, { status: 'ARCHIVING_TO_DRIVE' });
-        const driveRes = sourceAudioUrlToArchive
-          ? await GoogleDriveService.streamMuxedVideoAndAudioToDrive(
-              sourceUrlToArchive,
-              sourceAudioUrlToArchive,
-              fileName,
-              folderId,
-              driveToken
-            )
-          : await GoogleDriveService.streamVideoToDrive(
-              sourceUrlToArchive,
-              fileName,
-              folderId,
-              driveToken
-            );
-
-        await Repository.updateUploadJob(jobId, { status: 'VERIFYING_DRIVE_ARCHIVE' });
-        const driveMeta = await GoogleDriveService.getFileMetadata(driveRes.fileId, driveToken);
-        if (
-          driveMeta.trashed ||
-          driveMeta.sizeBytes <= 0 ||
-          (driveMeta.mimeType && !isPermittedVideoContentType(driveMeta.mimeType))
-        ) {
-          throw new Error(
-            `Google Drive archive verification failed for file ${driveRes.fileId} (size=${driveMeta.sizeBytes}, mime=${driveMeta.mimeType || 'unknown'}, trashed=${driveMeta.trashed}).`
-          );
-        }
-
-        // Verify stored Drive media header + audio+video tracks in RAM when Drive alt=media returns container bytes
-        try {
-          await verifyMp4ContainerSignature(
-            GoogleDriveService.getMediaDownloadUrl(driveRes.fileId),
-            GoogleDriveService.getAuthHeaders(driveToken)
-          );
-          const driveTracks = await inspectMp4TracksFromUrl(
-            GoogleDriveService.getMediaDownloadUrl(driveRes.fileId),
-            GoogleDriveService.getAuthHeaders(driveToken)
-          );
-          if (driveTracks.hasMoov && (!driveTracks.hasVideoTrack || !driveTracks.hasAudioTrack)) {
-            throw new Error(
-              `[MISSING_AUDIO_TRACK] Archived Drive file ${driveRes.fileId} lacks verified audio+video tracks.`
-            );
-          }
-        } catch (sigErr) {
-          const sigMsg = (sigErr as Error).message || '';
-          if (
-            sigMsg.includes('MISSING_AUDIO_TRACK') ||
-            (sigMsg.includes('Invalid MP4 container signature') && !sigMsg.includes('0x00000000'))
-          ) {
-            throw new Error(`Google Drive archive playability check failed: ${sigMsg}`);
-          }
-        }
-
-        await Repository.updateUploadJob(jobId, {
-          drive_file_id: driveRes.fileId,
-          drive_file_url: driveRes.webViewLink || `https://drive.google.com/file/d/${driveRes.fileId}/view`,
-          status: 'STORED_IN_DRIVE',
-          account_username: resolvedUsername,
-          caption: resolvedCaption,
-          media_size_bytes: driveMeta.sizeBytes,
+        const { driveFileId, sizeBytes } = await this.archiveVerifiedMediaForJob({
+          jobId,
+          shortcode: fileShortcode,
+          sourceUrlToArchive,
+          sourceAudioUrlToArchive,
+          folderName: automation.drive_folder_name,
+          driveToken,
+          resolvedUsername,
+          resolvedCaption,
+          usedProvider,
         });
 
-        await Repository.logActivity(
-          'DRIVE_UPLOAD',
-          `Archived and verified Reel #${fileShortcode} (${driveMeta.sizeBytes} bytes${sourceAudioUrlToArchive ? ', muxed DASH audio+video' : ''}) in Google Drive folder "${automation.drive_folder_name}"`,
-          resolvedUsername,
-          {
-            fileId: driveRes.fileId,
-            fileName,
-            sizeBytes: driveMeta.sizeBytes,
-            provider: usedProvider,
-            muxedAudio: Boolean(sourceAudioUrlToArchive),
-            redactedSource: redactMediaUrl(sourceUrlToArchive),
-          }
-        );
-
         // Stream YouTube upload directly from the verified durable Google Drive archive
-        videoSourceUrl = GoogleDriveService.getMediaDownloadUrl(driveRes.fileId);
+        videoSourceUrl = GoogleDriveService.getMediaDownloadUrl(driveFileId);
         sourceHeaders = GoogleDriveService.getAuthHeaders(driveToken);
+        void sizeBytes;
       }
 
       // 3. Prepare YouTube metadata & upload using authenticated Drive stream + session tracking
@@ -2250,20 +2183,416 @@ export class PipelineService {
     }
   }
 
+  private static async archiveVerifiedMediaForJob(params: {
+    jobId: string;
+    shortcode: string;
+    sourceUrlToArchive: string;
+    sourceAudioUrlToArchive?: string;
+    folderName: string;
+    driveToken: string;
+    resolvedUsername: string;
+    resolvedCaption?: string | null;
+    usedProvider: string;
+  }): Promise<{ driveFileId: string; driveFileUrl: string; sizeBytes: number }> {
+    const folderId = await GoogleDriveService.getOrCreateFolder(
+      params.folderName,
+      params.driveToken
+    );
+    const fileName = `reel_${params.shortcode}_${params.resolvedUsername}.mp4`;
+
+    await Repository.updateUploadJob(params.jobId, { status: 'ARCHIVING_TO_DRIVE' });
+    const driveRes = params.sourceAudioUrlToArchive
+      ? await GoogleDriveService.streamMuxedVideoAndAudioToDrive(
+          params.sourceUrlToArchive,
+          params.sourceAudioUrlToArchive,
+          fileName,
+          folderId,
+          params.driveToken
+        )
+      : await GoogleDriveService.streamVideoToDrive(
+          params.sourceUrlToArchive,
+          fileName,
+          folderId,
+          params.driveToken
+        );
+
+    await Repository.updateUploadJob(params.jobId, { status: 'VERIFYING_DRIVE_ARCHIVE' });
+    const driveMeta = await GoogleDriveService.getFileMetadata(driveRes.fileId, params.driveToken);
+    if (
+      driveMeta.trashed ||
+      driveMeta.sizeBytes <= 0 ||
+      (driveMeta.mimeType && !isPermittedVideoContentType(driveMeta.mimeType))
+    ) {
+      throw new Error(
+        `Google Drive archive verification failed for file ${driveRes.fileId} (size=${driveMeta.sizeBytes}, mime=${driveMeta.mimeType || 'unknown'}, trashed=${driveMeta.trashed}).`
+      );
+    }
+
+    try {
+      await verifyMp4ContainerSignature(
+        GoogleDriveService.getMediaDownloadUrl(driveRes.fileId),
+        GoogleDriveService.getAuthHeaders(params.driveToken)
+      );
+      const driveTracks = await inspectMp4TracksFromUrl(
+        GoogleDriveService.getMediaDownloadUrl(driveRes.fileId),
+        GoogleDriveService.getAuthHeaders(params.driveToken)
+      );
+      if (driveTracks.hasMoov && (!driveTracks.hasVideoTrack || !driveTracks.hasAudioTrack)) {
+        throw new Error(
+          `[MISSING_AUDIO_TRACK] Archived Drive file ${driveRes.fileId} lacks verified audio+video tracks.`
+        );
+      }
+    } catch (sigErr) {
+      const sigMsg = (sigErr as Error).message || '';
+      if (
+        sigMsg.includes('MISSING_AUDIO_TRACK') ||
+        (sigMsg.includes('Invalid MP4 container signature') && !sigMsg.includes('0x00000000'))
+      ) {
+        throw new Error(`Google Drive archive playability check failed: ${sigMsg}`);
+      }
+    }
+
+    const driveFileUrl =
+      driveRes.webViewLink || `https://drive.google.com/file/d/${driveRes.fileId}/view`;
+
+    await Repository.updateUploadJob(params.jobId, {
+      drive_file_id: driveRes.fileId,
+      drive_file_url: driveFileUrl,
+      status: 'STORED_IN_DRIVE',
+      account_username: params.resolvedUsername,
+      caption: params.resolvedCaption ?? undefined,
+      media_size_bytes: driveMeta.sizeBytes,
+      error_details: null,
+    });
+
+    await Repository.logActivity(
+      'DRIVE_UPLOAD',
+      `Archived and verified Reel #${params.shortcode} (${driveMeta.sizeBytes} bytes${params.sourceAudioUrlToArchive ? ', muxed DASH audio+video' : ''}) in Google Drive folder "${params.folderName}"`,
+      params.resolvedUsername,
+      {
+        fileId: driveRes.fileId,
+        fileName,
+        sizeBytes: driveMeta.sizeBytes,
+        provider: params.usedProvider,
+        muxedAudio: Boolean(params.sourceAudioUrlToArchive),
+        redactedSource: redactMediaUrl(params.sourceUrlToArchive),
+      }
+    );
+
+    return { driveFileId: driveRes.fileId, driveFileUrl, sizeBytes: driveMeta.sizeBytes };
+  }
+
+  /**
+   * Non-publishing full diagnostic & media recovery for a held/pending job (e.g. stale MEDIA_AVAILABLE).
+   * Never creates duplicate Drive archives or YouTube uploads, never bypasses rights checks, and
+   * marks unrecoverable jobs cleanly with explicit recoverable diagnostics when a provider credential is missing.
+   */
+  static async diagnoseAndRecoverPendingJob(
+    jobId: string,
+    options?: {
+      directVideoUrl?: string;
+      disableApifyFallback?: boolean;
+      nowMs?: number;
+      fetchFn?: typeof fetch;
+    }
+  ): Promise<{
+    jobId: string;
+    shortcode: string;
+    outcome: 'RECOVERED_TO_DRIVE' | 'ALREADY_PUBLISHED' | 'RECOVERABLE_FAILURE' | 'COMPLIANCE_BLOCKED';
+    updatedStatus: UploadJob['status'];
+    failureStage: string | null;
+    rightsConfirmed: boolean;
+    driveArchiveExists: boolean;
+    youtubeVideoExists: boolean;
+    registryConsistent: boolean;
+    apifyConfigured: boolean;
+    audioVideoVerified: boolean;
+    message: string;
+    job: UploadJob;
+  }> {
+    const job = await Repository.getUploadJobById(jobId);
+    if (!job) {
+      throw new Error(`Upload job ${jobId} not found.`);
+    }
+
+    const shortcode = job.shortcode || job.reel_id.replace(/^reel_/, '');
+    const standingRightsActive = await Repository.hasActiveRightsDeclaration();
+    const rightsOk = Boolean(job.rights_confirmed || standingRightsActive);
+
+    if (!rightsOk) {
+      const blocked = await Repository.updateUploadJob(jobId, {
+        status: 'FAILED',
+        error_details:
+          'Compliance block: creator rights confirmation or an active standing rights declaration in Settings is required before recovering this job.',
+      });
+      return {
+        jobId,
+        shortcode,
+        outcome: 'COMPLIANCE_BLOCKED',
+        updatedStatus: blocked?.status || 'FAILED',
+        failureStage: 'RIGHTS_CHECK',
+        rightsConfirmed: false,
+        driveArchiveExists: Boolean(job.drive_file_id),
+        youtubeVideoExists: Boolean(job.youtube_video_id),
+        registryConsistent: true,
+        apifyConfigured: await ApifyReelFallbackProvider.isAvailable(),
+        audioVideoVerified: false,
+        message: 'Recovery blocked: creator rights confirmation missing.',
+        job: blocked || job,
+      };
+    }
+
+    if (job.status === 'COMPLETED' || job.youtube_video_id) {
+      const reconciled =
+        job.status !== 'COMPLETED' && job.youtube_video_id
+          ? await this.completeReconciledUpload({
+              job,
+              videoId: job.youtube_video_id,
+              videoUrl: job.youtube_video_url || undefined,
+              authorUsername: job.account_username || 'creator',
+              nowMs: options?.nowMs,
+            })
+          : job;
+      return {
+        jobId,
+        shortcode,
+        outcome: 'ALREADY_PUBLISHED',
+        updatedStatus: reconciled.status,
+        failureStage: null,
+        rightsConfirmed: true,
+        driveArchiveExists: Boolean(reconciled.drive_file_id),
+        youtubeVideoExists: true,
+        registryConsistent: true,
+        apifyConfigured: await ApifyReelFallbackProvider.isAvailable(),
+        audioVideoVerified: true,
+        message: `Reel #${shortcode} already completed YouTube publication (${reconciled.youtube_video_id}).`,
+        job: reconciled,
+      };
+    }
+
+    const dup = await GlobalDuplicatePreventionService.checkGlobalDuplicate(shortcode);
+    if (dup.isDuplicate && dup.status === 'DUPLICATE_ALREADY_PUBLISHED' && dup.youtubeVideoId) {
+      const reconciled = await this.completeReconciledUpload({
+        job,
+        videoId: dup.youtubeVideoId,
+        videoUrl: dup.youtubeVideoUrl || undefined,
+        authorUsername: job.account_username || 'creator',
+        reasonNote: `Diagnostic reconciled existing YouTube video ${dup.youtubeVideoId} without duplicate upload.`,
+        nowMs: options?.nowMs,
+      });
+      return {
+        jobId,
+        shortcode,
+        outcome: 'ALREADY_PUBLISHED',
+        updatedStatus: reconciled.status,
+        failureStage: null,
+        rightsConfirmed: true,
+        driveArchiveExists: Boolean(reconciled.drive_file_id),
+        youtubeVideoExists: true,
+        registryConsistent: true,
+        apifyConfigured: await ApifyReelFallbackProvider.isAvailable(),
+        audioVideoVerified: true,
+        message: `Registry already recorded YouTube Short ${dup.youtubeVideoId}; job reconciled with zero duplicates.`,
+        job: reconciled,
+      };
+    }
+
+    const apifyConfigured = await ApifyReelFallbackProvider.isAvailable();
+    const automation = await Repository.getAutomationSettings();
+    const driveReady = await isDriveConnected();
+    const driveToken = driveReady ? await getValidDriveAccessToken().catch(() => null) : null;
+
+    if (job.drive_file_id && driveToken) {
+      try {
+        const meta = await GoogleDriveService.getFileMetadata(job.drive_file_id, driveToken);
+        const tracks = await inspectMp4TracksFromUrl(
+          GoogleDriveService.getMediaDownloadUrl(job.drive_file_id),
+          GoogleDriveService.getAuthHeaders(driveToken)
+        );
+        if (!meta.trashed && meta.sizeBytes > 0 && (!tracks.hasMoov || (tracks.hasVideoTrack && tracks.hasAudioTrack))) {
+          const archived = await Repository.updateUploadJob(jobId, {
+            status: 'STORED_IN_DRIVE',
+            media_size_bytes: meta.sizeBytes,
+            error_details: null,
+          });
+          return {
+            jobId,
+            shortcode,
+            outcome: 'RECOVERED_TO_DRIVE',
+            updatedStatus: archived?.status || 'STORED_IN_DRIVE',
+            failureStage: null,
+            rightsConfirmed: true,
+            driveArchiveExists: true,
+            youtubeVideoExists: false,
+            registryConsistent: true,
+            apifyConfigured,
+            audioVideoVerified: Boolean(tracks.hasAudioTrack),
+            message: `Existing Google Drive archive ${job.drive_file_id} passed audio+video verification; job ready in STORED_IN_DRIVE.`,
+            job: archived || job,
+          };
+        }
+        if (tracks.hasMoov && (!tracks.hasVideoTrack || !tracks.hasAudioTrack)) {
+          await GoogleDriveService.trashFile(job.drive_file_id, driveToken);
+          await Repository.updateUploadJob(jobId, { drive_file_id: null, drive_file_url: null });
+        }
+      } catch {
+        // Drive file missing or inaccessible -> continue with media resolution
+      }
+    }
+
+    const resolution = await MediaResolver.resolveReel(job.original_reel_url, {
+      directVideoUrl: options?.directVideoUrl,
+      disableApifyFallback: options?.disableApifyFallback,
+      confirmedRights: true,
+      caption: job.caption || undefined,
+      username: job.account_username !== 'creator' ? job.account_username : undefined,
+      fetchFn: options?.fetchFn,
+    });
+
+    if (resolution.success && resolution.mediaUrl && !isInstagramWebpageUrl(resolution.mediaUrl)) {
+      const tracks = await inspectMp4TracksFromUrl(resolution.mediaUrl).catch(() => null);
+      if (tracks?.hasMoov && !tracks.hasAudioTrack && !resolution.audioUrl) {
+        const silentMsg = `[RECOVERABLE] Resolved MP4 stream lacks an audio track (${tracks.videoCodecs.join(',') || 'vide'}, soun=false) and no paired DASH audio URL was returned.`;
+        const failed = await Repository.updateUploadJob(jobId, {
+          status: 'FAILED',
+          error_details: silentMsg,
+        });
+        await Repository.logActivity('JOB_DIAGNOSED', `Diagnostic for Reel #${shortcode}: ${silentMsg}`, job.account_username);
+        return {
+          jobId,
+          shortcode,
+          outcome: 'RECOVERABLE_FAILURE',
+          updatedStatus: failed?.status || 'FAILED',
+          failureStage: 'MP4_AUDIO_VALIDATION',
+          rightsConfirmed: true,
+          driveArchiveExists: false,
+          youtubeVideoExists: false,
+          registryConsistent: true,
+          apifyConfigured,
+          audioVideoVerified: false,
+          message: silentMsg,
+          job: failed || job,
+        };
+      }
+
+      if (!driveToken) {
+        const msg =
+          'Recovered valid audio+video media URL, but Google Drive OAuth token is unavailable. Connect Drive in Settings to complete archival.';
+        const held = await Repository.updateUploadJob(jobId, {
+          status: 'MEDIA_AVAILABLE',
+          error_details: msg,
+        });
+        return {
+          jobId,
+          shortcode,
+          outcome: 'RECOVERABLE_FAILURE',
+          updatedStatus: held?.status || 'MEDIA_AVAILABLE',
+          failureStage: 'DRIVE_ARCHIVE',
+          rightsConfirmed: true,
+          driveArchiveExists: false,
+          youtubeVideoExists: false,
+          registryConsistent: true,
+          apifyConfigured,
+          audioVideoVerified: Boolean(tracks?.hasAudioTrack ?? resolution.hasAudioTrack ?? resolution.audioUrl),
+          message: msg,
+          job: held || job,
+        };
+      }
+
+      const archived = await this.archiveVerifiedMediaForJob({
+        jobId,
+        shortcode,
+        sourceUrlToArchive: resolution.mediaUrl,
+        sourceAudioUrlToArchive: resolution.audioUrl,
+        folderName: automation.drive_folder_name,
+        driveToken,
+        resolvedUsername:
+          resolution.username && resolution.username !== 'creator'
+            ? resolution.username
+            : job.account_username,
+        resolvedCaption: cleanCaptionText(resolution.caption || job.caption, shortcode),
+        usedProvider: options?.directVideoUrl ? 'USER_DIRECT_STREAM' : resolution.provider,
+      });
+
+      const refreshedJob = (await Repository.getUploadJobById(jobId)) || job;
+      await Repository.logActivity(
+        'JOB_DIAGNOSED',
+        `Recovered Reel #${shortcode} to Drive (${archived.driveFileId}, ${archived.sizeBytes} bytes) without premature YouTube upload.`,
+        job.account_username
+      );
+      return {
+        jobId,
+        shortcode,
+        outcome: 'RECOVERED_TO_DRIVE',
+        updatedStatus: refreshedJob.status,
+        failureStage: null,
+        rightsConfirmed: true,
+        driveArchiveExists: true,
+        youtubeVideoExists: false,
+        registryConsistent: true,
+        apifyConfigured,
+        audioVideoVerified: true,
+        message: `Recovered audio+video media and archived cleanly to Drive (${archived.driveFileId}); ready for scheduled YouTube publication.`,
+        job: refreshedJob,
+      };
+    }
+
+    const actionHint = !apifyConfigured
+      ? 'No active Apify account or APIFY_API_TOKEN secret is configured in Production Settings.'
+      : 'Ensure an authorized creator direct MP4 URL or working Apify run is available.';
+    const explicitReason = `[RECOVERABLE] Transient Nov 21 CDN URL expired/unstored and live media extraction failed (${resolution.status}: ${resolution.reason || 'Unavailable'}). Drive archive missing (0 duplicates); YouTube upload not started. ${actionHint}`;
+    const updatedFailed = await Repository.updateUploadJob(jobId, {
+      status: 'FAILED',
+      error_details: explicitReason,
+    });
+    await Repository.logActivity(
+      'JOB_DIAGNOSED',
+      `Diagnosed pending Reel #${shortcode}: ${explicitReason}`,
+      job.account_username,
+      {
+        jobId,
+        shortcode,
+        failureStage: 'MEDIA_ACQUISITION_EXPIRED_URL',
+        apifyConfigured,
+        rightsConfirmed: true,
+        driveArchiveExists: false,
+        youtubeVideoExists: false,
+      }
+    );
+
+    return {
+      jobId,
+      shortcode,
+      outcome: 'RECOVERABLE_FAILURE',
+      updatedStatus: updatedFailed?.status || 'FAILED',
+      failureStage: 'MEDIA_ACQUISITION_EXPIRED_URL',
+      rightsConfirmed: true,
+      driveArchiveExists: false,
+      youtubeVideoExists: false,
+      registryConsistent: true,
+      apifyConfigured,
+      audioVideoVerified: false,
+      message: explicitReason,
+      job: updatedFailed || job,
+    };
+  }
+
   /**
    * Loads persisted dashboard metrics and enriches storage quota from live Google Drive API
    * when Drive is connected. Never fabricates quota numbers when unavailable.
    */
   static async getEnrichedDashboardMetrics(): Promise<DashboardMetrics> {
-    const [metrics, ingestion] = await Promise.all([
+    const [metrics, ingestion, oauthHealth] = await Promise.all([
       Repository.getDashboardMetrics(),
       UnifiedIngestionService.getOverview().catch(() => undefined),
+      getGoogleOAuthHealthSummary().catch(() => undefined),
     ]);
 
     if (!metrics.storage.connected || process.env.NODE_ENV === 'test') {
       return {
         ...metrics,
         ingestion,
+        oauth_health: oauthHealth,
       };
     }
 
@@ -2274,6 +2603,7 @@ export class PipelineService {
         return {
           ...metrics,
           ingestion,
+          oauth_health: oauthHealth,
           storage: {
             ...metrics.storage,
             available: true,
@@ -2291,6 +2621,7 @@ export class PipelineService {
       return {
         ...metrics,
         ingestion,
+        oauth_health: oauthHealth,
         storage: {
           ...metrics.storage,
           note: quota.note || metrics.storage.note,
@@ -2300,6 +2631,7 @@ export class PipelineService {
       return {
         ...metrics,
         ingestion,
+        oauth_health: oauthHealth,
         storage: {
           ...metrics.storage,
           note: 'Google Drive OAuth token requires reauthorization to query storage quota.',

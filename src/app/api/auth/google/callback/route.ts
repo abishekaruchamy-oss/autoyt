@@ -38,17 +38,28 @@ export async function GET(request: NextRequest) {
   const state = searchParams.get('state');
   const error = searchParams.get('error');
 
+  const cookies = parseCookiesFromRequest(request);
+  const cookieState = cookies[OAUTH_STATE_COOKIE_NAME];
+
   if (error) {
+    let reauthFailSuffix = '';
+    if (state && verifyOAuthStateCookieValue(cookieState, state, auth.session.jti)) {
+      const cancelledState = await Repository.consumeOAuthStateRecord(state).catch(() => null);
+      if (cancelledState?.valid && cancelledState.provider.endsWith(':reauth_both')) {
+        reauthFailSuffix = cancelledState.provider.startsWith('google_youtube')
+          ? '&reauth_both=youtube_failed'
+          : '&reauth_both=drive_failed';
+      }
+    }
     const safeError = sanitizeErrorMessage(error, 'oauth_error');
-    return redirectWithClearedState(`/settings?error=${encodeURIComponent(safeError)}`);
+    return redirectWithClearedState(
+      `/settings?error=${encodeURIComponent(safeError)}${reauthFailSuffix}`
+    );
   }
 
   if (!code) {
     return redirectWithClearedState('/settings?error=missing_auth_code');
   }
-
-  const cookies = parseCookiesFromRequest(request);
-  const cookieState = cookies[OAUTH_STATE_COOKIE_NAME];
 
   // 1. Validate session-bound CSRF state cookie
   if (!verifyOAuthStateCookieValue(cookieState, state, auth.session.jti)) {
@@ -67,7 +78,9 @@ export async function GET(request: NextRequest) {
     process.env.GOOGLE_REDIRECT_URI || `${request.nextUrl.origin}/api/auth/google/callback`;
 
   // Determine service strictly from validated durable state
-  const isYouTube = stateRecord.provider === 'google_youtube';
+  const isReauthBoth = stateRecord.provider.endsWith(':reauth_both');
+  const isYouTube = stateRecord.provider.startsWith('google_youtube');
+  const bothFailParam = isYouTube ? '&reauth_both=youtube_failed' : '&reauth_both=drive_failed';
 
   try {
     const tokens = await exchangeCodeForTokens(code, redirectUri);
@@ -78,11 +91,14 @@ export async function GET(request: NextRequest) {
 
       if (!channelProfile.youtubeChannel?.id) {
         console.warn('No YouTube channel found on authorized Google account.');
-        await saveGoogleServiceCredentials('youtube', tokens, {
-          email: channelProfile.email,
-        });
+        const existingYtCreds = await Repository.getGoogleServiceCredentials('youtube');
+        if (!existingYtCreds?.channelId) {
+          await saveGoogleServiceCredentials('youtube', tokens, {
+            email: channelProfile.email,
+          });
+        }
         return redirectWithClearedState(
-          `/settings?warning=youtube_channel_not_found&account=${encodeURIComponent(channelProfile.email)}`
+          `/settings?warning=youtube_channel_not_found&account=${encodeURIComponent(channelProfile.email)}${isReauthBoth ? '&reauth_both=youtube_failed' : ''}`
         );
       }
 
@@ -95,7 +111,7 @@ export async function GET(request: NextRequest) {
       return redirectWithClearedState(
         `/settings?success=youtube_connected&account=${encodeURIComponent(
           channelProfile.youtubeChannel.title || channelProfile.email
-        )}`
+        )}${isReauthBoth ? '&reauth_both=verify_both' : ''}`
       );
     } else {
       // Google Drive OAuth Flow: Retrieve Google account identity only without YouTube calls
@@ -115,7 +131,7 @@ export async function GET(request: NextRequest) {
         }
 
         return redirectWithClearedState(
-          `/settings?error=drive_scope_not_granted&account=${encodeURIComponent(userProfile.email)}`
+          `/settings?error=drive_scope_not_granted&account=${encodeURIComponent(userProfile.email)}${isReauthBoth ? bothFailParam : ''}`
         );
       }
 
@@ -124,12 +140,14 @@ export async function GET(request: NextRequest) {
       });
 
       return redirectWithClearedState(
-        `/settings?success=google_drive_connected&account=${encodeURIComponent(userProfile.email)}`
+        `/settings?success=google_drive_connected&account=${encodeURIComponent(userProfile.email)}${isReauthBoth ? '&reauth_both=youtube_next' : ''}`
       );
     }
   } catch (err) {
     const safeError = sanitizeErrorMessage(err, 'Google OAuth callback failed.');
     console.error('Google OAuth callback error:', safeError);
-    return redirectWithClearedState(`/settings?error=${encodeURIComponent(safeError)}`);
+    return redirectWithClearedState(
+      `/settings?error=${encodeURIComponent(safeError)}${isReauthBoth ? bothFailParam : ''}`
+    );
   }
 }

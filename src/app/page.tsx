@@ -19,7 +19,7 @@ import {
   InlineNoticeBanner,
 } from '@/components/ui/PageStateCard';
 import { formatRelativeTime } from '@/lib/utils';
-import { RefreshCw, ShieldAlert, Database, Clock } from 'lucide-react';
+import { RefreshCw, ShieldAlert, Database, Clock, AlertTriangle, KeyRound } from 'lucide-react';
 
 export default function DashboardPage() {
   const [metrics, setMetrics] = useState<DashboardMetrics | null>(null);
@@ -163,6 +163,86 @@ export default function DashboardPage() {
               className="self-start sm:self-auto px-3 py-1.5 rounded-xl bg-zinc-900 hover:bg-zinc-800 text-zinc-200 border border-zinc-700 font-semibold shrink-0"
             >
               Review Integrations
+            </Link>
+          </div>
+        )}
+
+        {/* OAuth Testing-Mode Renewal Countdown & Monitor Warning Banner */}
+        {metrics.oauth_health &&
+          (metrics.oauth_health.lastMonitorCheck?.ok === false ||
+            metrics.oauth_health.overallUrgency !== 'NONE') && (
+            <div
+              role="alert"
+              className={`p-4 rounded-2xl border flex flex-col lg:flex-row lg:items-center justify-between gap-3 text-xs ${
+                metrics.oauth_health.lastMonitorCheck?.ok === false ||
+                metrics.oauth_health.overallUrgency === 'EXPIRED' ||
+                metrics.oauth_health.overallUrgency === '24H' ||
+                metrics.oauth_health.overallUrgency === 'DISCONNECTED'
+                  ? 'bg-rose-500/10 border-rose-500/30 text-rose-200'
+                  : metrics.oauth_health.overallUrgency === '48H' ||
+                    metrics.oauth_health.overallUrgency === '5D'
+                  ? 'bg-amber-500/10 border-amber-500/30 text-amber-200'
+                  : 'bg-cyan-500/10 border-cyan-500/20 text-cyan-100'
+              }`}
+            >
+              <div className="flex items-start gap-2.5">
+                <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5" />
+                <div className="space-y-0.5">
+                  <span className="font-bold block">
+                    {metrics.oauth_health.lastMonitorCheck?.ok === false
+                      ? 'Scheduled Google OAuth Monitoring Alert'
+                      : metrics.oauth_health.overallUrgency === 'EXPIRED' ||
+                        metrics.oauth_health.overallUrgency === '24H'
+                      ? 'Urgent: Google OAuth Reauthorization Required'
+                      : 'Google OAuth Testing-Mode Renewal Countdown'}
+                  </span>
+                  <span className="block opacity-90">
+                    Drive ({metrics.oauth_health.drive.email || 'Not connected'}):{' '}
+                    <strong>{metrics.oauth_health.drive.countdownText}</strong> • YouTube (
+                    {metrics.oauth_health.youtube.channelTitle || 'Not connected'}):{' '}
+                    <strong>{metrics.oauth_health.youtube.countdownText}</strong>
+                    {metrics.oauth_health.lastMonitorCheck?.ok === false &&
+                      metrics.oauth_health.lastMonitorCheck.error &&
+                      ` — ${metrics.oauth_health.lastMonitorCheck.error}`}
+                  </span>
+                </div>
+              </div>
+              <div className="flex flex-wrap items-center gap-2 shrink-0">
+                <a
+                  href="/api/auth/google/drive/authorize?flow=both"
+                  className="px-3 py-1.5 rounded-xl bg-cyan-600 hover:bg-cyan-500 text-white font-semibold"
+                >
+                  Reauthorize Both Google Accounts
+                </a>
+                <Link
+                  href="/settings"
+                  className="px-3 py-1.5 rounded-xl bg-zinc-900 hover:bg-zinc-800 text-zinc-200 border border-zinc-700 font-semibold"
+                >
+                  OAuth Renewal Manager
+                </Link>
+              </div>
+            </div>
+          )}
+
+        {/* Apify Production Setup Alert when 0 active Apify accounts configured */}
+        {metrics.ingestion && metrics.ingestion.apifyBudget.activeAccountsCount === 0 && (
+          <div className="p-4 rounded-2xl bg-amber-500/10 border border-amber-500/30 flex flex-col sm:flex-row sm:items-center justify-between gap-3 text-xs">
+            <div className="flex items-start gap-2.5 text-amber-200">
+              <KeyRound className="w-4 h-4 text-amber-400 shrink-0 mt-0.5" />
+              <div>
+                <span className="font-bold text-amber-300 block">
+                  Apify Fallback &amp; Recovery Not Connected
+                </span>
+                <span className="text-amber-100/80">
+                  Enter your Apify API token once in Settings (capped at $5.00/mo) so rate-limited Instagram Reels and pending expired jobs can recover automatically.
+                </span>
+              </div>
+            </div>
+            <Link
+              href="/settings"
+              className="self-start sm:self-auto px-3 py-1.5 rounded-xl bg-amber-500 hover:bg-amber-400 text-zinc-950 font-bold shrink-0"
+            >
+              Connect Apify Token
             </Link>
           </div>
         )}

@@ -10,11 +10,81 @@ import {
   GoogleOAuthServiceHealth,
   OAuthDiagnosticStatus,
   OAuthTestingModeStatus,
+  OAuthWarningStage,
   StoredGoogleServiceCredentials,
 } from '@/types';
 
 export const TESTING_MODE_REFRESH_TTL_MS = 7 * 24 * 60 * 60 * 1000;
-export const TESTING_MODE_WARNING_WINDOW_MS = 2 * 24 * 60 * 60 * 1000; // Warn at Day 5/6 (<= 48h left)
+export const TESTING_MODE_WARNING_5D_WINDOW_MS = 5 * 24 * 60 * 60 * 1000;
+export const TESTING_MODE_WARNING_WINDOW_MS = 2 * 24 * 60 * 60 * 1000; // 48h urgent window
+export const TESTING_MODE_WARNING_24H_WINDOW_MS = 24 * 60 * 60 * 1000;
+
+export function getGoogleOAuthConsentMode(): 'testing' | 'production' {
+  const mode = process.env.GOOGLE_OAUTH_CONSENT_MODE?.trim().toLowerCase();
+  return mode === 'production' ? 'production' : 'testing';
+}
+
+export function formatOAuthCountdown(remainingMs: number): string {
+  if (!Number.isFinite(remainingMs)) return 'Unknown';
+  if (remainingMs <= 0) {
+    const overdueHours = Math.max(1, Math.round(Math.abs(remainingMs) / (60 * 60 * 1000)));
+    return overdueHours >= 24
+      ? `Expired (${Math.floor(overdueHours / 24)}d ${overdueHours % 24}h overdue)`
+      : `Expired (${overdueHours}h overdue)`;
+  }
+  const totalMinutes = Math.max(1, Math.floor(remainingMs / 60000));
+  const days = Math.floor(totalMinutes / (24 * 60));
+  const hours = Math.floor((totalMinutes % (24 * 60)) / 60);
+  const mins = totalMinutes % 60;
+  if (days > 0) return `${days}d ${hours}h remaining`;
+  if (hours > 0) return `${hours}h ${mins}m remaining`;
+  return `${mins}m remaining`;
+}
+
+function warningUrgencyRank(stage: OAuthWarningStage): number {
+  switch (stage) {
+    case 'EXPIRED':
+      return 6;
+    case 'DISCONNECTED':
+      return 5;
+    case '24H':
+      return 4;
+    case '48H':
+      return 3;
+    case '5D':
+      return 2;
+    case '7D':
+      return 1;
+    default:
+      return 0;
+  }
+}
+
+function computeServiceWarningMessage(
+  service: GoogleOAuthService,
+  stage: OAuthWarningStage,
+  countdownText: string
+): string | undefined {
+  const label = service === 'drive' ? 'Google Drive' : 'YouTube';
+  switch (stage) {
+    case 'EXPIRED':
+      return `${label} OAuth grant expired (${countdownText}). Reauthorize without disconnecting to resume access.`;
+    case '24H':
+      return `CRITICAL: ${label} Testing-mode grant expires in under 24h (${countdownText}). Reauthorize now.`;
+    case '48H':
+      return `Urgent: ${label} Testing-mode grant expires within 48h (${countdownText}). Reauthorize soon.`;
+    case '5D':
+      return `Renewal window open: ${label} Testing-mode grant has <=5 days left (${countdownText}).`;
+    case '7D':
+      return `${label} 7-day Testing-mode consent window active (${countdownText}).`;
+    case 'DISCONNECTED':
+      return `${label} account needs authorization.`;
+    case 'UNKNOWN':
+      return `${label} refresh grant timestamp unavailable; run read-only diagnostics or reauthorize if needed.`;
+    default:
+      return undefined;
+  }
+}
 
 export interface GoogleTokens {
   access_token: string;
@@ -820,6 +890,8 @@ function buildServiceHealthSummary(
     liveCheck?: GoogleOAuthServiceHealth['liveCheck'];
   }
 ): GoogleOAuthServiceHealth {
+  const consentMode = getGoogleOAuthConsentMode();
+
   if (!creds) {
     return {
       service,
@@ -838,7 +910,11 @@ function buildServiceHealthSummary(
       testingModeRenewalDeadline: null,
       testingModeDaysRemaining: null,
       testingModeHoursRemaining: null,
+      testingModeRemainingMs: null,
       testingModeStatus: 'DISCONNECTED',
+      warningStage: 'DISCONNECTED',
+      countdownText: 'Not authorized',
+      warningMessage: computeServiceWarningMessage(service, 'DISCONNECTED', 'Not authorized'),
       diagnosticStatus: overrideDiagnostic?.status || 'CREDENTIALS_MISSING',
       diagnosticMessage:
         overrideDiagnostic?.message ||
@@ -859,7 +935,9 @@ function buildServiceHealthSummary(
   const connected =
     service === 'drive' ? hasScope : Boolean(creds.channelId);
 
-  const rawGrantIso = grantTimestamp || creds.createdAt || creds.updatedAt || null;
+  // Never use `creds.updatedAt` when `createdAt` or `oauth_callback` log exists so ordinary
+  // background access-token refreshes cannot accidentally reset the 7-day Testing-mode clock.
+  const rawGrantIso = grantTimestamp || creds.createdAt || null;
   const grantSource: GoogleOAuthServiceHealth['lastAuthorizedSource'] = grantTimestamp
     ? 'oauth_callback'
     : rawGrantIso
@@ -871,28 +949,52 @@ function buildServiceHealthSummary(
   let renewalDeadline: string | null = null;
   let daysRemaining: number | null = null;
   let hoursRemaining: number | null = null;
+  let remainingMs: number | null = null;
   let testingModeStatus: OAuthTestingModeStatus = 'UNKNOWN';
+  let warningStage: OAuthWarningStage = hasScope && connected ? 'UNKNOWN' : 'DISCONNECTED';
+  let countdownText = hasRefresh ? 'Grant date unknown' : 'No refresh token stored';
 
   if (validGrant && hasRefresh) {
     const deadlineMs = parsedGrantMs + TESTING_MODE_REFRESH_TTL_MS;
-    const remainingMs = deadlineMs - nowMs;
+    remainingMs = deadlineMs - nowMs;
     renewalDeadline = new Date(deadlineMs).toISOString();
     hoursRemaining = Math.round(remainingMs / (60 * 60 * 1000));
     daysRemaining = Math.floor(remainingMs / (24 * 60 * 60 * 1000));
+    countdownText =
+      consentMode === 'production'
+        ? 'Production consent (monitor active)'
+        : formatOAuthCountdown(remainingMs);
 
-    if (remainingMs <= 0) {
+    if (consentMode === 'production') {
+      testingModeStatus = 'OK';
+      warningStage = 'NONE';
+    } else if (remainingMs <= 0) {
       testingModeStatus = 'EXPIRED';
+      warningStage = 'EXPIRED';
+    } else if (remainingMs <= TESTING_MODE_WARNING_24H_WINDOW_MS) {
+      testingModeStatus = 'EXPIRING_SOON';
+      warningStage = '24H';
     } else if (remainingMs <= TESTING_MODE_WARNING_WINDOW_MS) {
       testingModeStatus = 'EXPIRING_SOON';
+      warningStage = '48H';
+    } else if (remainingMs <= TESTING_MODE_WARNING_5D_WINDOW_MS) {
+      testingModeStatus = 'OK';
+      warningStage = '5D';
     } else {
       testingModeStatus = 'OK';
+      warningStage = '7D';
     }
   } else if (!hasRefresh) {
     testingModeStatus = 'UNKNOWN';
+    warningStage = connected ? 'UNKNOWN' : 'DISCONNECTED';
   }
 
   if (overrideDiagnostic?.status === 'INVALID_GRANT') {
     testingModeStatus = 'EXPIRED';
+    warningStage = 'EXPIRED';
+    countdownText = 'Expired (Google returned invalid_grant)';
+  } else if (!connected || overrideDiagnostic?.status === 'CREDENTIALS_MISSING' || overrideDiagnostic?.status === 'SCOPE_MISSING') {
+    warningStage = 'DISCONNECTED';
   }
 
   return {
@@ -912,11 +1014,53 @@ function buildServiceHealthSummary(
     testingModeRenewalDeadline: renewalDeadline,
     testingModeDaysRemaining: daysRemaining,
     testingModeHoursRemaining: hoursRemaining,
+    testingModeRemainingMs: remainingMs,
     testingModeStatus,
+    warningStage,
+    countdownText,
+    warningMessage: computeServiceWarningMessage(service, warningStage, countdownText),
     diagnosticStatus: overrideDiagnostic?.status,
     diagnosticMessage: overrideDiagnostic?.message,
     checkedAt: overrideDiagnostic?.checkedAt,
     liveCheck: overrideDiagnostic?.liveCheck,
+  };
+}
+
+function buildHealthSummaryFromServices(
+  drive: GoogleOAuthServiceHealth,
+  youtube: GoogleOAuthServiceHealth,
+  lastMonitorCheck: GoogleOAuthHealthSummary['lastMonitorCheck']
+): GoogleOAuthHealthSummary {
+  const hasExpiringSoon =
+    drive.testingModeStatus === 'EXPIRING_SOON' ||
+    youtube.testingModeStatus === 'EXPIRING_SOON';
+  const hasExpired =
+    drive.testingModeStatus === 'EXPIRED' ||
+    youtube.testingModeStatus === 'EXPIRED' ||
+    drive.diagnosticStatus === 'INVALID_GRANT' ||
+    youtube.diagnosticStatus === 'INVALID_GRANT';
+  const needsReauthorization =
+    hasExpired ||
+    !drive.connected ||
+    !youtube.connected ||
+    !drive.hasRefreshToken ||
+    !youtube.hasRefreshToken;
+  const overallUrgency =
+    warningUrgencyRank(drive.warningStage) >= warningUrgencyRank(youtube.warningStage)
+      ? drive.warningStage
+      : youtube.warningStage;
+
+  return {
+    consentScreenMode: getGoogleOAuthConsentMode(),
+    testingModeWindowDays: 7,
+    warningThresholdDays: 2,
+    drive,
+    youtube,
+    overallUrgency,
+    hasExpiringSoon,
+    hasExpired,
+    needsReauthorization,
+    lastMonitorCheck: lastMonitorCheck ?? null,
   };
 }
 
@@ -931,10 +1075,11 @@ export async function getGoogleOAuthHealthSummary(options: {
   youtubeError?: string | null;
 } = {}): Promise<GoogleOAuthHealthSummary> {
   const nowMs = options.nowMs ?? Date.now();
-  const [driveCreds, youtubeCreds, grantTimestamps] = await Promise.all([
+  const [driveCreds, youtubeCreds, grantTimestamps, lastMonitorCheck] = await Promise.all([
     Repository.getGoogleServiceCredentials('drive'),
     Repository.getGoogleServiceCredentials('youtube'),
     Repository.getLatestOAuthGrantTimestamps(),
+    Repository.getLatestOAuthMonitorStatus(),
   ]);
 
   const drive = buildServiceHealthSummary(
@@ -965,31 +1110,7 @@ export async function getGoogleOAuthHealthSummary(options: {
       : undefined
   );
 
-  const hasExpiringSoon =
-    drive.testingModeStatus === 'EXPIRING_SOON' ||
-    youtube.testingModeStatus === 'EXPIRING_SOON';
-  const hasExpired =
-    drive.testingModeStatus === 'EXPIRED' ||
-    youtube.testingModeStatus === 'EXPIRED' ||
-    drive.diagnosticStatus === 'INVALID_GRANT' ||
-    youtube.diagnosticStatus === 'INVALID_GRANT';
-  const needsReauthorization =
-    hasExpired ||
-    !drive.connected ||
-    !youtube.connected ||
-    !drive.hasRefreshToken ||
-    !youtube.hasRefreshToken;
-
-  return {
-    consentScreenMode: 'testing',
-    testingModeWindowDays: 7,
-    warningThresholdDays: 2,
-    drive,
-    youtube,
-    hasExpiringSoon,
-    hasExpired,
-    needsReauthorization,
-  };
+  return buildHealthSummaryFromServices(drive, youtube, lastMonitorCheck);
 }
 
 export interface RunGoogleOAuthDiagnosticsOptions {
@@ -1201,10 +1322,11 @@ export async function runGoogleOAuthDiagnostics(
     }
   }
 
-  const [driveCreds, youtubeCreds, grantTimestamps] = await Promise.all([
+  const [driveCreds, youtubeCreds, grantTimestamps, lastMonitorCheck] = await Promise.all([
     Repository.getGoogleServiceCredentials('drive'),
     Repository.getGoogleServiceCredentials('youtube'),
     Repository.getLatestOAuthGrantTimestamps(),
+    Repository.getLatestOAuthMonitorStatus(),
   ]);
 
   const drive = buildServiceHealthSummary(
@@ -1222,30 +1344,7 @@ export async function runGoogleOAuthDiagnostics(
     overrides.youtube
   );
 
-  const hasExpiringSoon =
-    drive.testingModeStatus === 'EXPIRING_SOON' ||
-    youtube.testingModeStatus === 'EXPIRING_SOON';
-  const hasExpired =
-    drive.testingModeStatus === 'EXPIRED' ||
-    youtube.testingModeStatus === 'EXPIRED' ||
-    drive.diagnosticStatus === 'INVALID_GRANT' ||
-    youtube.diagnosticStatus === 'INVALID_GRANT';
-
-  const summary: GoogleOAuthHealthSummary = {
-    consentScreenMode: 'testing',
-    testingModeWindowDays: 7,
-    warningThresholdDays: 2,
-    drive,
-    youtube,
-    hasExpiringSoon,
-    hasExpired,
-    needsReauthorization:
-      hasExpired ||
-      !drive.connected ||
-      !youtube.connected ||
-      !drive.hasRefreshToken ||
-      !youtube.hasRefreshToken,
-  };
+  const summary = buildHealthSummaryFromServices(drive, youtube, lastMonitorCheck);
 
   const results: Partial<Record<GoogleOAuthService, GoogleOAuthServiceHealth>> = {};
   let allCheckedOk = true;
@@ -1266,4 +1365,133 @@ export async function runGoogleOAuthDiagnostics(
     summary,
     results,
   };
+}
+
+/**
+ * Scheduled Cloudflare Cron OAuth Renewal Monitor.
+ * Runs non-destructively (read-only checks + natural expiry refresh only), emits
+ * deduplicated threshold warnings at 7D/5D/48H/24H/EXPIRED, and records explicit
+ * OAUTH_MONITOR_FAILED alerts if scheduled monitoring itself encounters errors.
+ */
+export async function runScheduledOAuthRenewalCheck(options: {
+  nowMs?: number;
+  minIntervalMs?: number;
+  diagnosticsFn?: typeof runGoogleOAuthDiagnostics;
+} = {}): Promise<{
+  skipped: boolean;
+  ok: boolean;
+  warningsEmitted: string[];
+  summary?: GoogleOAuthHealthSummary;
+  error?: string;
+}> {
+  const nowMs = options.nowMs ?? Date.now();
+  const minIntervalMs = options.minIntervalMs ?? 6 * 60 * 60 * 1000;
+  const warningsEmitted: string[] = [];
+
+  try {
+    const [preSummary, lastMonitor] = await Promise.all([
+      getGoogleOAuthHealthSummary({ nowMs }),
+      Repository.getLatestOAuthMonitorStatus(),
+    ]);
+
+    const urgentOrExpired =
+      preSummary.overallUrgency === 'EXPIRED' ||
+      preSummary.overallUrgency === '24H' ||
+      preSummary.overallUrgency === '48H';
+
+    if (lastMonitor?.checkedAt && !urgentOrExpired) {
+      const elapsed = nowMs - Date.parse(lastMonitor.checkedAt);
+      if (Number.isFinite(elapsed) && elapsed >= 0 && elapsed < minIntervalMs) {
+        return { skipped: true, ok: lastMonitor.ok, warningsEmitted, summary: preSummary };
+      }
+    }
+
+    const diagImpl = options.diagnosticsFn || runGoogleOAuthDiagnostics;
+    const diag = await diagImpl({
+      service: 'all',
+      forceRefresh: false,
+      nowMs,
+    });
+
+    for (const svcHealth of [diag.summary.drive, diag.summary.youtube]) {
+      if (
+        svcHealth.warningStage === '7D' ||
+        svcHealth.warningStage === '5D' ||
+        svcHealth.warningStage === '48H' ||
+        svcHealth.warningStage === '24H' ||
+        svcHealth.warningStage === 'EXPIRED'
+      ) {
+        const keyTag = `${svcHealth.service}:${svcHealth.warningStage}:${svcHealth.lastAuthorizedAt || 'unknown'}`;
+        const alreadyWarned = await Repository.hasLoggedOAuthWarning(
+          svcHealth.service,
+          svcHealth.warningStage,
+          svcHealth.lastAuthorizedAt
+        );
+        if (!alreadyWarned) {
+          await Repository.logActivity(
+            'OAUTH_RENEWAL_WARNING',
+            svcHealth.warningMessage ||
+              `${svcHealth.service} OAuth renewal threshold (${svcHealth.warningStage}) reached (${svcHealth.countdownText}).`,
+            undefined,
+            {
+              keyTag,
+              service: svcHealth.service,
+              warningStage: svcHealth.warningStage,
+              lastAuthorizedAt: svcHealth.lastAuthorizedAt,
+              testingModeRenewalDeadline: svcHealth.testingModeRenewalDeadline,
+              countdownText: svcHealth.countdownText,
+              emailNoticeSkippedReason: 'No email integration is configured or authorized on Worker.',
+            }
+          );
+          warningsEmitted.push(keyTag);
+        }
+      }
+    }
+
+    if (diag.ok) {
+      await Repository.logActivity(
+        'OAUTH_MONITOR_CHECK',
+        `Scheduled OAuth check passed (Drive: ${diag.summary.drive.countdownText}, YouTube: ${diag.summary.youtube.countdownText}).`,
+        undefined,
+        {
+          checkedAt: diag.checkedAt,
+          driveStage: diag.summary.drive.warningStage,
+          youtubeStage: diag.summary.youtube.warningStage,
+        }
+      );
+    } else {
+      const reasons = [diag.results.drive, diag.results.youtube]
+        .filter((r) => r && r.diagnosticStatus !== 'HEALTHY' && r.diagnosticStatus !== 'REFRESH_SUCCESS')
+        .map((r) => `${r?.service}: ${r?.diagnosticMessage || r?.diagnosticStatus}`)
+        .join(' | ');
+      await Repository.logActivity(
+        'OAUTH_MONITOR_FAILED',
+        `Scheduled OAuth check detected an issue: ${reasons || 'Reauthorization may be required.'}`,
+        undefined,
+        {
+          checkedAt: diag.checkedAt,
+          driveStatus: diag.results.drive?.diagnosticStatus,
+          youtubeStatus: diag.results.youtube?.diagnosticStatus,
+        }
+      );
+    }
+
+    return {
+      skipped: false,
+      ok: diag.ok,
+      warningsEmitted,
+      summary: diag.summary,
+    };
+  } catch (err) {
+    const safeMsg = sanitizeErrorMessage(err, 'Scheduled OAuth monitoring check failed.');
+    try {
+      await Repository.logActivity(
+        'OAUTH_MONITOR_FAILED',
+        `Scheduled OAuth monitoring failed: ${safeMsg}`,
+        undefined,
+        { checkedAt: new Date(nowMs).toISOString() }
+      );
+    } catch {}
+    return { skipped: false, ok: false, warningsEmitted, error: safeMsg };
+  }
 }
