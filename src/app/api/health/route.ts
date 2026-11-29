@@ -62,7 +62,12 @@ export async function GET() {
           pollingIntervalMinutes: isPassive ? 0 : automation.polling_interval_minutes,
         },
       },
-      { headers: NO_STORE_HEADERS }
+      {
+        headers: {
+          ...NO_STORE_HEADERS,
+          'X-Robots-Tag': 'noindex, nofollow',
+        },
+      }
     );
   } catch (error) {
     return NextResponse.json(

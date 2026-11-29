@@ -375,14 +375,14 @@ export function ApifyAccountsSection() {
                 <input
                   type="number"
                   step="0.5"
-                  min="1"
-                  max="50"
+                  min="0.5"
+                  max="5"
                   value={monthlyBudgetUsd}
                   onChange={(e) => setMonthlyBudgetUsd(e.target.value)}
                   className="w-full px-3.5 py-2.5 rounded-xl text-xs bg-zinc-950 border border-zinc-800 text-white focus:outline-none focus:border-amber-500"
                 />
                 <span className="text-[10px] text-zinc-500 mt-1 block">
-                  Scraping automatically pauses if accumulated usage reaches this budget ceiling.
+                  Strictly capped at $5.00/month free-tier ceiling; scraping automatically pauses before exceeding this budget.
                 </span>
               </div>
 

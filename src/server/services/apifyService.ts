@@ -69,6 +69,31 @@ export interface ApifyDatasetItem {
   [key: string]: any;
 }
 
+export const MAX_APIFY_MONTHLY_BUDGET_USD = 5.0;
+
+/**
+ * Validates and bounds monthly Apify spending ceiling so it can never exceed the approved $5.00/month cap.
+ */
+export function validateApifyMonthlyBudget(
+  raw: unknown,
+  fallback: number = MAX_APIFY_MONTHLY_BUDGET_USD
+): { ok: true; value: number } | { ok: false; error: string } {
+  if (raw === undefined || raw === null || raw === '') {
+    return {
+      ok: true,
+      value: Math.min(Math.max(0.01, Number(fallback) || MAX_APIFY_MONTHLY_BUDGET_USD), MAX_APIFY_MONTHLY_BUDGET_USD),
+    };
+  }
+  const parsed = typeof raw === 'number' ? raw : Number(raw);
+  if (!Number.isFinite(parsed) || parsed <= 0 || parsed > MAX_APIFY_MONTHLY_BUDGET_USD) {
+    return {
+      ok: false,
+      error: `Monthly Apify budget must be between $0.01 and $${MAX_APIFY_MONTHLY_BUDGET_USD.toFixed(2)} USD.`,
+    };
+  }
+  return { ok: true, value: Number(parsed.toFixed(2)) };
+}
+
 export class ApifyService {
   private static readonly API_BASE = 'https://api.apify.com/v2';
 

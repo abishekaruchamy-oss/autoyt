@@ -2,6 +2,7 @@ import { NextRequest, NextResponse } from 'next/server';
 import { requireAdminApi } from '@/lib/auth';
 import { NO_STORE_HEADERS, sanitizeErrorMessage } from '@/lib/security';
 import { Repository } from '@/server/db/repository';
+import { validateApifyMonthlyBudget } from '@/server/services/apifyService';
 
 export const runtime = 'nodejs';
 
@@ -66,7 +67,16 @@ export async function PATCH(
 
     const updates: any = {};
     if (body.accountName) updates.account_name = body.accountName.trim();
-    if (body.monthlyBudgetUsd !== undefined) updates.monthly_budget_usd = Number(body.monthlyBudgetUsd);
+    if (body.monthlyBudgetUsd !== undefined) {
+      const budgetCheck = validateApifyMonthlyBudget(body.monthlyBudgetUsd, account.monthly_budget_usd || 5.0);
+      if (!budgetCheck.ok) {
+        return NextResponse.json(
+          { success: false, error: budgetCheck.error },
+          { status: 400, headers: NO_STORE_HEADERS }
+        );
+      }
+      updates.monthly_budget_usd = budgetCheck.value;
+    }
     if (body.isActive !== undefined) updates.is_active = Boolean(body.isActive);
 
     await Repository.updateApifyAccount(id, updates);

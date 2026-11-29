@@ -710,9 +710,12 @@ export function authorizeSchedulerRequest(
       return { ok: false, status: 401, error: 'Invalid Bearer token format.' };
     }
 
+    const isProdEnv =
+      process.env.ENVIRONMENT === 'production' ||
+      process.env.AUTOSHORTS_PRODUCTION_MODE === 'true';
     const adminKey = getAdminAccessKey();
     const webhookSecret = process.env.N8N_WEBHOOK_SECRET?.trim();
-    const stagingDiagKey = (process.env.STAGING_DIAGNOSTIC_KEY || '').trim();
+    const stagingDiagKey = isProdEnv ? '' : (process.env.STAGING_DIAGNOSTIC_KEY || '').trim();
     const mediaToken = (process.env.MEDIA_RESOLVER_TOKEN || process.env.EXTRACTOR_API_TOKEN || '').trim();
 
     const authorizedTokens = [adminKey, webhookSecret, stagingDiagKey, mediaToken].filter(

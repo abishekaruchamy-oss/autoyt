@@ -105,8 +105,12 @@ export class HistoricalBackfillService {
       };
     }
 
-    // Check budget limit
-    const costLimit = options.maxCostLimitUsd || cursor.max_cost_limit_usd || 5.0;
+    // Check budget limit (hard capped at $5.00/month ceiling)
+    const costLimit = Math.min(
+      options.maxCostLimitUsd ?? 5.0,
+      cursor.max_cost_limit_usd || 5.0,
+      5.0
+    );
     if (cursor.accumulated_cost_usd >= costLimit) {
       cursor.status = 'PAUSED';
       cursor.last_error = `Budget limit ($${costLimit.toFixed(2)}) reached. Backfill paused to prevent charges.`;
@@ -144,6 +148,25 @@ export class HistoricalBackfillService {
         accumulatedCostUsd: cursor.accumulated_cost_usd,
         status: 'FAILED',
         error: 'No active Apify account configured for historical backfill.',
+      };
+    }
+
+    const effectiveAccountBudget = Math.min(apifyAccount.monthly_budget_usd || 5.0, 5.0);
+    if (apifyAccount.current_month_usage_usd >= effectiveAccountBudget) {
+      cursor.status = 'PAUSED';
+      cursor.last_error = `Monthly Apify account budget reached ($${apifyAccount.current_month_usage_usd.toFixed(2)} / $${effectiveAccountBudget.toFixed(2)}). Backfill paused to prevent charges.`;
+      cursor.updated_at = new Date().toISOString();
+      await Repository.saveHistoricalBackfillCursor(cursor);
+      return {
+        success: false,
+        sourceId,
+        sourceUsername: source.username,
+        itemsInBatch: 0,
+        newlyDiscoveredCount: 0,
+        alreadyExistedCount: 0,
+        accumulatedCostUsd: cursor.accumulated_cost_usd,
+        status: 'PAUSED',
+        error: cursor.last_error,
       };
     }
 

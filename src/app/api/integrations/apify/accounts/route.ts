@@ -3,7 +3,7 @@ import { randomUUID } from 'node:crypto';
 import { requireAdminApi } from '@/lib/auth';
 import { NO_STORE_HEADERS, sanitizeErrorMessage } from '@/lib/security';
 import { Repository } from '@/server/db/repository';
-import { ApifyService } from '@/server/services/apifyService';
+import { ApifyService, validateApifyMonthlyBudget } from '@/server/services/apifyService';
 import { encryptToken, decryptToken } from '@/lib/crypto';
 import { ApifyAccount, ApifyAccountPublicDto } from '@/types';
 
@@ -70,6 +70,15 @@ export async function POST(req: NextRequest) {
     const body: any = await req.json();
     const { accountName, apiToken, monthlyBudgetUsd = 5.0, isDefault = false } = body;
 
+    const budgetCheck = validateApifyMonthlyBudget(monthlyBudgetUsd, 5.0);
+    if (!budgetCheck.ok) {
+      return NextResponse.json(
+        { success: false, error: budgetCheck.error },
+        { status: 400, headers: NO_STORE_HEADERS }
+      );
+    }
+    const safeBudgetUsd = budgetCheck.value;
+
     if (!apiToken || typeof apiToken !== 'string' || apiToken.trim().length === 0) {
       return NextResponse.json(
         { success: false, error: 'Apify API token is required.' },
@@ -113,7 +122,7 @@ export async function POST(req: NextRequest) {
         account_name: cleanName !== 'Apify Account' ? cleanName : existing.account_name,
         encrypted_api_token: encryptedToken,
         plan_type: String(safePlanType),
-        monthly_budget_usd: Number(monthlyBudgetUsd) || existing.monthly_budget_usd || 5.0,
+        monthly_budget_usd: safeBudgetUsd,
         is_active: true,
         connection_status: 'CONNECTED',
         last_validated_at: nowIso,
@@ -128,7 +137,7 @@ export async function POST(req: NextRequest) {
         username: validation.user.username,
         encrypted_api_token: encryptedToken,
         plan_type: String(safePlanType),
-        monthly_budget_usd: Number(monthlyBudgetUsd) || 5.0,
+        monthly_budget_usd: safeBudgetUsd,
         current_month_usage_usd: 0.0,
         is_default: makeDefault,
         is_active: true,
@@ -149,7 +158,7 @@ export async function POST(req: NextRequest) {
       username: validation.user.username,
       token_preview: ApifyService.maskApifyToken(cleanToken),
       plan_type: savedAccount?.plan_type || validation.user.plan || 'FREE',
-      monthly_budget_usd: savedAccount?.monthly_budget_usd || Number(monthlyBudgetUsd) || 5.0,
+      monthly_budget_usd: savedAccount?.monthly_budget_usd ?? safeBudgetUsd,
       current_month_usage_usd: savedAccount?.current_month_usage_usd || 0.0,
       is_default: savedAccount?.is_default || makeDefault,
       is_active: true,

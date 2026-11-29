@@ -22,16 +22,24 @@ import {
   TESTING_MODE_REFRESH_TTL_MS,
 } from '../src/server/services/googleAuthService';
 import { extractReelShortcode } from '../src/server/media/MediaResolver';
+import { validateApifyMonthlyBudget } from '../src/server/services/apifyService';
+import { HistoricalBackfillService } from '../src/server/services/historicalBackfillService';
+import { InstagramSourceService } from '../src/server/services/instagramSourceService';
+import { proxy } from '../src/proxy';
 import {
+  authorizeSchedulerRequest,
   createSessionToken,
   SESSION_COOKIE_NAME,
   CSRF_COOKIE_NAME,
   CSRF_HEADER_NAME,
 } from '../src/lib/auth';
+import { encryptToken } from '../src/lib/crypto';
 import {
   GET as GET_DIAGNOSTICS,
   POST as POST_DIAGNOSTICS,
 } from '../src/app/api/auth/google/diagnostics/route';
+import { POST as POST_APIFY_ACCOUNTS } from '../src/app/api/integrations/apify/accounts/route';
+import { PATCH as PATCH_APIFY_ACCOUNT } from '../src/app/api/integrations/apify/accounts/[id]/route';
 
 async function runTests() {
   console.log('================================================================');
@@ -299,6 +307,115 @@ async function runTests() {
   assert(endpointsSrc.includes('Copied'), 'WorkflowEndpointsCard displays Copied feedback');
   assert(panelSrc.includes('Staging safeguard active'), 'IntegrationsPanel distinguishes Staging vs Production safeguard copy');
   console.log('✓ UI integrity checks passed across all fixed components');
+
+  // 7. Hard $5/month Apify Spending Cap Enforcement across API & Backfill
+  console.log('\n[Test 7] Hard $5.00/month Apify budget cap across routes & backfill...');
+  assert.strictEqual(validateApifyMonthlyBudget(5).ok, true);
+  assert.strictEqual(validateApifyMonthlyBudget(undefined, 5.0).ok, true);
+  assert.strictEqual(validateApifyMonthlyBudget(5.01).ok, false);
+  assert.strictEqual(validateApifyMonthlyBudget(50).ok, false);
+  assert.strictEqual(validateApifyMonthlyBudget(0).ok, false);
+  assert.strictEqual(validateApifyMonthlyBudget(-1).ok, false);
+
+  const overBudgetPost = await POST_APIFY_ACCOUNTS(
+    new NextRequest('https://autoshorts.example.com/api/integrations/apify/accounts', {
+      method: 'POST',
+      headers: {
+        origin: 'https://autoshorts.example.com',
+        'content-type': 'application/json',
+        [CSRF_HEADER_NAME]: csrf,
+        cookie: `${SESSION_COOKIE_NAME}=${token}; ${CSRF_COOKIE_NAME}=${csrf}`,
+      },
+      body: JSON.stringify({
+        accountName: 'OverBudget',
+        apiToken: 'apify_api_dummy_token_for_budget_check',
+        monthlyBudgetUsd: 50,
+      }),
+    })
+  );
+  assert.strictEqual(overBudgetPost.status, 400);
+
+  Repository.resetDemo();
+  await Repository.addApifyAccount({
+    id: 'apify_cap_test',
+    account_name: 'Cap Test',
+    user_id: 'uid_cap',
+    username: 'capuser',
+    encrypted_api_token: encryptToken('apify_api_dummy_token_value_123456'),
+    plan_type: 'FREE',
+    monthly_budget_usd: 5.0,
+    current_month_usage_usd: 5.0,
+    is_default: true,
+    is_active: true,
+    connection_status: 'CONNECTED',
+    created_at: new Date().toISOString(),
+    updated_at: new Date().toISOString(),
+  });
+  const overBudgetPatch = await PATCH_APIFY_ACCOUNT(
+    new NextRequest('https://autoshorts.example.com/api/integrations/apify/accounts/apify_cap_test', {
+      method: 'PATCH',
+      headers: {
+        origin: 'https://autoshorts.example.com',
+        'content-type': 'application/json',
+        [CSRF_HEADER_NAME]: csrf,
+        cookie: `${SESSION_COOKIE_NAME}=${token}; ${CSRF_COOKIE_NAME}=${csrf}`,
+      },
+      body: JSON.stringify({ monthlyBudgetUsd: 25 }),
+    }),
+    { params: Promise.resolve({ id: 'apify_cap_test' }) }
+  );
+  assert.strictEqual(overBudgetPatch.status, 400);
+
+  const capSource = await InstagramSourceService.createSource({
+    profileUrlOrUsername: 'cap_creator',
+    monitoringFrequencyHours: 6,
+    maxBatchSize: 10,
+  });
+
+  const capBlockedBackfill = await HistoricalBackfillService.executeBackfillBatch(capSource.id, {
+    fetchFn: async () => {
+      throw new Error('Apify fetch must not execute when $5/month budget is already reached');
+    },
+  });
+  assert.strictEqual(capBlockedBackfill.success, false);
+  assert.strictEqual(capBlockedBackfill.status, 'PAUSED');
+  assert(capBlockedBackfill.error?.includes('Monthly Apify account budget reached'));
+  console.log('✓ Hard $5.00/month Apify budget guard enforced cleanly with zero paid runs');
+
+  // 8. Public Proxy Security Headers & Production Environment Isolation
+  console.log('\n[Test 8] Public proxy security headers & scheduler staging-key isolation...');
+  const loginRes = proxy(new NextRequest('https://autoshorts.example.com/login'));
+  assert.strictEqual(loginRes.status, 200);
+  assert.strictEqual(loginRes.headers.get('X-Frame-Options'), 'DENY');
+  assert.strictEqual(loginRes.headers.get('X-Robots-Tag'), 'noindex, nofollow');
+  assert.strictEqual(
+    loginRes.headers.get('Permissions-Policy'),
+    'camera=(), microphone=(), geolocation=()'
+  );
+  assert.strictEqual(
+    loginRes.headers.get('Strict-Transport-Security'),
+    'max-age=31536000; includeSubDomains'
+  );
+
+  const prevEnv = process.env.ENVIRONMENT;
+  const prevDiagKey = process.env.STAGING_DIAGNOSTIC_KEY;
+  try {
+    process.env.ENVIRONMENT = 'production';
+    process.env.STAGING_DIAGNOSTIC_KEY = 'staging-only-diag-secret';
+    const schedBlockedInProd = authorizeSchedulerRequest(
+      new Request('https://autoshorts.example.com/api/scheduler/status', {
+        method: 'GET',
+        headers: { authorization: 'Bearer staging-only-diag-secret' },
+      })
+    );
+    assert.strictEqual(schedBlockedInProd.ok, false);
+  } finally {
+    if (prevEnv === undefined) delete process.env.ENVIRONMENT;
+    else process.env.ENVIRONMENT = prevEnv;
+    if (prevDiagKey === undefined) delete process.env.STAGING_DIAGNOSTIC_KEY;
+    else process.env.STAGING_DIAGNOSTIC_KEY = prevDiagKey;
+  }
+  console.log('✓ Proxy hardening headers & production scheduler isolation verified');
 
   console.log('\n================================================================');
   console.log('🎉 ALL OAUTH MAINTENANCE & UI STABILIZATION TESTS PASSED');
