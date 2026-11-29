@@ -1631,6 +1631,7 @@ export class PipelineService {
       resolution.status === 'NOT_FOUND' ||
       resolution.status === 'MEDIA_NOT_FOUND' ||
       resolution.status === 'RESOLVER_UNAVAILABLE' ||
+      resolution.status === 'APIFY_BUDGET_EXHAUSTED' ||
       resolution.status === 'ERROR' ||
       resolution.status === 'ACCESS_RESTRICTED' ||
       !resolution.success ||
@@ -1645,6 +1646,10 @@ export class PipelineService {
           ...idempotencyMeta,
           resolution_status: resolution.status,
           retry_after_seconds: resolution.retryAfterSeconds,
+          fallback_triggered: Boolean(resolution.fallbackTriggered),
+          primary_failure_status: resolution.primaryFailureStatus || null,
+          apify_run_id: resolution.apifyRunId || null,
+          fallback_cost_usd: resolution.fallbackCostUsd ?? null,
         }),
       });
 
@@ -1656,6 +1661,30 @@ export class PipelineService {
 
       return failedJob!;
     }
+
+    if (resolution.fallbackTriggered && resolution.provider === 'APIFY_FALLBACK') {
+      await Repository.logActivity(
+        'REEL_DETECTED',
+        `Automatic Apify fallback resolved Reel #${shortcode} (after ${resolution.primaryFailureStatus || 'PUBLIC_BLOCKED'}, run=${resolution.apifyRunId || 'cached'})`,
+        resolution.username || initialUsername,
+        {
+          shortcode,
+          provider: resolution.provider,
+          primaryFailureStatus: resolution.primaryFailureStatus || null,
+          apifyRunId: resolution.apifyRunId || null,
+          fallbackCostUsd: resolution.fallbackCostUsd ?? 0,
+        }
+      );
+    }
+
+    const updatedStageMeta = {
+      ...idempotencyMeta,
+      resolution_status: resolution.status,
+      fallback_triggered: Boolean(resolution.fallbackTriggered),
+      primary_failure_status: resolution.primaryFailureStatus || null,
+      apify_run_id: resolution.apifyRunId || null,
+      fallback_cost_usd: resolution.fallbackCostUsd ?? null,
+    };
 
     const resolvedUsername =
       resolution.username && resolution.username !== 'creator'
@@ -1674,6 +1703,7 @@ export class PipelineService {
       thumbnail_url: resolution.thumbnailUrl || job.thumbnail_url,
       resolved_provider: resolution.provider,
       media_duration_seconds: resolution.durationSeconds ?? null,
+      stage_retries_json: JSON.stringify(updatedStageMeta),
     });
 
     let verifiedSizeBytes = resolution.sizeBytes ?? null;
@@ -1708,6 +1738,7 @@ export class PipelineService {
       resolved_provider: resolution.provider,
       media_source_type: payload.directVideoUrl ? 'USER_DIRECT_STREAM' : resolution.provider,
       media_size_bytes: verifiedSizeBytes,
+      stage_retries_json: JSON.stringify(updatedStageMeta),
       error_details: null,
     });
 

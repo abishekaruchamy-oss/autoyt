@@ -354,6 +354,23 @@ export class CloudNativePublicReelProvider implements IMediaProvider {
     try {
       // 3. Obtain anonymous public session cookies from Instagram landing page
       const initRes = await performPublicHttpsGet('https://www.instagram.com/', undefined, 10000);
+      if (initRes.status === 429) {
+        publicResolverCircuitBreaker.recordFailure(
+          'RATE_LIMITED',
+          initRes.retryAfterSeconds,
+          'HTTP 429 Rate Limit on landing page'
+        );
+        return {
+          success: false,
+          shortcode,
+          canonicalUrl,
+          provider: this.providerName,
+          status: 'RATE_LIMITED',
+          reason: 'Public Instagram landing endpoint returned HTTP 429 Rate Limit. Backing off before further requests.',
+          retryAfterSeconds: initRes.retryAfterSeconds,
+          requiresManualMedia: false,
+        };
+      }
       const cookieHeader = initRes.setCookies
         .map((c) => c.split(';')[0].trim())
         .filter(Boolean)

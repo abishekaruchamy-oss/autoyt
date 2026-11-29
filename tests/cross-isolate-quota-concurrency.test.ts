@@ -433,9 +433,11 @@ async function runParentChildBarrierTest(): Promise<void> {
       { execArgv: ['--import', tsxImportUrl], stdio: ['ignore', 'pipe', 'pipe', 'ipc'] }
     );
 
+  const children: ReturnType<typeof fork>[] = [];
   try {
     const child1 = spawnChild('iso1', 'IsoDistinctA1', false);
     const child2 = spawnChild('iso2', 'IsoDistinctB2', true);
+    children.push(child1, child2);
 
     const ready = new Set<string>();
     const phaseAResults: any[] = [];
@@ -505,7 +507,22 @@ async function runParentChildBarrierTest(): Promise<void> {
     assert.ok(receiptRoots.some((r) => r.canonical_key === 'sc:IsoSameReel99'));
     verifyDb.close();
   } finally {
-    fs.rmSync(tmpDir, { recursive: true, force: true });
+    await Promise.all(
+      children.map(
+        (c) =>
+          new Promise<void>((res) => {
+            if (c.exitCode !== null || c.signalCode !== null) return res();
+            c.once('exit', () => res());
+            setTimeout(() => {
+              try {
+                c.kill();
+              } catch {}
+              res();
+            }, 2000);
+          })
+      )
+    );
+    fs.rmSync(tmpDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
   }
 }
 

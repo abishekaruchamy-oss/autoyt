@@ -31,6 +31,7 @@ const suites = [
   'tests/production-migration-rehearsal.test.ts',
   'tests/oauth-maintenance-and-ui-stabilization.test.ts',
   'tests/phase8-combined-ingestion.test.ts',
+  'tests/phase8-1-apify-fallback.test.ts',
 ];
 
 async function runCommand(file: string): Promise<{ file: string; code: number; stdout: string; stderr: string }> {

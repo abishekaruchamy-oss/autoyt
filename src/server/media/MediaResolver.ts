@@ -15,6 +15,7 @@ import {
   CloudNativePublicReelProvider,
   ExternalCloudResolverProvider,
 } from './cloudNativeResolver';
+import { ApifyReelFallbackProvider } from './apifyFallbackProvider';
 import {
   isValidPublicMediaUrl,
   isInstagramWebpageUrl,
@@ -35,6 +36,7 @@ export interface MediaResolutionResult {
     | 'META_GRAPH_API'
     | 'INSTAGRAM_BUSINESS_DISCOVERY'
     | 'PUBLIC_IG_NATIVE'
+    | 'APIFY_FALLBACK'
     | 'EXTERNAL_CLOUD_RESOLVER'
     | 'CREATOR_AUTHORIZED_URL'
     | 'USER_DIRECT_STREAM'
@@ -56,6 +58,10 @@ export interface MediaResolutionResult {
   reason: string;
   requiresManualMedia?: boolean;
   retryAfterSeconds?: number;
+  fallbackTriggered?: boolean;
+  primaryFailureStatus?: MediaResolutionStatus;
+  apifyRunId?: string;
+  fallbackCostUsd?: number;
   gatingRuling?: {
     gatingType?: number;
     title?: string;
@@ -488,12 +494,40 @@ export class MediaResolver {
     new CloudNativePublicReelProvider(),
     new ExternalCloudResolverProvider(),
     new ReClipYtDlpProvider(),
+    new ApifyReelFallbackProvider(),
     new StandardPublicProbeProvider(),
   ];
 
+  private static isPermanentNonFallbackFailure(result: MediaResolutionResult): boolean {
+    if (result.reason?.includes('SSRF Security rejection')) {
+      return true;
+    }
+    return (
+      result.status === 'NOT_FOUND' ||
+      result.status === 'MEDIA_NOT_FOUND' ||
+      result.status === 'INVALID_MEDIA' ||
+      result.status === 'UNSUPPORTED_FORMAT' ||
+      result.status === 'AGE_RESTRICTED' ||
+      result.status === 'APIFY_BUDGET_EXHAUSTED'
+    );
+  }
+
+  private static isFallbackWorthyFailure(result: MediaResolutionResult): boolean {
+    return (
+      result.status === 'RATE_LIMITED' ||
+      result.status === 'LOGIN_GATED' ||
+      result.status === 'ACCESS_RESTRICTED' ||
+      result.status === 'WAITING_FOR_AUTHORIZED_MEDIA' ||
+      result.status === 'RESOLVER_UNAVAILABLE' ||
+      result.status === 'PROVIDER_UNAVAILABLE' ||
+      result.status === 'ERROR'
+    );
+  }
+
   /**
    * Resolves an Instagram Reel URL to its media source through the provider chain.
-   * Automatically falls through to alternate permitted providers if an earlier provider fails.
+   * Automatically invokes Apify fallback on fallback-worthy public Instagram failures (429/403/login-gated/unavailable)
+   * when an Apify credential is configured, without hammering Instagram or falling back on permanent errors.
    */
   static async resolveReel(
     inputUrl: string,
@@ -506,9 +540,11 @@ export class MediaResolver {
       sandbox?: boolean;
       disableYtDlp?: boolean;
       disablePublicNative?: boolean;
+      disableApifyFallback?: boolean;
       caption?: string;
       username?: string;
       queueContext?: { itemId: string; leaseToken: string };
+      fetchFn?: typeof fetch;
     }
   ): Promise<MediaResolutionResult> {
     const extraction = extractReelShortcode(inputUrl);
@@ -533,14 +569,33 @@ export class MediaResolver {
       const targetProviderName =
         requestedProvider === 'GOOGLE_DRIVE_SOURCE' ? 'USER_DIRECT_STREAM' : requestedProvider;
       const selectedProvider = this.providers.find((p) => p.providerName === targetProviderName);
+      if (targetProviderName === 'APIFY_FALLBACK') {
+        const hasApify = await ApifyReelFallbackProvider.isAvailable();
+        if (!hasApify) {
+          return {
+            success: false,
+            shortcode,
+            canonicalUrl,
+            provider: 'APIFY_FALLBACK',
+            status: 'WAITING_FOR_AUTHORIZED_MEDIA',
+            reason: 'Requested acquisition provider "APIFY_FALLBACK" is not configured (no active Apify account or APIFY_API_TOKEN secret).',
+            requiresManualMedia: true,
+          };
+        }
+      }
       if (!selectedProvider || !selectedProvider.canResolve(inputUrl, options)) {
         return {
           success: false,
           shortcode,
           canonicalUrl,
-          provider: requestedProvider === 'USER_DIRECT_STREAM' ? 'USER_DIRECT_STREAM' : 'PUBLIC_PROBE',
+          provider:
+            requestedProvider === 'USER_DIRECT_STREAM'
+              ? 'USER_DIRECT_STREAM'
+              : requestedProvider === 'APIFY_FALLBACK'
+              ? 'APIFY_FALLBACK'
+              : 'PUBLIC_PROBE',
           status: 'WAITING_FOR_AUTHORIZED_MEDIA',
-          reason: `Requested acquisition provider "${requestedProvider}" is not configured or missing required inputs (e.g. directVideoUrl, driveFileId, META_ACCESS_TOKEN, MEDIA_RESOLVER_URL, or RECLIP_SERVICE_URL).`,
+          reason: `Requested acquisition provider "${requestedProvider}" is not configured or missing required inputs (e.g. directVideoUrl, driveFileId, META_ACCESS_TOKEN, MEDIA_RESOLVER_URL, APIFY account, or RECLIP_SERVICE_URL).`,
           requiresManualMedia: true,
         };
       }
@@ -548,29 +603,85 @@ export class MediaResolver {
     }
 
     let lastFailure: MediaResolutionResult | null = null;
+    let primaryFailure: MediaResolutionResult | null = null;
+    const apifyFallbackAvailable =
+      !options?.disableApifyFallback &&
+      !options?.directVideoUrl &&
+      !options?.driveFileId &&
+      !options?.sandbox &&
+      (await ApifyReelFallbackProvider.isAvailable());
 
-    // Evaluate providers in priority order with automatic fallback on failure
+    // Evaluate providers in priority order with controlled automatic Apify fallback on blocked public extraction
     for (const provider of this.providers) {
+      if (provider.providerName === 'APIFY_FALLBACK' && !apifyFallbackAvailable) {
+        continue;
+      }
       if (!provider.canResolve(inputUrl, options)) continue;
 
-      const result = await provider.resolve(inputUrl, shortcode, options);
+      const failureForFallback = primaryFailure || lastFailure;
+      const providerOptions =
+        provider.providerName === 'APIFY_FALLBACK' && failureForFallback
+          ? {
+              ...options,
+              primaryFailureStatus: failureForFallback.status,
+              primaryFailureReason: failureForFallback.reason,
+            }
+          : options;
+
+      const result = await provider.resolve(inputUrl, shortcode, providerOptions);
       if (result.success && result.mediaUrl) {
         return result;
       }
 
-      // Stop immediately on authoritative 404, SSRF security rejection, or explicit AGE_RESTRICTED / LOGIN_GATED
+      if (this.isPermanentNonFallbackFailure(result) || provider.providerName === 'APIFY_FALLBACK') {
+        return result;
+      }
+
       if (
-        result.status === 'NOT_FOUND' ||
-        result.status === 'MEDIA_NOT_FOUND' ||
-        result.status === 'AGE_RESTRICTED' ||
-        result.status === 'LOGIN_GATED' ||
-        result.status === 'RATE_LIMITED' ||
-        result.reason?.includes('SSRF Security rejection')
+        (result.status === 'LOGIN_GATED' || result.status === 'RATE_LIMITED') &&
+        !apifyFallbackAvailable
       ) {
         return result;
       }
 
+      if (!primaryFailure && provider.providerName === 'PUBLIC_IG_NATIVE') {
+        primaryFailure = result;
+      }
       lastFailure = result;
+
+      // Once a fallback-worthy public failure occurs and Apify is available, invoke Apify immediately
+      // without wasting cycles on unauthenticated fallback probes unless External/ReClip is explicitly configured.
+      if (
+        provider.providerName === 'PUBLIC_IG_NATIVE' &&
+        this.isFallbackWorthyFailure(result) &&
+        apifyFallbackAvailable
+      ) {
+        const hasSecondaryPublicResolver = this.providers.some(
+          (p) =>
+            (p.providerName === 'EXTERNAL_CLOUD_RESOLVER' && p.canResolve(inputUrl, options)) ||
+            (p.providerName === 'RECLIP_YT_DLP' && Boolean(process.env.RECLIP_SERVICE_URL) && p.canResolve(inputUrl, options))
+        );
+        if (!hasSecondaryPublicResolver) {
+          const apifyProvider = this.providers.find((p) => p.providerName === 'APIFY_FALLBACK');
+          if (apifyProvider && apifyProvider.canResolve(inputUrl, options)) {
+            const apifyRes = await apifyProvider.resolve(inputUrl, shortcode, {
+              ...options,
+              primaryFailureStatus: result.status,
+              primaryFailureReason: result.reason,
+            });
+            if (apifyRes.success && apifyRes.mediaUrl) {
+              return apifyRes;
+            }
+            if (apifyRes.status === 'APIFY_BUDGET_EXHAUSTED' || this.isPermanentNonFallbackFailure(apifyRes)) {
+              return apifyRes;
+            }
+            return {
+              ...apifyRes,
+              reason: `[FALLBACK_FAILED after ${result.status}] Primary IG: ${result.reason} | Apify Fallback: ${apifyRes.reason}`,
+            };
+          }
+        }
+      }
     }
 
     if (lastFailure) {

@@ -536,6 +536,7 @@ export type MediaResolutionStatus =
   | 'SOURCE_EXPIRED'
   | 'EXPORT_UNSUPPORTED'
   | 'SOURCE_VALIDATION_FAILED'
+  | 'APIFY_BUDGET_EXHAUSTED'
   | 'ERROR';
 
 // Persistent Instagram Profile Backfill Engine Types
@@ -938,6 +939,7 @@ export type MediaAcquisitionProviderChoice =
   | 'USER_DIRECT_STREAM'
   | 'GOOGLE_DRIVE_SOURCE'
   | 'PUBLIC_IG_NATIVE'
+  | 'APIFY_FALLBACK'
   | 'EXTERNAL_CLOUD_RESOLVER'
   | 'RECLIP_YT_DLP'
   | 'META_GRAPH_API'

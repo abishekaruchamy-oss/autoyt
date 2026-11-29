@@ -7319,7 +7319,7 @@ export class Repository {
 
       // Atomically increment monthly usage on the account
       await d1
-        .prepare('UPDATE apify_accounts SET current_month_usage_usd = current_month_usage_usd + ?, updated_at = datetime("now") WHERE id = ?')
+        .prepare("UPDATE apify_accounts SET current_month_usage_usd = current_month_usage_usd + ?, updated_at = datetime('now') WHERE id = ?")
         .bind(record.charge_usd, record.apify_account_id)
         .run();
 
@@ -7430,6 +7430,263 @@ export class Repository {
       totalUsageRecordsThisMonth: recordsCount,
       accountSpentUsd: Number(accountSpentUsd.toFixed(4)),
     };
+  }
+
+  /**
+   * Atomically reserves Apify monthly budget across concurrent Worker isolates inside
+   * `apify_usage_records` before initiating any paid Actor run.
+   * Uses existing `EXPIRED_URL_RECOVERY` workflow_type to comply with Migration 0014 constraints.
+   */
+  static async reserveApifyBudgetAtomic(params: {
+    accountId: string;
+    actorId: string;
+    shortcode: string;
+    estimatedChargeUsd?: number;
+  }): Promise<
+    | {
+        reserved: true;
+        reservationId: string;
+        reservedChargeUsd: number;
+        monthlySpentUsd: number;
+        monthlyRemainingUsd: number;
+      }
+    | {
+        reserved: false;
+        code: 'APIFY_BUDGET_EXHAUSTED';
+        monthlySpentUsd: number;
+        hardMonthlyCeilingUsd: number;
+        reason: string;
+      }
+  > {
+    const HARD_CEILING = 5.0;
+    const now = new Date();
+    const nowIso = now.toISOString();
+    const monthStartIso = `${now.getUTCFullYear()}-${String(now.getUTCMonth() + 1).padStart(2, '0')}-01T00:00:00.000Z`;
+    const reserveUsd = Math.max(0.005, Math.min(0.1, Number(params.estimatedChargeUsd ?? 0.02)));
+
+    const accounts = await this.listApifyAccounts();
+    const targetAcc = accounts.find((a) => a.id === params.accountId);
+    const activeAccounts = accounts.filter((a) => a.is_active);
+    const configuredMax = activeAccounts.reduce(
+      (sum, acc) => sum + Math.min(Math.max(0, Number(acc.monthly_budget_usd || 0)), HARD_CEILING),
+      0
+    );
+    const workspaceLimit =
+      activeAccounts.length > 0 ? Math.min(HARD_CEILING, configuredMax || HARD_CEILING) : HARD_CEILING;
+    const accountLimit = Math.min(
+      HARD_CEILING,
+      Math.max(0, Number(targetAcc?.monthly_budget_usd ?? HARD_CEILING))
+    );
+
+    const reservationId = `resv_${crypto.randomUUID()}`;
+    const runMarker = `resv_${params.shortcode}_${Date.now()}`;
+    const d1 = getD1Database();
+
+    if (d1 && targetAcc) {
+      const preSummary = await this.getApifyMonthlyBudgetSummary(params.accountId);
+      if (
+        preSummary.monthlyRemainingUsd < 0.005 ||
+        preSummary.monthlySpentUsd + reserveUsd > workspaceLimit + 1e-6 ||
+        preSummary.accountSpentUsd + reserveUsd > accountLimit + 1e-6
+      ) {
+        return {
+          reserved: false,
+          code: 'APIFY_BUDGET_EXHAUSTED',
+          monthlySpentUsd: preSummary.monthlySpentUsd,
+          hardMonthlyCeilingUsd: HARD_CEILING,
+          reason: `APIFY_BUDGET_EXHAUSTED: Monthly spend ($${preSummary.monthlySpentUsd.toFixed(2)} / $${HARD_CEILING.toFixed(2)}) reached limit.`,
+        };
+      }
+
+      const stmt = d1.prepare(`
+        INSERT INTO apify_usage_records (
+          id, apify_account_id, run_id, actor_id, workflow_type,
+          charge_usd, dataset_items_count, duration_seconds, recorded_at
+        )
+        SELECT ?, ?, ?, ?, 'EXPIRED_URL_RECOVERY', ?, 0, NULL, ?
+        WHERE (
+          SELECT COALESCE(SUM(charge_usd), 0)
+          FROM apify_usage_records
+          WHERE recorded_at >= ?
+        ) + ? <= ?
+        AND (
+          SELECT COALESCE(SUM(charge_usd), 0)
+          FROM apify_usage_records
+          WHERE apify_account_id = ? AND recorded_at >= ?
+        ) + ? <= ?
+      `);
+
+      const ins = await stmt
+        .bind(
+          reservationId,
+          params.accountId,
+          runMarker,
+          params.actorId,
+          reserveUsd,
+          nowIso,
+          monthStartIso,
+          reserveUsd,
+          workspaceLimit + 1e-6,
+          params.accountId,
+          monthStartIso,
+          reserveUsd,
+          accountLimit + 1e-6
+        )
+        .run();
+
+      if ((ins.meta?.changes ?? 0) === 0) {
+        const latest = await this.getApifyMonthlyBudgetSummary(params.accountId);
+        return {
+          reserved: false,
+          code: 'APIFY_BUDGET_EXHAUSTED',
+          monthlySpentUsd: latest.monthlySpentUsd,
+          hardMonthlyCeilingUsd: HARD_CEILING,
+          reason: `APIFY_BUDGET_EXHAUSTED: Concurrent monthly budget cap reached ($${latest.monthlySpentUsd.toFixed(2)} / $${HARD_CEILING.toFixed(2)}).`,
+        };
+      }
+
+      await d1
+        .prepare(
+          'UPDATE apify_accounts SET current_month_usage_usd = current_month_usage_usd + ?, updated_at = ? WHERE id = ?'
+        )
+        .bind(reserveUsd, nowIso, params.accountId)
+        .run();
+
+      const updatedSummary = await this.getApifyMonthlyBudgetSummary(params.accountId);
+      return {
+        reserved: true,
+        reservationId,
+        reservedChargeUsd: reserveUsd,
+        monthlySpentUsd: updatedSummary.monthlySpentUsd,
+        monthlyRemainingUsd: updatedSummary.monthlyRemainingUsd,
+      };
+    }
+
+    // In-memory store / virtual account path
+    const pre = await this.getApifyMonthlyBudgetSummary(params.accountId);
+    if (
+      pre.monthlyRemainingUsd < 0.005 ||
+      pre.monthlySpentUsd + reserveUsd > workspaceLimit + 1e-6 ||
+      (targetAcc && pre.accountSpentUsd + reserveUsd > accountLimit + 1e-6)
+    ) {
+      return {
+        reserved: false,
+        code: 'APIFY_BUDGET_EXHAUSTED',
+        monthlySpentUsd: pre.monthlySpentUsd,
+        hardMonthlyCeilingUsd: HARD_CEILING,
+        reason: `APIFY_BUDGET_EXHAUSTED: Monthly spend ($${pre.monthlySpentUsd.toFixed(2)} / $${HARD_CEILING.toFixed(2)}) reached limit.`,
+      };
+    }
+
+    if (targetAcc) {
+      await this.recordApifyUsage({
+        id: reservationId,
+        apify_account_id: params.accountId,
+        run_id: runMarker,
+        actor_id: params.actorId,
+        workflow_type: 'EXPIRED_URL_RECOVERY',
+        charge_usd: reserveUsd,
+        dataset_items_count: 0,
+        recorded_at: nowIso,
+      });
+    }
+
+    const post = await this.getApifyMonthlyBudgetSummary(params.accountId);
+    return {
+      reserved: true,
+      reservationId,
+      reservedChargeUsd: reserveUsd,
+      monthlySpentUsd: post.monthlySpentUsd,
+      monthlyRemainingUsd: post.monthlyRemainingUsd,
+    };
+  }
+
+  /**
+   * Finalizes or releases a previously reserved Apify budget record with exact run cost.
+   */
+  static async finalizeApifyBudgetReservation(params: {
+    reservationId: string;
+    accountId: string;
+    runId: string;
+    reservedChargeUsd: number;
+    actualChargeUsd: number;
+    datasetItemsCount: number;
+    durationSeconds?: number | null;
+  }): Promise<void> {
+    const cleanActual = Math.max(0, Number(params.actualChargeUsd || 0));
+    const delta = cleanActual - params.reservedChargeUsd;
+    const nowIso = new Date().toISOString();
+    const d1 = getD1Database();
+
+    if (d1) {
+      await d1
+        .prepare(
+          `UPDATE apify_usage_records
+           SET run_id = ?, charge_usd = ?, dataset_items_count = ?, duration_seconds = ?
+           WHERE id = ?`
+        )
+        .bind(
+          params.runId,
+          cleanActual,
+          params.datasetItemsCount,
+          params.durationSeconds ?? null,
+          params.reservationId
+        )
+        .run();
+
+      if (Math.abs(delta) > 1e-6) {
+        await d1
+          .prepare(
+            `UPDATE apify_accounts
+             SET current_month_usage_usd = MAX(0, current_month_usage_usd + ?), updated_at = ?
+             WHERE id = ?`
+          )
+          .bind(delta, nowIso, params.accountId)
+          .run();
+      }
+      return;
+    }
+
+    const rec = store.apifyUsageRecords.find((r) => r.id === params.reservationId);
+    if (rec) {
+      rec.run_id = params.runId;
+      rec.charge_usd = cleanActual;
+      rec.dataset_items_count = params.datasetItemsCount;
+      rec.duration_seconds = params.durationSeconds ?? null;
+    }
+    const acc = store.apifyAccounts.find((a) => a.id === params.accountId);
+    if (acc && Math.abs(delta) > 1e-6) {
+      acc.current_month_usage_usd = Math.max(0, Number(acc.current_month_usage_usd || 0) + delta);
+      acc.updated_at = nowIso;
+    }
+  }
+
+  /**
+   * Checks whether another isolate has an active in-flight Apify fallback reservation
+   * for this shortcode within the trailing window (default 45s).
+   */
+  static async hasActiveApifyFallbackReservation(
+    shortcode: string,
+    windowMs: number = 45000
+  ): Promise<boolean> {
+    const cutoffIso = new Date(Date.now() - windowMs).toISOString();
+    const prefix = `resv_${shortcode}_%`;
+    const d1 = getD1Database();
+    if (d1) {
+      const row = await d1
+        .prepare(
+          `SELECT id FROM apify_usage_records
+           WHERE run_id LIKE ? AND recorded_at >= ?
+           LIMIT 1`
+        )
+        .bind(prefix, cutoffIso)
+        .first<any>();
+      return Boolean(row?.id);
+    }
+
+    return store.apifyUsageRecords.some(
+      (r) => r.run_id.startsWith(`resv_${shortcode}_`) && r.recorded_at >= cutoffIso
+    );
   }
 
   // --- Old Videos Publishing Settings ---

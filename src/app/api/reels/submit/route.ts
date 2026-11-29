@@ -2,6 +2,7 @@ import { NextRequest, NextResponse } from 'next/server';
 import { requireAdminApi } from '@/lib/auth';
 import { NO_STORE_HEADERS, isProductionRuntime, sanitizeErrorMessage, sanitizeUploadJobForApi } from '@/lib/security';
 import { PipelineService } from '@/server/services/pipelineService';
+import { GlobalDuplicatePreventionService } from '@/server/services/globalDuplicatePreventionService';
 import { Repository } from '@/server/db/repository';
 import { ReelSubmissionPayload } from '@/types';
 import { extractReelShortcode } from '@/server/media/MediaResolver';
@@ -78,38 +79,88 @@ export async function POST(request: NextRequest) {
       confirmedRights: Boolean(confirmedRights || standingRightsActive),
     };
 
+    const [preDup, existingPreJob] = await Promise.all([
+      GlobalDuplicatePreventionService.checkGlobalDuplicate(extraction.shortcode),
+      Repository.getUploadJobByShortcode(extraction.shortcode),
+    ]);
+    const wasAlreadyPublished =
+      Boolean(preDup.isDuplicate && preDup.status === 'DUPLICATE_ALREADY_PUBLISHED' && preDup.youtubeVideoId) ||
+      Boolean(existingPreJob?.status === 'COMPLETED' && existingPreJob?.youtube_video_id);
+
     const job = await PipelineService.processSubmission(payload, {
       sandbox: Boolean(sandbox),
     });
 
+    let fallbackMeta: {
+      fallback_triggered?: boolean;
+      primary_failure_status?: string | null;
+      apify_run_id?: string | null;
+      fallback_cost_usd?: number | null;
+    } = {};
+    if (job.stage_retries_json) {
+      try {
+        fallbackMeta = JSON.parse(job.stage_retries_json);
+      } catch {}
+    }
+
     const stageSummary = buildSubmissionStageSummary(job);
-    const isDuplicate = Boolean(job.youtube_video_id && job.status === 'COMPLETED' && job.id.startsWith('dup_'));
+    const isDuplicate = Boolean(
+      job.youtube_video_id &&
+        job.status === 'COMPLETED' &&
+        (job.id.startsWith('dup_') || wasAlreadyPublished)
+    );
     const isPaused = job.status === 'MEDIA_AVAILABLE' && Boolean(job.error_details?.includes('Publishing schedule is currently paused'));
     const isWaitingForMedia = job.status === 'WAITING_FOR_AUTHORIZED_MEDIA';
+    const isBudgetExhausted = Boolean(job.error_details?.includes('APIFY_BUDGET_EXHAUSTED'));
+    const isFailed = job.status === 'FAILED';
+    const fallbackTriggered = Boolean(
+      job.resolved_provider === 'APIFY_FALLBACK' || fallbackMeta.fallback_triggered
+    );
+
     const message = isDuplicate
       ? `Reel #${extraction.shortcode} was already published to YouTube (Video ID: ${job.youtube_video_id}). Duplicate upload prevented.`
+      : isBudgetExhausted
+      ? job.error_details || 'Monthly Apify $5.00 budget limit reached (APIFY_BUDGET_EXHAUSTED).'
+      : isFailed
+      ? job.error_details || `Reel #${extraction.shortcode} processing failed.`
       : isPaused
-      ? `Reel #${extraction.shortcode} received, archived/validated cleanly. Publishing schedule is currently paused (is_enabled = 0). Held ready without publishing.`
+      ? `Reel #${extraction.shortcode} received and media verified${fallbackTriggered ? ' (via Automatic Apify Fallback)' : ''}. Publishing schedule is currently paused (is_enabled = 0). Held ready without publishing.`
       : isWaitingForMedia
       ? stageSummary.honestMessage
-      : `Reel #${extraction.shortcode} processed (${stageSummary.currentStage}). Current state: ${job.status}`;
+      : `Reel #${extraction.shortcode} processed (${stageSummary.currentStage}${fallbackTriggered ? ', Auto Apify Fallback' : ''}). Current state: ${job.status}`;
 
     return NextResponse.json(
       {
-        success: true,
+        success: !isFailed,
         duplicate: isDuplicate,
         paused: isPaused,
+        budgetExhausted: isBudgetExhausted,
+        fallbackTriggered,
+        provider: job.resolved_provider || null,
+        primaryFailureStatus: fallbackMeta.primary_failure_status || null,
+        apifyRunId: fallbackMeta.apify_run_id || null,
+        fallbackCostUsd: fallbackMeta.fallback_cost_usd ?? null,
         requiresManualMedia: stageSummary.requiresManualAction,
         mediaRetrieved: stageSummary.mediaRetrieved,
         stage: stageSummary.currentStage,
         stageSummary,
-        status: isDuplicate ? 'DUPLICATE_ALREADY_PUBLISHED' : job.status,
+        status: isDuplicate
+          ? 'DUPLICATE_ALREADY_PUBLISHED'
+          : isBudgetExhausted
+          ? 'APIFY_BUDGET_EXHAUSTED'
+          : job.status,
         message,
+        ...(isFailed ? { error: message } : {}),
+        drive_file_id: job.drive_file_id,
+        drive_file_url: job.drive_file_url,
         youtube_video_id: job.youtube_video_id,
         youtube_video_url: job.youtube_video_url,
         job: sanitizeUploadJobForApi(job),
       },
-      { headers: NO_STORE_HEADERS }
+      {
+        status: isBudgetExhausted ? 402 : 200,
+        headers: NO_STORE_HEADERS,
+      }
     );
   } catch (error) {
     return NextResponse.json(

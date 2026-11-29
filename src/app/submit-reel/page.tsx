@@ -69,6 +69,9 @@ export default function SubmitReelPage() {
     type: 'success' | 'error' | 'info' | 'warning';
     message: string;
     stageSummary?: SubmissionStageSummary | null;
+    fallbackTriggered?: boolean;
+    provider?: string | null;
+    driveFileUrl?: string | null;
     youtubeVideoId?: string | null;
     youtubeVideoUrl?: string | null;
   } | null>(null);
@@ -237,13 +240,18 @@ export default function SubmitReelPage() {
       const res = await fetchJsonWithTimeout<{
         success: boolean;
         duplicate?: boolean;
+        paused?: boolean;
+        budgetExhausted?: boolean;
+        fallbackTriggered?: boolean;
+        provider?: string | null;
         requiresManualMedia?: boolean;
         mediaRetrieved?: boolean;
         stageSummary?: SubmissionStageSummary;
         status?: string;
         message?: string;
-        youtube_video_id?: string;
-        youtube_video_url?: string;
+        drive_file_url?: string | null;
+        youtube_video_id?: string | null;
+        youtube_video_url?: string | null;
         error?: string;
         job?: UploadJob;
       }>(
@@ -270,6 +278,9 @@ export default function SubmitReelPage() {
               res.data.message ||
               `Already Published: Reel #${extractedShortcode} has already been uploaded to YouTube. Duplicate upload prevented.`,
             stageSummary: res.data.stageSummary || null,
+            fallbackTriggered: res.data.fallbackTriggered,
+            provider: res.data.provider,
+            driveFileUrl: res.data.drive_file_url || res.data.job?.drive_file_url || null,
             youtubeVideoId: res.data.youtube_video_id,
             youtubeVideoUrl: res.data.youtube_video_url,
           });
@@ -278,8 +289,20 @@ export default function SubmitReelPage() {
             type: 'warning',
             message:
               res.data.message ||
-              `URL accepted & metadata checked for #${extractedShortcode}, but automated extraction was blocked by Instagram. Select CREATOR_AUTHORIZED_URL or GOOGLE_DRIVE_SOURCE, or configure EXTERNAL_CLOUD_RESOLVER.`,
+              `URL accepted & metadata checked for #${extractedShortcode}, but automated extraction was blocked by Instagram. Select CREATOR_AUTHORIZED_URL or GOOGLE_DRIVE_SOURCE, or configure Apify / EXTERNAL_CLOUD_RESOLVER.`,
             stageSummary: res.data.stageSummary || null,
+            fallbackTriggered: res.data.fallbackTriggered,
+            provider: res.data.provider,
+          });
+        } else if (res.data.paused) {
+          setSubmissionFeedback({
+            type: 'info',
+            message:
+              res.data.message ||
+              `Media retrieved for #${extractedShortcode}. Publishing schedule is currently paused.`,
+            stageSummary: res.data.stageSummary || null,
+            fallbackTriggered: res.data.fallbackTriggered,
+            provider: res.data.provider,
           });
         } else {
           setSubmissionFeedback({
@@ -288,18 +311,26 @@ export default function SubmitReelPage() {
               res.data.message ||
               `Reel #${extractedShortcode} processed automatically. Status: ${res.data.job?.status ?? 'RECEIVED'}`,
             stageSummary: res.data.stageSummary || null,
+            fallbackTriggered: res.data.fallbackTriggered,
+            provider: res.data.provider,
+            driveFileUrl: res.data.drive_file_url || res.data.job?.drive_file_url || null,
+            youtubeVideoId: res.data.youtube_video_id || res.data.job?.youtube_video_id || null,
+            youtubeVideoUrl: res.data.youtube_video_url || res.data.job?.youtube_video_url || null,
           });
           setReelUrl('');
           setDirectVideoUrl('');
           setDriveFileId('');
         }
-        await fetchJobs();
       } else {
         setSubmissionFeedback({
           type: 'error',
-          message: res.error || res.data?.error || 'Failed to process Reel submission.',
+          message: res.error || res.data?.error || res.data?.message || 'Failed to process Reel submission.',
+          stageSummary: res.data?.stageSummary || null,
+          fallbackTriggered: res.data?.fallbackTriggered,
+          provider: res.data?.provider,
         });
       }
+      await fetchJobs();
     } finally {
       setSubmitting(false);
     }
@@ -522,7 +553,8 @@ export default function SubmitReelPage() {
                 disabled={submitting}
                 className="w-full bg-zinc-950 border border-zinc-700/80 rounded-xl px-3.5 py-2.5 text-xs text-white focus:outline-none focus:ring-2 focus:ring-rose-500/50 focus:border-rose-500 transition disabled:opacity-60"
               >
-                <option value="AUTO">Automatic Provider Chain (Default)</option>
+                <option value="AUTO">Automatic (Public IG → Apify Fallback)</option>
+                <option value="APIFY_FALLBACK">Apify Direct Fallback ($5/mo Cap)</option>
                 <option value="PUBLIC_IG_NATIVE">Public Instagram Native Probe Only</option>
                 <option value="EXTERNAL_CLOUD_RESOLVER">External Cloud Resolver Service</option>
                 <option value="CREATOR_AUTHORIZED_URL">Creator-Authorized Direct MP4 URL</option>
@@ -614,17 +646,35 @@ export default function SubmitReelPage() {
                     ))}
                   </div>
                 )}
-                {submissionFeedback.youtubeVideoUrl && (
-                  <div className="pl-6 pt-1">
-                    <a
-                      href={submissionFeedback.youtubeVideoUrl}
-                      target="_blank"
-                      rel="noopener noreferrer"
-                      className="inline-flex items-center gap-1.5 px-3 py-1.5 bg-amber-500/20 hover:bg-amber-500/30 text-amber-200 border border-amber-500/30 rounded-lg font-medium transition-colors"
-                    >
-                      <ExternalLink className="w-3.5 h-3.5" />
-                      <span>View Published YouTube Short ↗</span>
-                    </a>
+                {(submissionFeedback.driveFileUrl || submissionFeedback.youtubeVideoUrl || submissionFeedback.fallbackTriggered) && (
+                  <div className="pl-6 pt-1 flex flex-wrap items-center gap-2">
+                    {submissionFeedback.fallbackTriggered && (
+                      <span className="inline-flex items-center px-2 py-1 rounded bg-purple-500/15 border border-purple-500/30 text-purple-200 text-[10px] font-semibold">
+                        Resolved via Automatic Apify Fallback
+                      </span>
+                    )}
+                    {submissionFeedback.driveFileUrl && (
+                      <a
+                        href={submissionFeedback.driveFileUrl}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        className="inline-flex items-center gap-1.5 px-3 py-1.5 bg-cyan-500/20 hover:bg-cyan-500/30 text-cyan-200 border border-cyan-500/30 rounded-lg font-medium transition-colors"
+                      >
+                        <HardDrive className="w-3.5 h-3.5" />
+                        <span>View Drive Archive ↗</span>
+                      </a>
+                    )}
+                    {submissionFeedback.youtubeVideoUrl && (
+                      <a
+                        href={submissionFeedback.youtubeVideoUrl}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        className="inline-flex items-center gap-1.5 px-3 py-1.5 bg-emerald-500/20 hover:bg-emerald-500/30 text-emerald-200 border border-emerald-500/30 rounded-lg font-medium transition-colors"
+                      >
+                        <ExternalLink className="w-3.5 h-3.5" />
+                        <span>View Published YouTube Short ↗</span>
+                      </a>
+                    )}
                   </div>
                 )}
               </div>
@@ -710,7 +760,8 @@ export default function SubmitReelPage() {
                           {job.caption || `Reel #${job.shortcode || job.reel_id}`}
                         </p>
                         <p className="text-[11px] text-zinc-400 font-mono mt-0.5">
-                          @{job.account_username} • {job.shortcode || job.reel_id} •{' '}
+                          @{job.account_username} • {job.shortcode || job.reel_id}
+                          {job.resolved_provider ? ` • ${job.resolved_provider}` : ''} •{' '}
                           {formatRelativeTime(job.updated_at || job.created_at)}
                         </p>
                       </div>
