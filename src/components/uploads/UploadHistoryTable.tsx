@@ -210,11 +210,15 @@ export function UploadHistoryTable({
     return true;
   });
 
-  const handleRetry = async (jobId: string) => {
+  const handleRetry = async (jobId: string, controlledOneTimeUpload = false) => {
     try {
       setRetryingId(jobId);
       setActionError(null);
-      const res = await authFetch(`/api/uploads/${jobId}/retry`, { method: 'POST' });
+      const res = await authFetch(`/api/uploads/${jobId}/retry`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(controlledOneTimeUpload ? { controlledOneTimeUpload: true } : {}),
+      });
       const data = (await res.json()) as { success: boolean; error?: string };
       if (res.ok && data.success) {
         onJobRetried();
@@ -287,6 +291,7 @@ export function UploadHistoryTable({
           >
             <option value="ALL">All Statuses</option>
             <option value="COMPLETED">Live on Shorts</option>
+            <option value="MEDIA_AVAILABLE">Media Ready (Paused)</option>
             <option value="UPLOADING_YOUTUBE">Uploading YouTube</option>
             <option value="STORED_IN_DRIVE">Saved to Drive</option>
             <option value="WAITING_FOR_AUTHORIZED_MEDIA">Waiting for Media</option>
@@ -440,11 +445,12 @@ export function UploadHistoryTable({
                             <Info className="w-4 h-4" />
                           </button>
                           {(job.status === 'WAITING_FOR_AUTHORIZED_MEDIA' ||
+                            job.status === 'MEDIA_AVAILABLE' ||
                             job.status === 'FAILED' ||
                             job.status === 'AMBIGUOUS_UPLOAD') && (
                             <button
                               type="button"
-                              onClick={() => handleRetry(job.id)}
+                              onClick={() => handleRetry(job.id, job.status === 'MEDIA_AVAILABLE')}
                               disabled={isRetrying}
                               className="px-2.5 py-1 bg-rose-600/20 hover:bg-rose-600/30 text-rose-300 border border-rose-500/30 rounded-lg text-xs font-semibold flex items-center gap-1 transition-colors disabled:opacity-50"
                             >
@@ -452,6 +458,8 @@ export function UploadHistoryTable({
                               <span>
                                 {isRetrying
                                   ? 'Processing...'
+                                  : job.status === 'MEDIA_AVAILABLE'
+                                  ? 'Continue Upload'
                                   : job.status === 'AMBIGUOUS_UPLOAD'
                                   ? 'Reconcile'
                                   : 'Retry Auto'}
@@ -568,11 +576,12 @@ export function UploadHistoryTable({
                     </button>
 
                     {(job.status === 'WAITING_FOR_AUTHORIZED_MEDIA' ||
+                      job.status === 'MEDIA_AVAILABLE' ||
                       job.status === 'FAILED' ||
                       job.status === 'AMBIGUOUS_UPLOAD') && (
                       <button
                         type="button"
-                        onClick={() => handleRetry(job.id)}
+                        onClick={() => handleRetry(job.id, job.status === 'MEDIA_AVAILABLE')}
                         disabled={isRetrying}
                         className="px-3 py-1 bg-rose-600 text-white rounded-lg text-xs font-semibold flex items-center gap-1 shadow-sm disabled:opacity-50"
                       >
@@ -580,6 +589,8 @@ export function UploadHistoryTable({
                         <span>
                           {isRetrying
                             ? 'Processing...'
+                            : job.status === 'MEDIA_AVAILABLE'
+                            ? 'Continue Upload'
                             : job.status === 'AMBIGUOUS_UPLOAD'
                             ? 'Reconcile'
                             : 'Retry Auto'}
@@ -762,17 +773,23 @@ export function UploadHistoryTable({
                 </button>
               )}
               {((selectedJob.status === 'FAILED' && Boolean(selectedJob.drive_file_id)) ||
+                selectedJob.status === 'MEDIA_AVAILABLE' ||
                 selectedJob.status === 'AMBIGUOUS_UPLOAD') && (
                 <button
                   type="button"
                   onClick={() => {
                     const id = selectedJob.id;
+                    const controlled = selectedJob.status === 'MEDIA_AVAILABLE';
                     setSelectedJob(null);
-                    handleRetry(id);
+                    handleRetry(id, controlled);
                   }}
                   className="px-4 py-2 bg-rose-600 hover:bg-rose-500 text-white rounded-xl text-xs font-semibold"
                 >
-                  {selectedJob.status === 'AMBIGUOUS_UPLOAD' ? 'Reconcile Upload' : 'Retry Job'}
+                  {selectedJob.status === 'MEDIA_AVAILABLE'
+                    ? 'Continue Controlled Upload (Keep Schedule Paused)'
+                    : selectedJob.status === 'AMBIGUOUS_UPLOAD'
+                    ? 'Reconcile Upload'
+                    : 'Retry Job'}
                 </button>
               )}
               <button

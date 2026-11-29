@@ -33,6 +33,7 @@ import { publicResolverCircuitBreaker } from '../src/server/media/rateLimiter';
 import { encryptToken } from '../src/lib/crypto';
 import { createSessionToken, CSRF_COOKIE_NAME, SESSION_COOKIE_NAME } from '../src/lib/auth';
 import { POST as submitReelApi } from '../src/app/api/reels/submit/route';
+import { POST as retryUploadApi } from '../src/app/api/uploads/[id]/retry/route';
 
 let passed = 0;
 function check(condition: boolean, label: string): void {
@@ -594,6 +595,151 @@ async function runTests(): Promise<void> {
     check(
       ambigJob.status === 'AMBIGUOUS_UPLOAD' && ambigReg?.publishing_status === 'RECONCILIATION_REQUIRED',
       '13. Interrupted YouTube PUT transitions cleanly to AMBIGUOUS_UPLOAD and RECONCILIATION_REQUIRED lock'
+    );
+
+    // 16. Controlled one-time test upload resumes existing MEDIA_AVAILABLE job using master_reels cache while schedule stays PAUSED
+    const ctrlD1 = createSqliteD1();
+    Repository.setD1Database(ctrlD1);
+    await seedBaseEnv();
+    await Repository.updatePublishingScheduleSettings({ is_enabled: false });
+    await Repository.addMasterReel({
+      id: 'master_ctrl_1',
+      shortcode: 'CtrlTest001',
+      media_id: 'ig_ctrl_1',
+      source_id: null,
+      source_username: 'zackdfilms',
+      canonical_url: 'https://www.instagram.com/reel/CtrlTest001/',
+      video_url: 'https://scontent.fbcdn.net/ctrl/CtrlTest001.mp4',
+      thumbnail_url: null,
+      caption: 'Controlled test clip #shorts',
+      duration_seconds: 21,
+      original_published_at: new Date().toISOString(),
+      views_count: 100,
+      likes_count: 10,
+      comments_count: 1,
+      discovery_workflow: 'MANUAL_SUBMISSION',
+      apify_account_id: 'apify_p81_default',
+      apify_run_id: 'run_cached_ctrl',
+      apify_dataset_id: 'ds_cached_ctrl',
+      acquisition_status: 'PENDING',
+      publishing_status: 'PENDING',
+      rights_confirmed: true,
+      retry_count: 0,
+      max_retries: 3,
+      created_at: new Date().toISOString(),
+      updated_at: new Date().toISOString(),
+    });
+    const heldJob = await Repository.addUploadJob({
+      reel_id: 'reel_CtrlTest001',
+      shortcode: 'CtrlTest001',
+      account_username: 'zackdfilms',
+      original_reel_url: 'https://www.instagram.com/reel/CtrlTest001/',
+      caption: 'Controlled test clip #shorts',
+      status: 'MEDIA_AVAILABLE',
+      resolved_provider: 'APIFY_FALLBACK',
+      media_source_type: 'APIFY_FALLBACK',
+      rights_confirmed: true,
+    });
+    let ctrlIgCalls = 0;
+    let ctrlApifyCalls = 0;
+    let ctrlSentPrivacy = '';
+    globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      const u = String(input);
+      if (u.includes('instagram.com/')) {
+        ctrlIgCalls++;
+        return new Response('', { status: 429 });
+      }
+      if (u.includes('api.apify.com')) {
+        ctrlApifyCalls++;
+        return new Response('{}', { status: 500 });
+      }
+      if (u.includes('scontent.fbcdn.net/ctrl/CtrlTest001.mp4')) {
+        return new Response(init?.method === 'HEAD' ? null : VALID_MP4_HEADER, {
+          status: 200,
+          headers: { 'content-type': 'video/mp4', 'content-length': String(VALID_MP4_HEADER.byteLength) },
+        });
+      }
+      if (u.includes('drive/v3/files?q=')) {
+        if (u.includes('vnd.google-apps.folder')) {
+          return new Response(JSON.stringify({ files: [{ id: 'fld_ctrl', name: 'Instagram Reels Backup Staging' }] }), { status: 200 });
+        }
+        return new Response(JSON.stringify({ files: [] }), { status: 200 });
+      }
+      if (u.includes('upload/drive/v3/files?uploadType=resumable')) {
+        return new Response(null, { status: 200, headers: { Location: 'https://upload.drive.test/ctrl_put' } });
+      }
+      if (u === 'https://upload.drive.test/ctrl_put') {
+        return new Response(JSON.stringify({ id: 'drv_ctrl_1', name: 'reel_CtrlTest001_zackdfilms.mp4', webViewLink: 'https://drive.google.com/file/d/drv_ctrl_1/view' }), { status: 200 });
+      }
+      if (u.includes('drive/v3/files/drv_ctrl_1?alt=media')) {
+        return new Response(init?.method === 'HEAD' ? null : VALID_MP4_HEADER, {
+          status: 200,
+          headers: { 'content-type': 'video/mp4', 'content-length': String(VALID_MP4_HEADER.byteLength) },
+        });
+      }
+      if (u.includes('drive/v3/files/drv_ctrl_1')) {
+        return new Response(JSON.stringify({ id: 'drv_ctrl_1', name: 'reel_CtrlTest001_zackdfilms.mp4', size: String(VALID_MP4_HEADER.byteLength), mimeType: 'video/mp4', trashed: false, webViewLink: 'https://drive.google.com/file/d/drv_ctrl_1/view' }), { status: 200 });
+      }
+      if (u.includes('upload/youtube/v3/videos?uploadType=resumable')) {
+        try {
+          const parsedBody = JSON.parse(String(init?.body || '{}'));
+          ctrlSentPrivacy = parsedBody?.status?.privacyStatus || '';
+        } catch {}
+        return new Response(null, { status: 200, headers: { Location: 'https://upload.youtube.test/ctrl_yt_put' } });
+      }
+      if (u === 'https://upload.youtube.test/ctrl_yt_put') {
+        return new Response(JSON.stringify({ id: 'yt_ctrl_vid_1' }), { status: 200 });
+      }
+      if (u.includes('youtube/v3/videos?part=snippet')) {
+        return new Response(JSON.stringify({ items: [{ id: 'yt_ctrl_vid_1', status: { privacyStatus: 'private', uploadStatus: 'uploaded' } }] }), { status: 200 });
+      }
+      return new Response('ok', { status: 200 });
+    }) as typeof fetch;
+
+    const { token: ctrlTok, payload: ctrlPay } = createSessionToken(3600);
+    const blockedRetry = await retryUploadApi(
+      new NextRequest(`https://localhost/api/uploads/${heldJob.id}/retry`, {
+        method: 'POST',
+        headers: {
+          Origin: 'https://localhost',
+          'Content-Type': 'application/json',
+          Cookie: `${SESSION_COOKIE_NAME}=${ctrlTok}; ${CSRF_COOKIE_NAME}=${ctrlPay.csrf}`,
+          'X-CSRF-Token': ctrlPay.csrf,
+        },
+        body: JSON.stringify({}),
+      }),
+      { params: Promise.resolve({ id: heldJob.id }) }
+    );
+    const controlledRetry = await retryUploadApi(
+      new NextRequest(`https://localhost/api/uploads/${heldJob.id}/retry`, {
+        method: 'POST',
+        headers: {
+          Origin: 'https://localhost',
+          'Content-Type': 'application/json',
+          Cookie: `${SESSION_COOKIE_NAME}=${ctrlTok}; ${CSRF_COOKIE_NAME}=${ctrlPay.csrf}`,
+          'X-CSRF-Token': ctrlPay.csrf,
+        },
+        body: JSON.stringify({ controlledOneTimeUpload: true, visibility: 'public' }),
+      }),
+      { params: Promise.resolve({ id: heldJob.id }) }
+    );
+    const ctrlJson = (await controlledRetry.json()) as any;
+    const scheduleAfterCtrl = await Repository.getPublishingScheduleSettings();
+    const regAfterCtrl = await Repository.getUploadRegistryByShortcode('CtrlTest001');
+    check(
+      blockedRetry.status === 403 &&
+        controlledRetry.status === 200 &&
+        ctrlJson.success === true &&
+        ctrlJson.controlledOneTimeUpload === true &&
+        ctrlJson.drive_file_id === 'drv_ctrl_1' &&
+        ctrlJson.youtube_video_id === 'yt_ctrl_vid_1' &&
+        ctrlSentPrivacy === 'private' &&
+        ctrlIgCalls === 0 &&
+        ctrlApifyCalls === 0 &&
+        scheduleAfterCtrl.is_enabled === false &&
+        regAfterCtrl?.publishing_status === 'PUBLISHED' &&
+        regAfterCtrl?.drive_file_id === 'drv_ctrl_1',
+      '16. Controlled one-time upload resumes held MEDIA_AVAILABLE job (cached media, Drive+YouTube private, schedule stays paused)'
     );
 
     console.log(`\n================================================================`);

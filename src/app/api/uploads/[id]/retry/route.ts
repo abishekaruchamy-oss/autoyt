@@ -14,13 +14,27 @@ export async function POST(
   const authError = requireAdminApi(request);
   if (authError) return authError;
 
-  if (
+  let body: {
+    directVideoUrl?: string;
+    captionOverride?: string;
+    visibility?: 'public' | 'unlisted' | 'private';
+    controlledOneTimeUpload?: boolean;
+  } = {};
+
+  try {
+    body = (await request.json()) as typeof body;
+  } catch {
+    // Empty body is acceptable for standard retry
+  }
+
+  const isStagingRestricted =
     process.env.DISABLE_AUTOMATIC_UPLOADS === 'true' ||
     process.env.PASSIVE_STAGING_MODE === 'true' ||
-    process.env.ENVIRONMENT === 'staging'
-  ) {
+    process.env.ENVIRONMENT === 'staging';
+
+  if (isStagingRestricted && !body.controlledOneTimeUpload) {
     return NextResponse.json(
-      { success: false, error: 'Passive staging mode: job retries initiating external uploads are disabled in staging.' },
+      { success: false, error: 'Passive staging mode: job retries initiating external uploads are disabled in staging unless explicitly triggered as a controlled one-time upload.' },
       { status: 403, headers: NO_STORE_HEADERS }
     );
   }
@@ -35,16 +49,20 @@ export async function POST(
       );
     }
 
-    let body: {
-      directVideoUrl?: string;
-      captionOverride?: string;
-      visibility?: 'public' | 'unlisted' | 'private';
-    } = {};
+    const effectiveVisibility = isStagingRestricted ? 'private' : body.visibility;
 
-    try {
-      body = (await request.json()) as typeof body;
-    } catch {
-      // Empty body is acceptable for standard retry
+    if (body.controlledOneTimeUpload) {
+      await Repository.logActivity(
+        'JOB_RETRIED',
+        `Controlled one-time upload triggered from UI for existing job ${id} (${existingJob.shortcode || existingJob.reel_id}) with schedule remaining paused`,
+        existingJob.account_username,
+        {
+          jobId: id,
+          shortcode: existingJob.shortcode || null,
+          visibility: effectiveVisibility || 'private',
+          controlledOneTimeUpload: true,
+        }
+      );
     }
 
     if (body.directVideoUrl) {
@@ -63,7 +81,7 @@ export async function POST(
           jobId: id,
           shortcode: existingJob.shortcode || null,
           mediaSource: redactMediaUrl(body.directVideoUrl),
-          visibility: body.visibility || 'public',
+          visibility: effectiveVisibility || 'public',
         }
       );
     }
@@ -71,11 +89,24 @@ export async function POST(
     const connected = await isGoogleConnected();
     if (connected && (existingJob.original_reel_url?.startsWith('http') || body.directVideoUrl)) {
       try {
-        const completedJob = await PipelineService.retryJob(id, body);
+        const completedJob = await PipelineService.retryJob(id, {
+          directVideoUrl: body.directVideoUrl,
+          captionOverride: body.captionOverride,
+          visibility: effectiveVisibility,
+          controlledOneTimeUpload: Boolean(body.controlledOneTimeUpload),
+        });
         return NextResponse.json(
           {
             success: true,
-            message: `Job ${id} retried and completed successfully.`,
+            controlledOneTimeUpload: Boolean(body.controlledOneTimeUpload),
+            message: body.controlledOneTimeUpload
+              ? `Controlled one-time upload completed for Reel #${completedJob.shortcode || id} (schedule remains paused).`
+              : `Job ${id} retried and completed successfully.`,
+            drive_file_id: completedJob.drive_file_id,
+            drive_file_url: completedJob.drive_file_url,
+            youtube_video_id: completedJob.youtube_video_id,
+            youtube_video_url: completedJob.youtube_video_url,
+            youtube_privacy_status: completedJob.youtube_privacy_status,
             job: sanitizeUploadJobForApi(completedJob),
           },
           { headers: NO_STORE_HEADERS }

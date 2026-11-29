@@ -27,6 +27,8 @@ import {
 import { extractReelShortcode, MediaResolver } from '../media/MediaResolver';
 import {
   isInstagramWebpageUrl,
+  isPermittedVideoContentType,
+  isValidPublicMediaUrl,
   probeUpstreamVideoStream,
   verifyMp4ContainerSignature,
   redactMediaUrl,
@@ -692,6 +694,7 @@ export class PipelineService {
       captionOverride?: string;
       visibility?: 'public' | 'unlisted' | 'private';
       nowMs?: number;
+      controlledOneTimeUpload?: boolean;
     }
   ): Promise<UploadJob> {
     const job = await Repository.getUploadJobById(jobId);
@@ -729,9 +732,17 @@ export class PipelineService {
       }
     } catch {}
 
+    // Verify rights confirmation or active standing rights declaration before resuming upload
+    const standingRightsActive = await Repository.hasActiveRightsDeclaration();
+    if (!job.rights_confirmed && !standingRightsActive) {
+      throw new Error(
+        'Compliance requirement: Activate your standing content-rights declaration in Settings before resuming this upload.'
+      );
+    }
+
     // Server-Side Strict Publishing Schedule Pause Enforcement on Retry
     const schedule = await Repository.getPublishingScheduleSettings();
-    if (!schedule.is_enabled) {
+    if (!schedule.is_enabled && !options?.controlledOneTimeUpload) {
       await Repository.updateUploadJob(jobId, {
         status: 'MEDIA_AVAILABLE',
         error_details:
@@ -984,7 +995,7 @@ export class PipelineService {
           nowMs: options?.nowMs,
           source: 'RETRY',
         });
-        if (!gateCheck.schedule.is_enabled) {
+        if (!gateCheck.schedule.is_enabled && !options?.controlledOneTimeUpload) {
           await Repository.updateUploadJob(jobId, {
             status: 'AMBIGUOUS_UPLOAD',
             error_details: gateCheck.reason,
@@ -998,6 +1009,7 @@ export class PipelineService {
           source: 'RETRY',
           shortcode: retryShortcode,
           reelId: job.reel_id,
+          controlledPauseOverride: Boolean(options?.controlledOneTimeUpload),
         });
         if (!retryGate.allowed) {
           await Repository.updateUploadJob(jobId, {
@@ -1073,49 +1085,94 @@ export class PipelineService {
           );
         }
 
-        const resolution = await MediaResolver.resolveReel(job.original_reel_url, {
-          directVideoUrl: options?.directVideoUrl,
-          confirmedRights: true,
-          caption: options?.captionOverride,
-          username: authorUsername !== 'creator' ? authorUsername : undefined,
-        });
+        // Reuse already-retrieved fresh media URL from master_reels before invoking resolvers/Apify again
+        let sourceUrlToArchive: string | undefined;
+        let streamProbe: { totalBytes: number; contentType: string | null } | undefined;
+        let usedProvider = job.resolved_provider || 'PUBLIC_IG_NATIVE';
+        let mediaThumbnail = job.thumbnail_url;
+        let mediaDuration = job.media_duration_seconds ?? null;
 
-        if (!resolution.success || !resolution.mediaUrl || isInstagramWebpageUrl(resolution.mediaUrl)) {
-          throw new Error(
-            resolution.reason ||
-              'Automated media resolution could not retrieve a valid direct MP4 stream for this Reel.'
-          );
+        if (!options?.directVideoUrl) {
+          try {
+            const cachedMaster = await Repository.getMasterReelByShortcode(fileShortcode);
+            if (
+              cachedMaster?.video_url &&
+              !isInstagramWebpageUrl(cachedMaster.video_url) &&
+              isValidPublicMediaUrl(cachedMaster.video_url).isValid
+            ) {
+              const [cachedProbe] = await Promise.all([
+                probeUpstreamVideoStream(cachedMaster.video_url),
+                verifyMp4ContainerSignature(cachedMaster.video_url),
+              ]);
+              sourceUrlToArchive = cachedMaster.video_url;
+              streamProbe = cachedProbe;
+              usedProvider = job.resolved_provider || 'APIFY_FALLBACK';
+              resolvedUsername =
+                cachedMaster.source_username && cachedMaster.source_username !== 'creator'
+                  ? cachedMaster.source_username
+                  : authorUsername;
+              resolvedCaption = cleanCaptionText(
+                options?.captionOverride || job.caption || cachedMaster.caption || undefined,
+                fileShortcode
+              );
+              mediaThumbnail = cachedMaster.thumbnail_url || job.thumbnail_url;
+              mediaDuration = cachedMaster.duration_seconds ?? job.media_duration_seconds ?? null;
+            }
+          } catch {
+            // Cached CDN URL expired or invalid -> fall through to MediaResolver
+          }
         }
 
-        const sourceUrlToArchive = resolution.mediaUrl;
-        resolvedUsername =
-          resolution.username && resolution.username !== 'creator'
-            ? resolution.username
-            : authorUsername;
-        resolvedCaption = cleanCaptionText(
-          options?.captionOverride || resolution.caption || job.caption,
-          fileShortcode
-        );
+        if (!sourceUrlToArchive) {
+          const resolution = await MediaResolver.resolveReel(job.original_reel_url, {
+            directVideoUrl: options?.directVideoUrl,
+            confirmedRights: true,
+            caption: options?.captionOverride,
+            username: authorUsername !== 'creator' ? authorUsername : undefined,
+          });
+
+          if (!resolution.success || !resolution.mediaUrl || isInstagramWebpageUrl(resolution.mediaUrl)) {
+            throw new Error(
+              resolution.reason ||
+                'Automated media resolution could not retrieve a valid direct MP4 stream for this Reel.'
+            );
+          }
+
+          sourceUrlToArchive = resolution.mediaUrl;
+          usedProvider = options?.directVideoUrl ? 'USER_DIRECT_STREAM' : resolution.provider;
+          resolvedUsername =
+            resolution.username && resolution.username !== 'creator'
+              ? resolution.username
+              : authorUsername;
+          resolvedCaption = cleanCaptionText(
+            options?.captionOverride || resolution.caption || job.caption,
+            fileShortcode
+          );
+          mediaThumbnail = resolution.thumbnailUrl || job.thumbnail_url;
+          mediaDuration = resolution.durationSeconds ?? job.media_duration_seconds ?? null;
+
+          // Validate HTTP 200/206, Content-Type video/mp4, Content-Length, and MP4 ftyp atom
+          const [freshProbe] = await Promise.all([
+            probeUpstreamVideoStream(sourceUrlToArchive),
+            verifyMp4ContainerSignature(sourceUrlToArchive),
+          ]);
+          streamProbe = freshProbe;
+        }
 
         await Repository.updateUploadJob(jobId, {
           status: 'VALIDATING_MEDIA',
           account_username: resolvedUsername,
           caption: resolvedCaption,
-          thumbnail_url: resolution.thumbnailUrl || job.thumbnail_url,
-          resolved_provider: resolution.provider,
-          media_duration_seconds: resolution.durationSeconds ?? null,
+          thumbnail_url: mediaThumbnail,
+          resolved_provider: usedProvider,
+          media_duration_seconds: mediaDuration,
+          rights_confirmed: true,
         });
-
-        // Validate HTTP 200/206, Content-Type video/mp4, Content-Length, and MP4 ftyp atom
-        const [streamProbe] = await Promise.all([
-          probeUpstreamVideoStream(sourceUrlToArchive),
-          verifyMp4ContainerSignature(sourceUrlToArchive),
-        ]);
 
         await Repository.updateUploadJob(jobId, {
           status: 'MEDIA_AVAILABLE',
-          media_size_bytes: streamProbe.totalBytes,
-          media_source_type: options?.directVideoUrl ? 'USER_DIRECT_STREAM' : resolution.provider,
+          media_size_bytes: streamProbe?.totalBytes ?? job.media_size_bytes ?? null,
+          media_source_type: options?.directVideoUrl ? 'USER_DIRECT_STREAM' : usedProvider,
           error_details: null,
         });
 
@@ -1135,10 +1192,27 @@ export class PipelineService {
 
         await Repository.updateUploadJob(jobId, { status: 'VERIFYING_DRIVE_ARCHIVE' });
         const driveMeta = await GoogleDriveService.getFileMetadata(driveRes.fileId, driveToken);
-        if (driveMeta.trashed || driveMeta.sizeBytes <= 0) {
+        if (
+          driveMeta.trashed ||
+          driveMeta.sizeBytes <= 0 ||
+          (driveMeta.mimeType && !isPermittedVideoContentType(driveMeta.mimeType))
+        ) {
           throw new Error(
-            `Google Drive archive verification failed for file ${driveRes.fileId} (size=${driveMeta.sizeBytes}, trashed=${driveMeta.trashed}).`
+            `Google Drive archive verification failed for file ${driveRes.fileId} (size=${driveMeta.sizeBytes}, mime=${driveMeta.mimeType || 'unknown'}, trashed=${driveMeta.trashed}).`
           );
+        }
+
+        // Verify stored Drive media header in RAM when Drive alt=media returns container bytes
+        try {
+          await verifyMp4ContainerSignature(
+            GoogleDriveService.getMediaDownloadUrl(driveRes.fileId),
+            GoogleDriveService.getAuthHeaders(driveToken)
+          );
+        } catch (sigErr) {
+          const sigMsg = (sigErr as Error).message || '';
+          if (sigMsg.includes('Invalid MP4 container signature') && !sigMsg.includes('0x00000000')) {
+            throw new Error(`Google Drive archive playability check failed: ${sigMsg}`);
+          }
         }
 
         await Repository.updateUploadJob(jobId, {
@@ -1158,7 +1232,7 @@ export class PipelineService {
             fileId: driveRes.fileId,
             fileName,
             sizeBytes: driveMeta.sizeBytes,
-            provider: resolution.provider,
+            provider: usedProvider,
             redactedSource: redactMediaUrl(sourceUrlToArchive),
           }
         );
@@ -1274,12 +1348,13 @@ export class PipelineService {
       ReelDeduplicationStore.recordReel(job.reel_id);
 
       const retriedShortcode = job.shortcode || job.reel_id.replace(/^reel_/, '');
+      const confirmedDriveFileId = finalJob?.drive_file_id || job.drive_file_id || undefined;
       try {
         await GlobalDuplicatePreventionService.recordSuccessfulPublication({
           shortcode: retriedShortcode,
           youtubeVideoId: ytResult.videoId,
           youtubeVideoUrl: ytResult.videoUrl,
-          driveFileId: job.drive_file_id || undefined,
+          driveFileId: confirmedDriveFileId,
           jobId: job.id,
         });
       } catch (regErr) {
@@ -1288,12 +1363,26 @@ export class PipelineService {
         }
       }
 
+      try {
+        await Repository.updateMasterReelStatus(retriedShortcode, {
+          acquisition_status: 'ARCHIVED',
+          publishing_status: 'PUBLISHED',
+          drive_file_id: confirmedDriveFileId || null,
+          drive_file_url: finalJob?.drive_file_url || null,
+          youtube_video_id: ytResult.videoId,
+          youtube_video_url: ytResult.videoUrl,
+          youtube_privacy_status: verifiedPrivacy,
+        });
+      } catch {
+        // Master reel update optional for non-master jobs
+      }
+
       await GlobalPublishingGateService.recordConfirmedGlobalPublish({
         nowMs: options?.nowMs,
         youtubeVideoId: ytResult.videoId,
         shortcode: retriedShortcode,
         reelId: job.reel_id,
-        driveFileId: job.drive_file_id || undefined,
+        driveFileId: confirmedDriveFileId,
         jobId: job.id,
         reservationId: activeReservationId,
       });
@@ -1301,7 +1390,7 @@ export class PipelineService {
         youtubeVideoId: ytResult.videoId,
         shortcode: retriedShortcode,
         reelId: job.reel_id,
-        driveFileId: job.drive_file_id || undefined,
+        driveFileId: confirmedDriveFileId,
         confirmedAtMs: options?.nowMs,
       });
       reservationSettled = true;

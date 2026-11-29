@@ -336,7 +336,7 @@ export default function SubmitReelPage() {
     }
   };
 
-  const handleAutomaticRetry = async (jobId: string) => {
+  const handleAutomaticRetry = async (jobId: string, controlledOneTimeUpload = false) => {
     setRetryingJobId(jobId);
     setSubmissionFeedback(null);
     try {
@@ -344,27 +344,36 @@ export default function SubmitReelPage() {
         success: boolean;
         message?: string;
         error?: string;
+        drive_file_url?: string | null;
+        youtube_video_id?: string | null;
+        youtube_video_url?: string | null;
+        job?: UploadJob;
       }>(
         `/api/uploads/${jobId}/retry`,
         {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({}),
+          body: JSON.stringify(controlledOneTimeUpload ? { controlledOneTimeUpload: true } : {}),
         },
         120000
       );
       if (res.ok && res.data?.success) {
         setSubmissionFeedback({
           type: 'success',
-          message: res.data.message || 'Automatic retry completed.',
+          message: res.data.message || 'Automatic upload continuation completed.',
+          driveFileUrl: res.data.drive_file_url || res.data.job?.drive_file_url || null,
+          youtubeVideoId: res.data.youtube_video_id || res.data.job?.youtube_video_id || null,
+          youtubeVideoUrl: res.data.youtube_video_url || res.data.job?.youtube_video_url || null,
+          provider: res.data.job?.resolved_provider || null,
+          fallbackTriggered: res.data.job?.resolved_provider === 'APIFY_FALLBACK',
         });
-        await fetchJobs();
       } else {
         setSubmissionFeedback({
           type: 'error',
           message: res.error || res.data?.error || 'Automatic retry failed.',
         });
       }
+      await fetchJobs();
     } finally {
       setRetryingJobId(null);
     }
@@ -744,7 +753,9 @@ export default function SubmitReelPage() {
               jobs.slice(0, 6).map((job) => {
                 const badge = getJobStatusBadge(job.status, job.error_details);
                 const isRetrying = retryingJobId === job.id;
+                const isControlledReady = job.status === 'MEDIA_AVAILABLE';
                 const canAutoRetry =
+                  isControlledReady ||
                   job.status === 'FAILED' ||
                   job.status === 'WAITING_FOR_AUTHORIZED_MEDIA' ||
                   job.status === 'AMBIGUOUS_UPLOAD';
@@ -809,12 +820,16 @@ export default function SubmitReelPage() {
                       {canAutoRetry && (
                         <button
                           type="button"
-                          onClick={() => handleAutomaticRetry(job.id)}
+                          onClick={() => handleAutomaticRetry(job.id, isControlledReady)}
                           disabled={isRetrying}
                           className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-rose-600/20 hover:bg-rose-600/30 text-rose-300 border border-rose-500/30 text-[11px] font-semibold disabled:opacity-50"
                         >
                           <RotateCcw className={`w-3 h-3 ${isRetrying ? 'animate-spin' : ''}`} />
-                          {isRetrying ? 'Retrying...' : 'Retry Automatically'}
+                          {isRetrying
+                            ? 'Processing...'
+                            : isControlledReady
+                            ? 'Continue Controlled Upload (Keep Schedule Paused)'
+                            : 'Retry Automatically'}
                         </button>
                       )}
                     </div>

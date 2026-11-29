@@ -416,7 +416,8 @@ export class GlobalPublishingGateService {
     dailyLimit: number,
     weeklyLimit: number,
     minIntervalHours: number,
-    timezone: string
+    timezone: string,
+    options?: { controlledPauseOverride?: boolean }
   ): GlobalPublishingGateDecision {
     const effectiveSchedule: PublishingScheduleSettings = {
       ...schedule,
@@ -427,9 +428,10 @@ export class GlobalPublishingGateService {
     };
 
     const slotEval = DriveShortsSchedulerService.evaluateSlotDue(nowMs, usage.publishedToday, effectiveSchedule);
+    const controlledOverride = Boolean(options?.controlledPauseOverride);
 
-    // 1. Global Pause Gate
-    if (!effectiveSchedule.is_enabled) {
+    // 1. Global Pause Gate (bypassed ONLY for explicit operator controlled one-time upload)
+    if (!effectiveSchedule.is_enabled && !controlledOverride) {
       return {
         allowed: false,
         code: 'PAUSED',
@@ -452,7 +454,7 @@ export class GlobalPublishingGateService {
     }
 
     // 2. Daily Limit Gate
-    if (usage.publishedToday >= dailyLimit || slotEval.reason === 'DAILY_CAP_REACHED') {
+    if (usage.publishedToday >= dailyLimit || (!controlledOverride && slotEval.reason === 'DAILY_CAP_REACHED')) {
       return {
         allowed: false,
         code: 'DAILY_CAP_REACHED',
@@ -498,7 +500,7 @@ export class GlobalPublishingGateService {
     }
 
     // 4. Approved Slot Window Gate (e.g. 12:00 & 18:30 Asia/Kolkata)
-    if (!slotEval.isDue) {
+    if (!slotEval.isDue && !controlledOverride) {
       const code: PublishingGateBlockCode =
         slotEval.reason === 'BEFORE_FIRST_SLOT' ? 'BEFORE_FIRST_SLOT' : 'WAITING_FOR_NEXT_SLOT';
       return {
@@ -523,7 +525,7 @@ export class GlobalPublishingGateService {
     }
 
     // 5. Cross-Pipeline Minimum Interval Gate (when a slot is due)
-    if (minIntervalHours > 0 && usage.lastPublishedAt) {
+    if (!controlledOverride && minIntervalHours > 0 && usage.lastPublishedAt) {
       const lastMs = new Date(usage.lastPublishedAt).getTime();
       const elapsedMs = nowMs - lastMs;
       const requiredMs = minIntervalHours * 3_600_000;
@@ -587,13 +589,15 @@ export class GlobalPublishingGateService {
     driveFileId?: string | null;
     reelKey?: string | null;
     leaseTtlMs?: number;
+    controlledPauseOverride?: boolean;
   }): Promise<GlobalPublishingGateDecision> {
     const nowMs = options?.nowMs ?? Date.now();
+    const controlledOverride = Boolean(options?.controlledPauseOverride);
     const { dailyLimit, schedule, automation } = await this.getEffectiveDailyLimit(options?.maxDailyOverride);
     const timezone = schedule.timezone || 'Asia/Kolkata';
     const weeklyLimit = Math.max(dailyLimit, Number(schedule.weekly_target || dailyLimit * 7 || 14));
     const minIntervalHours = Math.max(0, Number(schedule.min_interval_hours ?? 6.0));
-    const minIntervalMs = minIntervalHours * 3_600_000;
+    const minIntervalMs = controlledOverride ? 0 : minIntervalHours * 3_600_000;
 
     const usage = await this.getCombinedPublishingUsage({
       nowMs,
@@ -609,7 +613,8 @@ export class GlobalPublishingGateService {
       dailyLimit,
       weeklyLimit,
       minIntervalHours,
-      timezone
+      timezone,
+      { controlledPauseOverride: controlledOverride }
     );
     if (!preflight.allowed) {
       return preflight;
@@ -620,7 +625,9 @@ export class GlobalPublishingGateService {
       : ['12:00', '18:30'];
     const ctx = DriveShortsSchedulerService.getTimeContext(nowMs, timezone);
     const eligibleSlots = DriveShortsSchedulerService.getEligibleSlots(ctx.timeInMinutes, slots);
-    const maxAllowedSlotIndex = Math.min(dailyLimit, eligibleSlots.length);
+    const maxAllowedSlotIndex = controlledOverride
+      ? Math.max(dailyLimit, eligibleSlots.length)
+      : Math.min(dailyLimit, eligibleSlots.length);
 
     // Build unoccupied slot candidates (skipping slots already consumed by unreserved external records)
     const unoccupied: Array<{ slotIndex: number; slotTime: string }> = [];
