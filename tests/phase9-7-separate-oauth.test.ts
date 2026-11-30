@@ -654,15 +654,18 @@ async function runPhase97SeparateOAuthTests() {
       );
     });
 
-    await test('YouTube OAuth callback without channel fails closed with warning', async () => {
-      const state = 'valid-yt-nochan-state-1234567890abcdef';
-      await Repository.saveOAuthState(state, `${TEST_ORIGIN}/api/auth/google/callback`, 60000, 'google_youtube');
+    await test('YouTube OAuth callback without channel preserves existing channel on failed reauth and fails closed when disconnected', async () => {
+      const existingBefore = await Repository.getGoogleServiceCredentials('youtube');
+      assert.strictEqual(existingBefore?.channelId, 'UC_ISOLATED_CHANNEL');
 
-      const admin = makeAuthenticatedAdminSession();
-      const signedCookie = signOAuthStateCookieValue(state, admin.jti);
-      const adminHeaders = {
-        ...admin.headers,
-        cookie: `${admin.headers.cookie}; ${OAUTH_STATE_COOKIE_NAME}=${signedCookie}`,
+      const statePreserve = 'valid-yt-nochan-preserve-1234567890abcdef';
+      await Repository.saveOAuthState(statePreserve, `${TEST_ORIGIN}/api/auth/google/callback`, 60000, 'google_youtube');
+
+      const adminPreserve = makeAuthenticatedAdminSession();
+      const signedCookiePreserve = signOAuthStateCookieValue(statePreserve, adminPreserve.jti);
+      const adminHeadersPreserve = {
+        ...adminPreserve.headers,
+        cookie: `${adminPreserve.headers.cookie}; ${OAUTH_STATE_COOKIE_NAME}=${signedCookiePreserve}`,
       };
 
       globalThis.fetch = (async (url: string | URL | Request) => {
@@ -687,7 +690,6 @@ async function runPhase97SeparateOAuthTests() {
             { status: 200, headers: { 'Content-Type': 'application/json' } }
           );
         }
-        // YouTube channels list returns empty items (no YouTube channel on this Google account)
         if (urlStr.includes('youtube/v3/channels')) {
           return new Response(
             JSON.stringify({
@@ -700,6 +702,29 @@ async function runPhase97SeparateOAuthTests() {
         return new Response('Not found', { status: 404 });
       }) as typeof fetch;
 
+      const preserveRes = await googleCallbackRoute.GET(
+        makeRequest(`/api/auth/google/callback?code=mock-code-nochan&state=${statePreserve}`, {
+          headers: adminHeadersPreserve,
+        })
+      );
+      assert.strictEqual(preserveRes.status, 307);
+      const preserveLoc = preserveRes.headers.get('location') || '';
+      assert.ok(preserveLoc.includes('warning=youtube_channel_not_found'));
+      assert.strictEqual(await isYouTubeConnected(), true, 'Healthy YouTube channel must remain connected on failed reauth');
+
+      // Now clear YouTube first and verify fresh connection without a channel fails closed
+      await Repository.clearGoogleServiceCredentials('youtube');
+
+      const state = 'valid-yt-nochan-state-1234567890abcdef';
+      await Repository.saveOAuthState(state, `${TEST_ORIGIN}/api/auth/google/callback`, 60000, 'google_youtube');
+
+      const admin = makeAuthenticatedAdminSession();
+      const signedCookie = signOAuthStateCookieValue(state, admin.jti);
+      const adminHeaders = {
+        ...admin.headers,
+        cookie: `${admin.headers.cookie}; ${OAUTH_STATE_COOKIE_NAME}=${signedCookie}`,
+      };
+
       const callbackReq = makeRequest(`/api/auth/google/callback?code=mock-code-nochan&state=${state}`, {
         headers: adminHeaders,
       });
@@ -709,7 +734,7 @@ async function runPhase97SeparateOAuthTests() {
       const loc = callbackRes.headers.get('location') || '';
       assert.ok(loc.includes('warning=youtube_channel_not_found'), `Redirect must warn about missing channel: ${loc}`);
 
-      // Verify YouTube is NOT marked connected in integrations
+      // Verify YouTube is NOT marked connected in integrations when no prior channel existed
       const integrations = await Repository.getIntegrations();
       assert.strictEqual(integrations.youtube.connected, false, 'YouTube must NOT be marked connected without a channel');
       assert.strictEqual(await isYouTubeConnected(), false);

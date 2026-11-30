@@ -413,8 +413,13 @@ async function runPhase10Tests() {
 
   // Test 14: Prevention of Concurrent Instagram Outbound Requests
   console.log('\n[Test 14] Prevention of Concurrent Instagram Outbound Requests...');
-  // While Item 1 is active, verify BulkQueueService blocks concurrent processing attempts
-  const concurrentProcessResult = await BulkQueueService.processNext();
+  // Default paused gate rejects before claiming queue
+  const pausedProcessResult = await BulkQueueService.processNext();
+  assert.strictEqual(pausedProcessResult.processed, false);
+  assert.strictEqual(pausedProcessResult.status, 'PAUSED');
+
+  // Bypassing pause gate in sandbox mode exercises active item lease lock (BUSY)
+  const concurrentProcessResult = await BulkQueueService.processNext({ sandbox: true });
   assert.strictEqual(concurrentProcessResult.processed, false);
   assert.strictEqual(concurrentProcessResult.status, 'BUSY');
   assert.ok(concurrentProcessResult.message?.includes('actively processing'));

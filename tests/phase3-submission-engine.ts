@@ -132,20 +132,41 @@ async function runPhase3Tests() {
   // -------------------------------------------------------------
   console.log('\n[Test 4] Executing End-to-End Streaming Pipeline (Zero-SSD Mode)...');
 
-  // Synthesize in-memory MP4 video
+  // Synthesize valid in-memory MP4 video containing both video (avc1) and audio (mp4a/soun) tracks
   function createInMemoryVideo(bytes: number = 5510872): Buffer {
-    const buf = Buffer.alloc(bytes);
-    buf.writeUInt32BE(24, 0);
-    buf.write('ftyp', 4, 'ascii');
-    buf.write('mp42', 8, 'ascii');
-    buf.writeUInt32BE(0, 12);
-    buf.write('isom', 16, 'ascii');
-    buf.write('mp42', 20, 'ascii');
-    buf.writeUInt32BE(64, 24);
-    buf.write('moov', 28, 'ascii');
-    buf.writeUInt32BE(bytes - 96, 92);
-    buf.write('mdat', 96, 'ascii');
-    return buf;
+    const u32 = (val: number) => {
+      const b = Buffer.alloc(4);
+      b.writeUInt32BE(val >>> 0, 0);
+      return b;
+    };
+    const mkBox = (type: string, ...parts: Buffer[]) => {
+      const body = Buffer.concat(parts);
+      return Buffer.concat([u32(8 + body.length), Buffer.from(type, 'ascii'), body]);
+    };
+    const mkTrak = (id: number, handler: 'vide' | 'soun', codec: string) => {
+      const tkhd = Buffer.alloc(84);
+      tkhd.writeUInt32BE(3, 0);
+      tkhd.writeUInt32BE(id, 12);
+      const mdhd = Buffer.alloc(24);
+      mdhd.writeUInt32BE(1000, 12);
+      mdhd.writeUInt32BE(5000, 16);
+      const hdlr = Buffer.concat([u32(0), u32(0), Buffer.from(handler, 'ascii'), Buffer.alloc(12)]);
+      const stsd = mkBox('stsd', u32(0), u32(1), mkBox(codec, Buffer.alloc(16)));
+      const stbl = mkBox('stbl', stsd, mkBox('stts', u32(0), u32(0)), mkBox('stsc', u32(0), u32(0)), mkBox('stsz', u32(0), u32(0), u32(0)), mkBox('stco', u32(0), u32(0)));
+      const mdia = mkBox('mdia', mkBox('mdhd', mdhd), mkBox('hdlr', hdlr), mkBox('minf', stbl));
+      return mkBox('trak', mkBox('tkhd', tkhd), mdia);
+    };
+    const ftyp = mkBox('ftyp', Buffer.from('mp42', 'ascii'), u32(0), Buffer.from('isommp42', 'ascii'));
+    const mvhd = Buffer.alloc(100);
+    mvhd.writeUInt32BE(1000, 12);
+    mvhd.writeUInt32BE(5000, 16);
+    mvhd.writeUInt32BE(0x00010000, 20);
+    mvhd.writeUInt32BE(3, 96);
+    const moov = mkBox('moov', mkBox('mvhd', mvhd), mkTrak(1, 'vide', 'avc1'), mkTrak(2, 'soun', 'mp4a'));
+    const header = Buffer.concat([ftyp, moov]);
+    const mdatBodyLen = Math.max(1024, bytes - header.length - 8);
+    const mdatHdr = Buffer.concat([u32(8 + mdatBodyLen), Buffer.from('mdat', 'ascii')]);
+    return Buffer.concat([header, mdatHdr, Buffer.alloc(mdatBodyLen)]);
   }
 
   const memoryVideoBuffer = createInMemoryVideo();
@@ -292,17 +313,19 @@ async function runPhase3Tests() {
     return originalFetch(input, init);
   };
 
-  // Configure test Google credentials
+  // Configure test Google credentials with explicit Drive + YouTube scopes
   await Repository.saveGoogleCredentials({
     encryptedAccessToken: encryptToken('ya29.phase3_test_token'),
     encryptedRefreshToken: encryptToken('1//phase3_test_refresh'),
     expiresAt: Date.now() + 3600 * 1000,
+    scope: 'https://www.googleapis.com/auth/drive.file https://www.googleapis.com/auth/youtube.upload',
     email: 'creator@autoshorts.test',
     channelId: 'UC_Phase3Shorts',
     channelTitle: 'AutoShorts Phase 3 Channel',
     updatedAt: new Date().toISOString(),
   });
 
+  await Repository.updateAutomationSettings({ is_enabled: true });
   await Repository.updatePublishingScheduleSettings({ is_enabled: true });
 
   const submissionPayload: ReelSubmissionPayload = {

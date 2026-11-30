@@ -75,17 +75,34 @@ Tag a developer friend! #tech #developer #coding #productivity`;
   console.log(`✓ YouTube Title: "${formatted.title}"`);
   console.log('✓ Caption formatting strictly adheres to first-line title & full-caption description rules');
 
-  // Test 4: Public Monitored Profiles Lifecycle & Source Switching
+  // Test 4: Public Monitored Profiles Lifecycle & Source Switching (offline fetch mock for Instagram probe)
   console.log('\n[Test 4] Testing Public Monitored Profiles Lifecycle...');
   Repository.resetDemo();
   const initialProfiles = await Repository.getMonitoredProfiles();
   assert.ok(initialProfiles.length >= 3, 'Should have initial monitored profiles in demo store');
 
-  // Add new profile
-  const newProfile = await Repository.addMonitoredProfile(
-    'https://www.instagram.com/travel_nomad_official/',
-    'Travel Nomad Official'
-  );
+  const origFetchForProfile = globalThis.fetch;
+  globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+    const urlStr = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+    if (urlStr.includes('instagram.com/travel_nomad_official')) {
+      return new Response(
+        '<html><head><title>Travel Nomad Official (@travel_nomad_official)</title><meta property="og:title" content="Travel Nomad Official" /></head><body></body></html>',
+        { status: 200, headers: { 'Content-Type': 'text/html' } }
+      );
+    }
+    return origFetchForProfile(input, init);
+  }) as typeof fetch;
+
+  let newProfile;
+  try {
+    // Add new profile
+    newProfile = await Repository.addMonitoredProfile(
+      'https://www.instagram.com/travel_nomad_official/',
+      'Travel Nomad Official'
+    );
+  } finally {
+    globalThis.fetch = origFetchForProfile;
+  }
   assert.strictEqual(newProfile.username, 'travel_nomad_official');
   assert.strictEqual(newProfile.status, 'ACTIVE');
   console.log(`✓ Added public profile @${newProfile.username}`);
