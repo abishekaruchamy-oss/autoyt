@@ -173,10 +173,14 @@ export class DriveShortsPipeline {
         }
 
         const automation = await Repository.getAutomationSettings();
+        const configuredFolderId =
+          automation.drive_folder_id && automation.drive_folder_id !== 'root'
+            ? automation.drive_folder_id
+            : undefined;
         const driveCheck = await DriveFifoQueueService.validateDriveFileForExecution(
           queueItem,
           driveToken,
-          { expectedFolderId: automation.drive_folder_id || undefined }
+          { expectedFolderId: configuredFolderId }
         );
         if (!driveCheck.valid) {
           if (driveCheck.permanent) {
