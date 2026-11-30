@@ -234,7 +234,8 @@ function OldVideosContent() {
       setStatusMessage(null);
       const res = await fetchJsonWithTimeout<{ success: boolean; shortcode?: string; youtubeVideoId?: string; error?: string }>(
         '/api/old-videos/publish-next',
-        { method: 'POST' }
+        { method: 'POST' },
+        90000
       );
 
       if (res.ok && res.data?.success) {

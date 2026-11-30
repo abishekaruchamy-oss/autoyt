@@ -113,13 +113,17 @@ export function SequentialBatchCard() {
   const handleManualTick = async () => {
     try {
       setActionInProgress(true);
-      const res = await fetchJsonWithTimeout<{ success: boolean; message?: string; error?: string }>('/api/scheduler/tick', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          batchId: data?.batch?.batch_id,
-        }),
-      });
+      const res = await fetchJsonWithTimeout<{ success: boolean; message?: string; error?: string }>(
+        '/api/scheduler/tick',
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            batchId: data?.batch?.batch_id,
+          }),
+        },
+        90000
+      );
       if (!res.ok || !res.data?.success) {
         setErrorMsg(res.error || res.data?.error || res.data?.message || 'Tick processing warning');
       }

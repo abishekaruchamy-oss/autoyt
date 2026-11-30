@@ -129,7 +129,8 @@ export function DriveQueueOverview() {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({}),
-        }
+        },
+        90000
       );
       if (res.ok && res.data?.success) {
         setMessage({
