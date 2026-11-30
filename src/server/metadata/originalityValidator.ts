@@ -409,14 +409,19 @@ export class MetadataOriginalityValidator {
           }
           const union = new Set([...dsSet, ...igSSet]).size;
           const sentJaccard = union > 0 ? shared / union : 0;
-          const sentLcs =
-            longestCommonSubsequenceLength(dsCanon, igSTokens) /
-            Math.max(1, Math.min(dsCanon.length, igSTokens.length));
-          maxSimilarity = Math.max(maxSimilarity, sentJaccard, sentLcs * 0.9);
-          if (sentJaccard >= 0.58 || sentLcs >= 0.75) {
+          const lcsLen = longestCommonSubsequenceLength(dsCanon, igSTokens);
+          const sentSymLcs = lcsLen / Math.max(1, Math.max(dsCanon.length, igSTokens.length));
+          const sentMinLcs = lcsLen / Math.max(1, Math.min(dsCanon.length, igSTokens.length));
+          const isShortSymmetricParaphrase =
+            sentMinLcs >= 0.75 &&
+            Math.min(dsCanon.length, igSTokens.length) >= 4 &&
+            dsCanon.length <= Math.ceil(igSTokens.length * 1.6);
+
+          maxSimilarity = Math.max(maxSimilarity, sentJaccard, sentSymLcs * 0.9);
+          if (sentJaccard >= 0.58 || sentSymLcs >= 0.72 || isShortSymmetricParaphrase) {
             reasons.push(
               `Description sentence closely mirrors Instagram caption phrasing (similarity ${(
-                Math.max(sentJaccard, sentLcs) * 100
+                Math.max(sentJaccard, sentSymLcs, isShortSymmetricParaphrase ? sentMinLcs : 0) * 100
               ).toFixed(0)}%).`
             );
             break;

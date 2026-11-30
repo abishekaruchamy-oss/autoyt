@@ -56,8 +56,8 @@ export class MetadataOriginalityError extends Error {
 
 export const DEFAULT_GEMINI_VIDEO_MODEL = 'gemini-3.8-flash';
 const SUPPORTED_GEMINI_VIDEO_MODELS = [
-  'gemini-4-hydrogen',
   'gemini-3.8-flash',
+  'gemini-3.6-flash',
   'gemini-3.5-flash-lite',
 ] as const;
 
@@ -312,7 +312,9 @@ export class GeminiVideoAiService {
     }
 
     const reader = driveRes.body.getReader();
-    let buffer = new Uint8Array(CHUNK_SIZE);
+    const initialBufferSize =
+      totalBytes > 0 && totalBytes < CHUNK_SIZE ? totalBytes : CHUNK_SIZE;
+    let buffer = new Uint8Array(initialBufferSize);
     let bufferOffset = 0;
     let uploadedBytes = 0;
     let createdFileResult: any = null;
@@ -323,6 +325,11 @@ export class GeminiVideoAiService {
       if (value) {
         let chunkRemaining = value;
         while (chunkRemaining.length > 0) {
+          if (bufferOffset + chunkRemaining.length > buffer.length && buffer.length < CHUNK_SIZE) {
+            const expanded = new Uint8Array(CHUNK_SIZE);
+            expanded.set(buffer.subarray(0, bufferOffset), 0);
+            buffer = expanded;
+          }
           const spaceInBuffer = CHUNK_SIZE - bufferOffset;
           if (chunkRemaining.length < spaceInBuffer) {
             buffer.set(chunkRemaining, bufferOffset);
@@ -354,7 +361,6 @@ export class GeminiVideoAiService {
 
             uploadedBytes += CHUNK_SIZE;
             chunkRemaining = chunkRemaining.subarray(spaceInBuffer);
-            buffer = new Uint8Array(CHUNK_SIZE);
             bufferOffset = 0;
           }
         }
@@ -478,11 +484,12 @@ export class GeminiVideoAiService {
     preferredModel: string;
     temperature: number;
     maxTitleLength: number;
+    skipModels?: Set<string>;
     fetchFn: typeof fetch;
   }): Promise<GeminiShortsMetadata> {
     const modelsToTry = Array.from(
       new Set([params.preferredModel, ...SUPPORTED_GEMINI_VIDEO_MODELS].filter(Boolean))
-    );
+    ).filter((m) => !params.skipModels?.has(m));
 
     const payload = {
       contents: [
@@ -504,7 +511,10 @@ export class GeminiVideoAiService {
       generationConfig: {
         responseMimeType: 'application/json',
         temperature: params.temperature,
-        maxOutputTokens: 900,
+        maxOutputTokens: 2048,
+        thinkingConfig: {
+          thinkingLevel: 'LOW',
+        },
       },
     };
 
@@ -525,7 +535,7 @@ export class GeminiVideoAiService {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify(payload),
-            signal: AbortSignal.timeout(45000),
+            signal: AbortSignal.timeout(22000),
           });
 
           if (res.ok) {
@@ -536,15 +546,19 @@ export class GeminiVideoAiService {
           }
 
           lastErrText = `HTTP ${res.status}: ${await res.text()}`;
+          if (res.status === 404 || res.status === 400) {
+            params.skipModels?.add(targetModel);
+            break;
+          }
           if ((res.status === 503 || res.status === 429) && attempts < maxAttempts) {
-            await new Promise((resolve) => setTimeout(resolve, attempts * 1200));
+            await new Promise((resolve) => setTimeout(resolve, attempts * 800));
             continue;
           }
           break;
         } catch (fetchErr: any) {
           lastErrText = fetchErr?.message || String(fetchErr);
-          if (attempts < maxAttempts) {
-            await new Promise((resolve) => setTimeout(resolve, attempts * 1200));
+          if (attempts < maxAttempts && !/abort|timeout/i.test(lastErrText)) {
+            await new Promise((resolve) => setTimeout(resolve, attempts * 800));
             continue;
           }
           break;
@@ -667,6 +681,8 @@ export class GeminiVideoAiService {
       let rejectionGuidance: string | null = null;
       let lastCandidate: GeminiShortsMetadata | null = null;
       let lastOriginality: OriginalityValidationResult | null = null;
+      let stickyPreferredModel = model;
+      const skipModels = new Set<string>();
 
       for (let attempt = 1; attempt <= maxOriginalityAttempts; attempt++) {
         const promptText = this.buildMetadataPrompt({
@@ -679,11 +695,13 @@ export class GeminiVideoAiService {
           fileUri: uploadedFile.fileUri,
           promptText,
           geminiApiKey,
-          preferredModel: model,
+          preferredModel: stickyPreferredModel,
           temperature: attempt === 1 ? 0.35 : Math.min(0.85, 0.35 + attempt * 0.2),
           maxTitleLength,
+          skipModels,
           fetchFn,
         });
+        stickyPreferredModel = candidate.ai_model || stickyPreferredModel;
 
         const originality = MetadataOriginalityValidator.validate({
           originalCaption,

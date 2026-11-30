@@ -191,6 +191,20 @@ async function runPhase9Tests() {
       true,
       `Original metadata must pass (reasons: ${originalPassCheck.reasons.join('; ')})`
     );
+
+    const shortHookGenuineCheck = MetadataOriginalityValidator.validate({
+      originalCaption: 'How This Bug Disappears In A Blink! #nature #insects #camouflage',
+      title: 'Stick Insect Camouflage Pattern Along Tropical Bark',
+      description:
+        'Macro footage shows how a tree-dwelling insect aligns its speckled wings with mossy bark and vanishes rapidly from view.\n\n#Shorts #Entomology #WildCamouflage',
+      hashtags: ['#Shorts', '#Entomology', '#WildCamouflage'],
+      keywords: ['stick insect', 'entomology', 'wildlife mimicry', 'forest insects'],
+    });
+    assert.strictEqual(
+      shortHookGenuineCheck.passed,
+      true,
+      `Genuine rich description for short IG hook must pass (reasons: ${shortHookGenuineCheck.reasons.join('; ')})`
+    );
     console.log('  ✓ PASS: Verbatim, synonym-swap, and Instagram hashtag copy blocked cleanly.');
 
     // -----------------------------------------------------------------------
