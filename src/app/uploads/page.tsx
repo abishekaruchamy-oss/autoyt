@@ -15,6 +15,7 @@ export default function UploadsPage() {
   const [jobs, setJobs] = useState<UploadJob[]>([]);
   const [accounts, setAccounts] = useState<InstagramAccount[]>([]);
   const [isProduction, setIsProduction] = useState(false);
+  const [manualPublishEnabled, setManualPublishEnabled] = useState(false);
   const [loading, setLoading] = useState(true);
   const [retrying, setRetrying] = useState(false);
   const [loadError, setLoadError] = useState<string | null>(null);
@@ -27,9 +28,13 @@ export default function UploadsPage() {
     try {
       setRetrying(true);
       const [jobsRes, accRes] = await Promise.all([
-        fetchJsonWithTimeout<{ success: boolean; isProduction?: boolean; jobs?: UploadJob[]; error?: string }>(
-          '/api/uploads'
-        ),
+        fetchJsonWithTimeout<{
+          success: boolean;
+          isProduction?: boolean;
+          manualPublishEnabled?: boolean;
+          jobs?: UploadJob[];
+          error?: string;
+        }>('/api/uploads'),
         fetchJsonWithTimeout<{ success: boolean; accounts?: InstagramAccount[]; error?: string }>(
           '/api/accounts'
         ),
@@ -38,6 +43,7 @@ export default function UploadsPage() {
       if (jobsRes.ok && jobsRes.data?.success && jobsRes.data.jobs) {
         setJobs(jobsRes.data.jobs);
         setIsProduction(Boolean(jobsRes.data.isProduction));
+        setManualPublishEnabled(Boolean(jobsRes.data.manualPublishEnabled));
         setLoadError(null);
       } else {
         setLoadError(jobsRes.error || jobsRes.data?.error || 'Failed to load upload history.');
@@ -138,6 +144,7 @@ export default function UploadsPage() {
         jobs={jobs}
         accounts={accounts}
         isProduction={isProduction}
+        manualPublishEnabled={manualPublishEnabled}
         onJobRetried={fetchData}
         onNotice={setNotice}
       />

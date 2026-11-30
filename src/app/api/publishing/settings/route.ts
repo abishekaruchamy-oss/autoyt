@@ -17,9 +17,12 @@ export async function GET(request: NextRequest) {
   if (authError) return authError;
 
   try {
-    const settings = await Repository.getPublishingScheduleSettings();
-    const schedulerStatus = await DriveShortsSchedulerService.getSchedulerStatus(Date.now());
-    const queueStats = await DriveFifoQueueService.getQueueStats();
+    const [settings, schedulerStatus, queueStats, automation] = await Promise.all([
+      Repository.getPublishingScheduleSettings(),
+      DriveShortsSchedulerService.getSchedulerStatus(Date.now()),
+      DriveFifoQueueService.getQueueStats(),
+      Repository.getAutomationSettings(),
+    ]);
 
     // Summary counts for dashboard
     const summary = {
@@ -46,6 +49,11 @@ export async function GET(request: NextRequest) {
         settings,
         summary,
         scheduler: schedulerStatus,
+        manual_publishing: {
+          is_enabled: Boolean(automation.manual_publish_enabled),
+          updated_at: automation.manual_publish_updated_at ?? null,
+        },
+        automated_publishing_enabled: Boolean(automation.is_enabled),
       },
       { headers: NO_STORE_HEADERS }
     );

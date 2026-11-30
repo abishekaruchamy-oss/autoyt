@@ -31,6 +31,24 @@ export function formatRelativeTime(dateString: string | null): string {
 }
 
 /**
+ * Formats an ISO timestamp strictly in Asia/Kolkata (IST) for OAuth grant & expiry displays.
+ */
+export function formatIstTimestamp(iso?: string | null): string {
+  if (!iso) return 'Unknown';
+  const ts = Date.parse(iso);
+  if (!Number.isFinite(ts)) return 'Unknown';
+  return `${new Intl.DateTimeFormat('en-IN', {
+    timeZone: 'Asia/Kolkata',
+    year: 'numeric',
+    month: 'short',
+    day: '2-digit',
+    hour: '2-digit',
+    minute: '2-digit',
+    hour12: true,
+  }).format(new Date(ts))} IST`;
+}
+
+/**
  * Calculates days remaining until token expires
  */
 export function getTokenExpiryInfo(expiresAtString: string): {

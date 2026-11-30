@@ -33,6 +33,8 @@ CREATE TABLE IF NOT EXISTS automation_settings (
     default_visibility TEXT NOT NULL DEFAULT 'public' CHECK (default_visibility IN ('public', 'unlisted', 'private')),
     drive_folder_id TEXT NOT NULL DEFAULT 'root',
     drive_folder_name TEXT NOT NULL DEFAULT 'Instagram Reels Backup',
+    manual_publish_enabled INTEGER NOT NULL DEFAULT 0,
+    manual_publish_updated_at TEXT,
     created_at TEXT NOT NULL DEFAULT (datetime('now')),
     updated_at TEXT NOT NULL DEFAULT (datetime('now'))
 );

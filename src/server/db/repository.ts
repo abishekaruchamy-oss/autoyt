@@ -954,6 +954,8 @@ export class Repository {
         default_visibility: row.default_visibility || 'private',
         drive_folder_id: row.drive_folder_id || 'root',
         drive_folder_name: row.drive_folder_name || 'Instagram Reels Backup',
+        manual_publish_enabled: Boolean(row.manual_publish_enabled),
+        manual_publish_updated_at: row.manual_publish_updated_at ?? null,
         created_at: row.created_at,
         updated_at: row.updated_at,
       };
@@ -971,16 +973,25 @@ export class Repository {
         is_enabled: false,
         is_running: false,
         polling_interval_minutes: 0,
+        manual_publish_enabled: Boolean(store.automation.manual_publish_enabled),
+        manual_publish_updated_at: store.automation.manual_publish_updated_at ?? null,
       };
     }
 
-    return store.automation;
+    return {
+      ...store.automation,
+      manual_publish_enabled: Boolean(store.automation.manual_publish_enabled),
+      manual_publish_updated_at: store.automation.manual_publish_updated_at ?? null,
+    };
   }
 
   private static validateAutomationUpdates(
     updates: Partial<AutomationSettings>
   ): Partial<AutomationSettings> {
     const validated: Partial<AutomationSettings> = { ...updates };
+    // Manual publishing authorization must only be mutated via setManualPublishingAuthorization
+    delete validated.manual_publish_enabled;
+    delete validated.manual_publish_updated_at;
 
     if (updates.polling_interval_minutes !== undefined) {
       const interval = Number(updates.polling_interval_minutes);
@@ -1057,6 +1068,70 @@ export class Repository {
     });
     await this.logActivity('SETTINGS_UPDATED', 'Automation configuration updated');
     return store.automation;
+  }
+
+  /**
+   * Independently authorizes or locks Manual Immediate Publishing (Publish Now).
+   * Never modifies `automation_settings.is_enabled` or `publishing_schedule_settings.is_enabled`.
+   * Always records an explicit audit log entry with state telemetry.
+   */
+  static async setManualPublishingAuthorization(
+    enabled: boolean,
+    options?: { reason?: string }
+  ): Promise<{
+    enabled: boolean;
+    previousEnabled: boolean;
+    updatedAt: string;
+    automatedPublishingEnabled: boolean;
+    scheduledPublishingEnabled: boolean;
+  }> {
+    const [currentAuto, currentSchedule] = await Promise.all([
+      this.getAutomationSettings(),
+      this.getPublishingScheduleSettings(),
+    ]);
+    const previousEnabled = Boolean(currentAuto.manual_publish_enabled);
+    const updatedAt = new Date().toISOString();
+
+    const d1 = getD1Database();
+    if (d1) {
+      await d1
+        .prepare(`
+          UPDATE automation_settings
+          SET manual_publish_enabled = ?, manual_publish_updated_at = ?, updated_at = ?
+          WHERE id = 'default'
+        `)
+        .bind(enabled ? 1 : 0, updatedAt, updatedAt)
+        .run();
+    } else {
+      store.automation.manual_publish_enabled = enabled;
+      store.automation.manual_publish_updated_at = updatedAt;
+      store.automation.updated_at = updatedAt;
+    }
+
+    const reasonText = options?.reason?.trim();
+    await this.logActivity(
+      'MANUAL_PUBLISH_AUTHORIZATION_UPDATED',
+      `Manual Immediate Publishing (Publish Now) authorization set to ${
+        enabled ? 'ENABLED' : 'LOCKED (OFF)'
+      }${reasonText ? ` (${reasonText})` : ''}.`,
+      undefined,
+      {
+        previousEnabled,
+        manualPublishEnabled: enabled,
+        automatedPublishingEnabled: Boolean(currentAuto.is_enabled),
+        scheduledPublishingEnabled: Boolean(currentSchedule.is_enabled),
+        updatedAt,
+        reason: reasonText || null,
+      }
+    );
+
+    return {
+      enabled,
+      previousEnabled,
+      updatedAt,
+      automatedPublishingEnabled: Boolean(currentAuto.is_enabled),
+      scheduledPublishingEnabled: Boolean(currentSchedule.is_enabled),
+    };
   }
 
   /**

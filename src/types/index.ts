@@ -112,6 +112,8 @@ export interface AutomationSettings {
   default_visibility: PublishingVisibility;
   drive_folder_id: string;
   drive_folder_name: string;
+  manual_publish_enabled?: boolean;
+  manual_publish_updated_at?: string | null;
   created_at: string;
   updated_at: string;
 }
@@ -204,7 +206,8 @@ export type ActivityEventType =
   | 'JOB_DIAGNOSED'
   | 'AI_METADATA_GENERATED'
   | 'AI_METADATA_HELD'
-  | 'MANUAL_PUBLISH_TRIGGERED';
+  | 'MANUAL_PUBLISH_TRIGGERED'
+  | 'MANUAL_PUBLISH_AUTHORIZATION_UPDATED';
 
 export interface ActivityLog {
   id: string;
@@ -1161,6 +1164,10 @@ export interface UnifiedIngestionOverview {
     dailyTarget: number;
     slots: string[];
     timezone: string;
+  };
+  manualPublishing?: {
+    isEnabled: boolean;
+    updatedAt: string | null;
   };
   jobs: UnifiedIngestionJob[];
 }

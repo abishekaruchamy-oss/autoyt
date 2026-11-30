@@ -131,6 +131,8 @@ export function createInitialAutomationSettings(): AutomationSettings {
     default_visibility: 'private',
     drive_folder_id: 'drive_folder_reels_backup_2026',
     drive_folder_name: 'Instagram Reels Backup',
+    manual_publish_enabled: false,
+    manual_publish_updated_at: null,
     created_at: new Date(now.getTime() - 30 * 24 * 60 * 60 * 1000).toISOString(),
     updated_at: new Date(now.getTime() - 14 * 60 * 1000).toISOString(),
   };

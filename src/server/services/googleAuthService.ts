@@ -1,6 +1,7 @@
 import crypto from 'node:crypto';
 import { encryptToken, decryptToken } from '@/lib/crypto';
 import { sanitizeErrorMessage } from '@/lib/security';
+import { formatIstTimestamp } from '@/lib/utils';
 import { Repository } from '../db/repository';
 import { GoogleDriveService } from './googleDriveService';
 import { YouTubeService } from './youtubeService';
@@ -63,20 +64,22 @@ function warningUrgencyRank(stage: OAuthWarningStage): number {
 function computeServiceWarningMessage(
   service: GoogleOAuthService,
   stage: OAuthWarningStage,
-  countdownText: string
+  countdownText: string,
+  deadlineIso?: string | null
 ): string | undefined {
   const label = service === 'drive' ? 'Google Drive' : 'YouTube';
+  const istSuffix = deadlineIso ? ` · expires ${formatIstTimestamp(deadlineIso)}` : '';
   switch (stage) {
     case 'EXPIRED':
-      return `${label} OAuth grant expired (${countdownText}). Reauthorize without disconnecting to resume access.`;
+      return `${label} OAuth grant expired (${countdownText}${istSuffix}). Reauthorize without disconnecting to resume access.`;
     case '24H':
-      return `CRITICAL: ${label} Testing-mode grant expires in under 24h (${countdownText}). Reauthorize now.`;
+      return `CRITICAL: ${label} Testing-mode grant expires in under 24h (${countdownText}${istSuffix}). Reauthorize now.`;
     case '48H':
-      return `Urgent: ${label} Testing-mode grant expires within 48h (${countdownText}). Reauthorize soon.`;
+      return `Urgent (48h warning): ${label} Testing-mode grant expires within 48h (${countdownText}${istSuffix}). Reauthorize soon.`;
     case '5D':
-      return `Renewal window open: ${label} Testing-mode grant has <=5 days left (${countdownText}).`;
+      return `Renewal warning (5-day window): ${label} Testing-mode grant has <=5 days left (${countdownText}${istSuffix}).`;
     case '7D':
-      return `${label} 7-day Testing-mode consent window active (${countdownText}).`;
+      return `${label} 7-day Testing-mode consent window active (${countdownText}${istSuffix}).`;
     case 'DISCONNECTED':
       return `${label} account needs authorization.`;
     case 'UNKNOWN':
@@ -1018,7 +1021,12 @@ function buildServiceHealthSummary(
     testingModeStatus,
     warningStage,
     countdownText,
-    warningMessage: computeServiceWarningMessage(service, warningStage, countdownText),
+    warningMessage: computeServiceWarningMessage(
+      service,
+      warningStage,
+      countdownText,
+      renewalDeadline
+    ),
     diagnosticStatus: overrideDiagnostic?.status,
     diagnosticMessage: overrideDiagnostic?.message,
     checkedAt: overrideDiagnostic?.checkedAt,

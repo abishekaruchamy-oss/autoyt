@@ -12,6 +12,21 @@ export async function POST(
   const authError = requireAdminApi(request);
   if (authError) return authError;
 
+  const automationSettings = await Repository.getAutomationSettings().catch(() => null);
+  if (!automationSettings?.manual_publish_enabled) {
+    return NextResponse.json(
+      {
+        success: false,
+        mode: 'MANUAL_IMMEDIATE',
+        code: 'MANUAL_PUBLISH_AUTHORIZATION_REQUIRED',
+        manualPublishEnabled: false,
+        error:
+          'Manual Immediate Publishing (Publish Now) authorization is OFF. Explicitly authorize manual publishing in Automation Controls before triggering Publish Now.',
+      },
+      { status: 403, headers: NO_STORE_HEADERS }
+    );
+  }
+
   let body: {
     confirmed?: boolean;
     visibility?: PublishingVisibility;
@@ -72,7 +87,9 @@ export async function POST(
     const latestJob = await Repository.getUploadJobById(id).catch(() => null);
     const safeMsg = sanitizeErrorMessage(err, 'Manual immediate publishing failed.');
 
-    const status = /not found/i.test(safeMsg)
+    const status = /MANUAL_PUBLISH_AUTHORIZATION_REQUIRED/i.test(safeMsg)
+      ? 403
+      : /not found/i.test(safeMsg)
       ? 404
       : /CONCURRENT_PUBLISH_LOCKED|already actively uploading|locked|AI_METADATA_REQUIRED|Compliance block|must be archived/i.test(safeMsg)
       ? 409

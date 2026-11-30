@@ -214,7 +214,7 @@ async function runProductionMigrationRehearsal() {
     .readdirSync(migrationsDir)
     .filter((f) => /^\d{4}_.*\.sql$/.test(f))
     .sort();
-  assert.strictEqual(allMigrationFiles.length, 18, 'Expected exactly migrations 0001..0018');
+  assert.strictEqual(allMigrationFiles.length, 19, 'Expected exactly migrations 0001..0019');
 
   const plainDriveAccess = 'ya29.synthetic_prod_drive_access_tok_do_not_leak';
   const plainDriveRefresh = '1//synthetic_prod_drive_refresh_tok_do_not_leak';
@@ -338,9 +338,9 @@ async function runProductionMigrationRehearsal() {
     console.log('  ✓ Backup SQL zero-plaintext check & restore-from-dump rehearsal passed.');
 
     // =========================================================================
-    // STEP 3: Replay Migrations 0006 -> 0018 IN EXACT ORDER
+    // STEP 3: Replay Migrations 0006 -> 0019 IN EXACT ORDER
     // =========================================================================
-    console.log('[Step 3] Replaying migrations 0006..0018 in order against baseline copy...');
+    console.log('[Step 3] Replaying migrations 0006..0019 in order against baseline copy...');
     for (const file of allMigrationFiles.slice(5)) {
       const sql = fs.readFileSync(path.join(migrationsDir, file), 'utf8');
       db.exec(sql);
@@ -348,7 +348,7 @@ async function runProductionMigrationRehearsal() {
     }
 
     const fkErrors = db.prepare('PRAGMA foreign_key_check;').all();
-    assert.deepStrictEqual(fkErrors, [], `Foreign key errors detected after 0006..0018: ${JSON.stringify(fkErrors)}`);
+    assert.deepStrictEqual(fkErrors, [], `Foreign key errors detected after 0006..0019: ${JSON.stringify(fkErrors)}`);
     const integrity = db.prepare('PRAGMA integrity_check;').get() as { integrity_check: string };
     assert.strictEqual(integrity.integrity_check, 'ok');
 
@@ -518,6 +518,7 @@ async function runProductionMigrationRehearsal() {
     const schedCfg = db.prepare("SELECT * FROM publishing_schedule_settings WHERE id = 'default'").get() as any;
     const oldVidCfg = db.prepare("SELECT * FROM old_videos_publishing_settings WHERE id = 'default'").get() as any;
     assert.strictEqual(autoCfg.is_enabled, 0);
+    assert.strictEqual(autoCfg.manual_publish_enabled, 0);
     assert.strictEqual(autoCfg.is_running, 0);
     assert.strictEqual(autoCfg.max_uploads_per_day, 2);
     assert.strictEqual(autoCfg.default_visibility, 'private');

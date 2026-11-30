@@ -18,7 +18,7 @@ import {
   PageErrorBanner,
   InlineNoticeBanner,
 } from '@/components/ui/PageStateCard';
-import { formatRelativeTime } from '@/lib/utils';
+import { formatRelativeTime, formatIstTimestamp } from '@/lib/utils';
 import { RefreshCw, ShieldAlert, Database, Clock, AlertTriangle, KeyRound } from 'lucide-react';
 
 export default function DashboardPage() {
@@ -198,9 +198,13 @@ export default function DashboardPage() {
                   </span>
                   <span className="block opacity-90">
                     Drive ({metrics.oauth_health.drive.email || 'Not connected'}):{' '}
-                    <strong>{metrics.oauth_health.drive.countdownText}</strong> • YouTube (
-                    {metrics.oauth_health.youtube.channelTitle || 'Not connected'}):{' '}
+                    <strong>{metrics.oauth_health.drive.countdownText}</strong>
+                    {metrics.oauth_health.drive.testingModeRenewalDeadline &&
+                      ` (expires ${formatIstTimestamp(metrics.oauth_health.drive.testingModeRenewalDeadline)})`}{' '}
+                    • YouTube ({metrics.oauth_health.youtube.channelTitle || 'Not connected'}):{' '}
                     <strong>{metrics.oauth_health.youtube.countdownText}</strong>
+                    {metrics.oauth_health.youtube.testingModeRenewalDeadline &&
+                      ` (expires ${formatIstTimestamp(metrics.oauth_health.youtube.testingModeRenewalDeadline)})`}
                     {metrics.oauth_health.lastMonitorCheck?.ok === false &&
                       metrics.oauth_health.lastMonitorCheck.error &&
                       ` — ${metrics.oauth_health.lastMonitorCheck.error}`}

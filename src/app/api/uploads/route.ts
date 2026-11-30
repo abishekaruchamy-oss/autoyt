@@ -20,16 +20,20 @@ export async function GET(request: NextRequest) {
     const status = (searchParams.get('status') as JobStatus) || undefined;
     const search = searchParams.get('search') || undefined;
 
-    const jobs = await Repository.getUploadJobs({
-      accountId,
-      status,
-      search,
-    });
+    const [jobs, automation] = await Promise.all([
+      Repository.getUploadJobs({
+        accountId,
+        status,
+        search,
+      }),
+      Repository.getAutomationSettings(),
+    ]);
 
     return NextResponse.json(
       {
         success: true,
         isProduction: isProductionRuntime(),
+        manualPublishEnabled: Boolean(automation.manual_publish_enabled),
         count: jobs.length,
         jobs: sanitizeUploadJobsForApi(jobs),
       },

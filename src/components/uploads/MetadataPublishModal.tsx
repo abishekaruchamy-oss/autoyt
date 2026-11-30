@@ -17,6 +17,7 @@ import {
 } from 'lucide-react';
 import { PublishingVisibility } from '@/types';
 import { authFetch } from '@/lib/clientAuthFetch';
+import { formatIstTimestamp } from '@/lib/utils';
 
 export interface MetadataPreviewTarget {
   id: string;
@@ -51,6 +52,7 @@ interface MetadataPublishModalProps {
   target: MetadataPreviewTarget;
   initialMode?: 'preview' | 'confirm_publish';
   isProduction?: boolean;
+  manualPublishEnabled?: boolean;
   onClose: () => void;
   onUpdated: (notice?: { type: 'success' | 'error' | 'warning'; message: string }) => void;
 }
@@ -59,6 +61,7 @@ export function MetadataPublishModal({
   target,
   initialMode = 'preview',
   isProduction = false,
+  manualPublishEnabled = false,
   onClose,
   onUpdated,
 }: MetadataPublishModalProps) {
@@ -91,6 +94,7 @@ export function MetadataPublishModal({
 
   const isPublished = Boolean(item.youtubeVideoId && item.status === 'COMPLETED');
   const hasDriveVideo = Boolean(item.driveFileId);
+  const isManualAuthorized = Boolean(manualPublishEnabled);
   const hasValidatedMetadata =
     item.aiGenerationStatus === 'COMPLETED' &&
     item.aiOriginalityStatus === 'PASSED' &&
@@ -98,7 +102,7 @@ export function MetadataPublishModal({
     Boolean(item.aiYoutubeDescription);
 
   const canPublishNow =
-    !isPublished && hasDriveVideo && hasValidatedMetadata && item.rightsConfirmed;
+    isManualAuthorized && !isPublished && hasDriveVideo && hasValidatedMetadata && item.rightsConfirmed;
 
   const parseArray = (raw: unknown): string[] => {
     if (Array.isArray(raw)) return raw.map((v) => String(v));
@@ -487,7 +491,7 @@ export function MetadataPublishModal({
                 </p>
                 <p className="text-[10px] text-zinc-400 font-mono">
                   {item.aiModel || 'gemini-3.8-flash'}
-                  {item.aiGeneratedAt ? ` • ${new Date(item.aiGeneratedAt).toLocaleString()}` : ''}
+                  {item.aiGeneratedAt ? ` • ${formatIstTimestamp(item.aiGeneratedAt)}` : ''}
                 </p>
               </div>
             </div>
@@ -509,6 +513,20 @@ export function MetadataPublishModal({
                 <p className="break-words">
                   {item.aiOriginalityReason || item.errorDetails}
                 </p>
+              </div>
+            )}
+
+            {!isPublished && !isManualAuthorized && (
+              <div className="p-3 rounded-2xl bg-rose-500/10 border border-rose-500/30 text-rose-200 text-[11px] flex items-start gap-2">
+                <Lock className="w-4 h-4 text-rose-400 shrink-0 mt-0.5" />
+                <div>
+                  <span className="font-bold block">
+                    Manual Publishing Authorization is LOCKED (OFF)
+                  </span>
+                  <span>
+                    Server-enforced Manual Publish Now lock is active. Video preview and Gemini metadata regeneration still work, while live YouTube uploads remain blocked until authorized separately in Automation Controls.
+                  </span>
+                </div>
               </div>
             )}
 
@@ -584,14 +602,16 @@ export function MetadataPublishModal({
                 disabled={!canPublishNow || regenerating}
                 onClick={() => setMode('confirm_publish')}
                 title={
-                  !canPublishNow
+                  !isManualAuthorized
+                    ? 'Manual Publishing Authorization is LOCKED (OFF) on the server'
+                    : !canPublishNow
                     ? 'Requires Google Drive video, rights confirmation, and PASSED AI originality metadata'
                     : 'Proceed to final confirmation screen'
                 }
                 className="px-4 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-semibold flex items-center gap-1.5 disabled:opacity-40"
               >
-                <Rocket className="w-3.5 h-3.5" />
-                <span>Publish Now</span>
+                {isManualAuthorized ? <Rocket className="w-3.5 h-3.5" /> : <Lock className="w-3.5 h-3.5" />}
+                <span>{isManualAuthorized ? 'Publish Now' : 'Publish Locked (OFF)'}</span>
               </button>
             )}
 

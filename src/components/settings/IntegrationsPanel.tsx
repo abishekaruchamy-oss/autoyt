@@ -24,6 +24,7 @@ import { authFetch } from '@/lib/clientAuthFetch';
 import { fetchJsonWithTimeout } from '@/lib/apiClient';
 import type { OAuthBannerFeedback } from '@/lib/oauthFeedback';
 import { OAuthRenewalManager } from '@/components/settings/OAuthRenewalManager';
+import { formatIstTimestamp } from '@/lib/utils';
 import {
   IntegrationStatus,
   AutomationSettings,
@@ -53,10 +54,7 @@ interface IntegrationsPanelProps {
 }
 
 function formatShortTimestamp(iso?: string | null): string {
-  if (!iso) return 'Unknown';
-  const ts = Date.parse(iso);
-  if (!Number.isFinite(ts)) return 'Unknown';
-  return new Date(ts).toLocaleString();
+  return formatIstTimestamp(iso);
 }
 
 function renderTestingModeBadge(health?: GoogleOAuthServiceHealth | null) {
@@ -72,11 +70,29 @@ function renderTestingModeBadge(health?: GoogleOAuthServiceHealth | null) {
     );
   }
 
-  if (health.testingModeStatus === 'EXPIRING_SOON') {
+  if (health.warningStage === '24H') {
+    const hours = health.testingModeHoursRemaining ?? 0;
+    return (
+      <span className="px-2 py-0.5 rounded-full text-[10px] font-bold bg-rose-500/15 text-rose-300 border border-rose-500/30">
+        Critical (&lt;24h): {hours > 0 ? `${hours}h` : '&lt;1h'} left
+      </span>
+    );
+  }
+
+  if (health.testingModeStatus === 'EXPIRING_SOON' || health.warningStage === '48H') {
     const hours = health.testingModeHoursRemaining ?? 0;
     return (
       <span className="px-2 py-0.5 rounded-full text-[10px] font-bold bg-amber-500/15 text-amber-300 border border-amber-500/30">
-        Expiring Soon ({hours > 0 ? `${hours}h` : '<1h'} left)
+        48h Urgent ({hours > 0 ? `${hours}h` : '&lt;1h'} left)
+      </span>
+    );
+  }
+
+  if (health.warningStage === '5D') {
+    const days = health.testingModeDaysRemaining ?? 0;
+    return (
+      <span className="px-2 py-0.5 rounded-full text-[10px] font-bold bg-amber-500/15 text-amber-300 border border-amber-500/30">
+        5-Day Warning ({days}d left)
       </span>
     );
   }
@@ -507,6 +523,12 @@ export function IntegrationsPanel({
                     </span>
                   </div>
                   <div className="flex justify-between items-center gap-2">
+                    <span className="text-zinc-400">Grant Expires (IST):</span>
+                    <span className="text-zinc-200 font-mono text-[11px] text-right">
+                      {formatShortTimestamp(liveHealth.drive.testingModeRenewalDeadline)}
+                    </span>
+                  </div>
+                  <div className="flex justify-between items-center gap-2">
                     <span className="text-zinc-400">7-Day Renewal:</span>
                     <div className="flex items-center gap-1.5 flex-wrap justify-end">
                       {renderTestingModeBadge(liveHealth.drive)}
@@ -636,6 +658,12 @@ export function IntegrationsPanel({
                     <span className="text-zinc-400">Last Authorized:</span>
                     <span className="text-zinc-300 font-mono text-[11px] text-right">
                       {formatShortTimestamp(liveHealth.youtube.lastAuthorizedAt)}
+                    </span>
+                  </div>
+                  <div className="flex justify-between items-center gap-2">
+                    <span className="text-zinc-400">Grant Expires (IST):</span>
+                    <span className="text-zinc-200 font-mono text-[11px] text-right">
+                      {formatShortTimestamp(liveHealth.youtube.testingModeRenewalDeadline)}
                     </span>
                   </div>
                   <div className="flex justify-between items-center gap-2">

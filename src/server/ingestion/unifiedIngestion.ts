@@ -762,6 +762,10 @@ export class UnifiedIngestionService {
         slots: publishingSchedule.slots,
         timezone: publishingSchedule.timezone,
       },
+      manualPublishing: {
+        isEnabled: Boolean(automation.manual_publish_enabled),
+        updatedAt: automation.manual_publish_updated_at ?? null,
+      },
       jobs: allJobs.slice(0, 40),
     };
   }

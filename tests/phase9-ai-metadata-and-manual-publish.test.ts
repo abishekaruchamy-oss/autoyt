@@ -37,6 +37,8 @@ import {
 } from '../src/lib/auth';
 import * as regenerateRoute from '../src/app/api/uploads/[id]/metadata/regenerate/route';
 import * as publishNowRoute from '../src/app/api/uploads/[id]/publish-now/route';
+import * as manualAuthRoute from '../src/app/api/publishing/manual-authorization/route';
+import * as automationRoute from '../src/app/api/automation/route';
 import * as uploadsRoute from '../src/app/api/uploads/route';
 import * as dashboardRoute from '../src/app/api/dashboard/route';
 
@@ -410,6 +412,71 @@ async function runPhase9Tests() {
     assert.strictEqual(heldAfterAiErr?.ai_originality_status, 'FAILED');
     assert.strictEqual(heldAfterAiErr?.youtube_title, null, 'Must NEVER fall back to Instagram caption');
 
+    // Phase 10B safeguard check 1: Manual Publishing Authorization defaults to OFF (0)
+    const unauthManualToggle = await manualAuthRoute.POST(
+      new NextRequest('https://autoshorts.local/api/publishing/manual-authorization', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ enabled: true }),
+      })
+    );
+    assert.strictEqual(unauthManualToggle.status, 401, 'Unauthenticated manual authorization toggle must return 401');
+
+    const defaultAutoSettings = await Repository.getAutomationSettings();
+    assert.strictEqual(
+      defaultAutoSettings.manual_publish_enabled,
+      false,
+      'Manual publishing authorization MUST default to OFF (false)'
+    );
+
+    // Locked OFF -> Publish Now blocked on server (HTTP 403) while metadata preview/regeneration remains enabled
+    const lockedRes = await publishNowRoute.POST(
+      makeAuthedReq('POST', `https://autoshorts.local/api/uploads/${job1.id}/publish-now`, {
+        confirmed: true,
+        visibility: 'private',
+      }),
+      { params: Promise.resolve({ id: job1.id }) }
+    );
+    assert.strictEqual(lockedRes.status, 403, 'Publish Now must return 403 when manual publishing lock is OFF');
+    const lockedJson = (await lockedRes.json()) as any;
+    assert.strictEqual(lockedJson.code, 'MANUAL_PUBLISH_AUTHORIZATION_REQUIRED');
+
+    let serviceLockedThrew = false;
+    try {
+      await PipelineService.publishJobNow(job1.id, { confirmed: true, visibility: 'private' });
+    } catch (e: any) {
+      serviceLockedThrew = String(e.message).includes('MANUAL_PUBLISH_AUTHORIZATION_REQUIRED');
+    }
+    assert.strictEqual(serviceLockedThrew, true, 'PipelineService.publishJobNow also enforces lock on server');
+
+    // Generic /api/automation update must NOT bypass dedicated manual authorization control
+    await automationRoute.POST(
+      makeAuthedReq('POST', 'https://autoshorts.local/api/automation', {
+        manual_publish_enabled: true,
+        is_enabled: false,
+      })
+    );
+    const afterGenericAuto = await Repository.getAutomationSettings();
+    assert.strictEqual(
+      afterGenericAuto.manual_publish_enabled,
+      false,
+      'Generic automation update must never unlock manual publishing'
+    );
+
+    // Explicitly authorize manual publishing while automated & scheduled remain OFF
+    const authOnRes = await manualAuthRoute.POST(
+      makeAuthedReq('POST', 'https://autoshorts.local/api/publishing/manual-authorization', {
+        enabled: true,
+        reason: 'Phase 9+10B controlled manual verification',
+      })
+    );
+    assert.strictEqual(authOnRes.status, 200);
+    const authOnJson = (await authOnRes.json()) as any;
+    assert.strictEqual(authOnJson.manual_publish_enabled, true);
+    assert.strictEqual(authOnJson.automated_publishing_enabled, false);
+    assert.strictEqual(authOnJson.scheduled_publishing_enabled, false);
+
+    // Now even with manual auth ON, unvalidated metadata STILL returns 409 AI_METADATA_REQUIRED!
     const heldPublishNow = await publishNowRoute.POST(
       makeAuthedReq('POST', `https://autoshorts.local/api/uploads/${jobFailAi.id}/publish-now`, {
         confirmed: true,
@@ -592,7 +659,29 @@ async function runPhase9Tests() {
     const dashJob1 = dashJson.metrics.ingestion.jobs.find((j: any) => j.id === job1.id);
     assert.strictEqual(dashJob1.publishingMode, 'MANUAL_IMMEDIATE');
     assert.strictEqual(dashJob1.aiOriginalityStatus, 'PASSED');
-    console.log('  ✓ PASS: Publish Now worked while schedule paused, left schedule untouched, blocked races, & exposed mode.');
+    assert.strictEqual(dashJson.metrics.ingestion.manualPublishing.isEnabled, true);
+
+    // Re-lock manual publishing OFF, confirm audit log entry & immediate re-enforcement without touching schedule
+    const lockOffRes = await manualAuthRoute.POST(
+      makeAuthedReq('POST', 'https://autoshorts.local/api/publishing/manual-authorization', {
+        enabled: false,
+        reason: 'Restore Production lock OFF',
+      })
+    );
+    assert.strictEqual(lockOffRes.status, 200);
+    const blockedAgainRes = await publishNowRoute.POST(
+      makeAuthedReq('POST', `https://autoshorts.local/api/uploads/${unrelatedQueued.id}/publish-now`, {
+        confirmed: true,
+        visibility: 'private',
+      }),
+      { params: Promise.resolve({ id: unrelatedQueued.id }) }
+    );
+    assert.strictEqual(blockedAgainRes.status, 403, 'Locking manual publishing OFF re-blocks Publish Now immediately');
+    const authLogs = (await Repository.getActivityLogs(50)).filter(
+      (l) => l.event_type === 'MANUAL_PUBLISH_AUTHORIZATION_UPDATED'
+    );
+    assert(authLogs.length >= 2, 'Authorization state transitions recorded in activity_logs audit trail');
+    console.log('  ✓ PASS: Publish Now worked when authorized (schedule paused), refused when locked OFF, blocked races, & audited.');
 
     // -----------------------------------------------------------------------
     // SCENARIO 5: Automated Scheduled Publishing uses AI Metadata (No IG Copy)

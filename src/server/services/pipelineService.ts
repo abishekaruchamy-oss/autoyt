@@ -198,6 +198,13 @@ export class PipelineService {
       throw new Error('Explicit user confirmation is required on the final preview before Publish Now.');
     }
 
+    const automationLockState = await Repository.getAutomationSettings();
+    if (!automationLockState.manual_publish_enabled) {
+      throw new Error(
+        'MANUAL_PUBLISH_AUTHORIZATION_REQUIRED: Manual Immediate Publishing (Publish Now) authorization is OFF. Explicitly authorize manual publishing before initiating Publish Now.'
+      );
+    }
+
     if (this.manualPublishInFlightIds.has(jobId)) {
       throw new Error('CONCURRENT_PUBLISH_LOCKED: Manual immediate publishing is already in progress for this Reel.');
     }

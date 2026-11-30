@@ -14,9 +14,12 @@ import {
   Globe,
   RefreshCw,
   ShieldAlert,
+  Lock,
+  Rocket,
 } from 'lucide-react';
 import { PublishingScheduleSettings } from '@/types';
 import { authFetch } from '@/lib/clientAuthFetch';
+import { formatIstTimestamp } from '@/lib/utils';
 
 interface PublishingSummary {
   scheduled_slots_count: number;
@@ -52,6 +55,9 @@ export function PublishingSchedulePanel() {
   const [loading, setLoading] = useState(true);
   const [saving, setSaving] = useState(false);
   const [togglingPause, setTogglingPause] = useState(false);
+  const [togglingManual, setTogglingManual] = useState(false);
+  const [manualPublishEnabled, setManualPublishEnabled] = useState(false);
+  const [manualPublishUpdatedAt, setManualPublishUpdatedAt] = useState<string | null>(null);
   const [retrying, setRetrying] = useState(false);
   const [feedback, setFeedback] = useState<{ type: 'success' | 'error'; message: string } | null>(
     null
@@ -75,6 +81,8 @@ export function PublishingSchedulePanel() {
         setTimezone(data.settings.timezone);
         setMinInterval(data.settings.min_interval_hours);
         setSlots(data.settings.slots);
+        setManualPublishEnabled(Boolean(data.manual_publishing?.is_enabled));
+        setManualPublishUpdatedAt(data.manual_publishing?.updated_at ?? null);
       } else {
         setFeedback({
           type: 'error',
@@ -233,6 +241,36 @@ export function PublishingSchedulePanel() {
     }
   };
 
+  const handleToggleManualAuthorization = async () => {
+    setTogglingManual(true);
+    setFeedback(null);
+    try {
+      const res = await authFetch('/api/publishing/manual-authorization', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ enabled: !manualPublishEnabled }),
+      });
+      const data = (await res.json().catch(() => ({}))) as any;
+      if (res.ok && data.success) {
+        setManualPublishEnabled(Boolean(data.manual_publish_enabled));
+        setManualPublishUpdatedAt(data.updated_at ?? null);
+        setFeedback({ type: 'success', message: data.message });
+      } else {
+        setFeedback({
+          type: 'error',
+          message: data.error || 'Failed to update manual publishing authorization.',
+        });
+      }
+    } catch (err: any) {
+      setFeedback({
+        type: 'error',
+        message: err?.message || 'Error updating manual publishing authorization.',
+      });
+    } finally {
+      setTogglingManual(false);
+    }
+  };
+
   if (loading) {
     return (
       <div className="bg-zinc-900/50 border border-zinc-800 rounded-2xl p-6 flex items-center justify-center min-h-[220px]">
@@ -365,6 +403,52 @@ export function PublishingSchedulePanel() {
           </div>
         </div>
       )}
+
+      {/* Independent Manual Immediate Publishing (Publish Now) Authorization */}
+      <div className="p-4 rounded-xl bg-zinc-950/80 border border-zinc-800 flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+        <div className="space-y-1">
+          <div className="flex items-center gap-2 flex-wrap">
+            <Rocket className="w-4 h-4 text-emerald-400" />
+            <span className="text-sm font-bold text-white">
+              Manual Immediate Publishing (Publish Now) Authorization
+            </span>
+            <span
+              className={`px-2.5 py-0.5 rounded-full text-[10px] font-bold border inline-flex items-center gap-1 ${
+                manualPublishEnabled
+                  ? 'bg-emerald-500/15 text-emerald-300 border-emerald-500/30'
+                  : 'bg-rose-500/15 text-rose-300 border-rose-500/30'
+              }`}
+            >
+              <Lock className="w-3 h-3" />
+              {manualPublishEnabled ? 'AUTHORIZED' : 'LOCKED (OFF)'}
+            </span>
+          </div>
+          <p className="text-xs text-zinc-400">
+            Independent server-enforced safety lock for manual Publish Now uploads. Enabling or locking this control never alters Automated Publishing or Publishing Schedule settings.
+            {manualPublishUpdatedAt ? ` Last changed: ${formatIstTimestamp(manualPublishUpdatedAt)}` : ''}
+          </p>
+        </div>
+
+        <button
+          type="button"
+          onClick={handleToggleManualAuthorization}
+          disabled={togglingManual}
+          className={`px-3.5 py-2 rounded-xl text-xs font-semibold transition flex items-center gap-1.5 border shrink-0 disabled:opacity-50 ${
+            manualPublishEnabled
+              ? 'bg-rose-600/20 hover:bg-rose-600/30 text-rose-200 border-rose-500/35'
+              : 'bg-zinc-900 hover:bg-zinc-800 text-zinc-200 border-zinc-700'
+          }`}
+        >
+          <Lock className="w-3.5 h-3.5" />
+          <span>
+            {togglingManual
+              ? 'Updating Lock...'
+              : manualPublishEnabled
+              ? 'Lock Manual Publishing (OFF)'
+              : 'Authorize Manual Publishing'}
+          </span>
+        </button>
+      </div>
 
       {/* Feedback Banner */}
       {feedback && (

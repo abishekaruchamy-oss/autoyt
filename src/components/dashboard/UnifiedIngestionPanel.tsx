@@ -18,6 +18,7 @@ import {
   Sparkles,
   Rocket,
   Clock,
+  Lock,
 } from 'lucide-react';
 import {
   AutomationSettings,
@@ -90,6 +91,10 @@ export function UnifiedIngestionPanel({
     target: MetadataPreviewTarget;
     initialMode: 'preview' | 'confirm_publish';
   } | null>(null);
+
+  const manualPublishEnabled = Boolean(
+    ingestion?.manualPublishing?.isEnabled ?? automation?.manual_publish_enabled
+  );
 
   const toPreviewTarget = (job: UnifiedIngestionJob): MetadataPreviewTarget => ({
     id: job.id,
@@ -208,18 +213,49 @@ export function UnifiedIngestionPanel({
             Publishes eligible Drive-backed Reels automatically during configured schedule slots using validated Gemini metadata.
           </p>
         </div>
-        <div className="p-3.5 rounded-xl bg-emerald-500/5 border border-emerald-500/20 space-y-1">
-          <div className="flex items-center justify-between gap-2">
-            <span className="font-bold text-emerald-300 flex items-center gap-1.5">
-              <Rocket className="w-3.5 h-3.5 text-emerald-400" />
+        <div
+          className={`p-3.5 rounded-xl border space-y-1 ${
+            manualPublishEnabled
+              ? 'bg-emerald-500/5 border-emerald-500/20'
+              : 'bg-zinc-950/70 border-zinc-800'
+          }`}
+        >
+          <div className="flex items-center justify-between gap-2 flex-wrap">
+            <span
+              className={`font-bold flex items-center gap-1.5 ${
+                manualPublishEnabled ? 'text-emerald-300' : 'text-zinc-200'
+              }`}
+            >
+              <Rocket
+                className={`w-3.5 h-3.5 ${
+                  manualPublishEnabled ? 'text-emerald-400' : 'text-zinc-400'
+                }`}
+              />
               Manual Immediate Publishing (Publish Now)
             </span>
-            <span className="px-2 py-0.5 rounded-full text-[10px] font-semibold bg-emerald-500/15 text-emerald-200 border border-emerald-500/30">
-              Schedule Independent
-            </span>
+            <div className="flex items-center gap-1.5">
+              <span
+                className={`px-2 py-0.5 rounded-full text-[10px] font-semibold border inline-flex items-center gap-1 ${
+                  manualPublishEnabled
+                    ? 'bg-emerald-500/15 text-emerald-200 border-emerald-500/30'
+                    : 'bg-rose-500/10 text-rose-300 border-rose-500/30'
+                }`}
+              >
+                <Lock className="w-2.5 h-2.5" />
+                {manualPublishEnabled ? 'Authorized' : 'Manual Lock: OFF'}
+              </span>
+              <span className="px-2 py-0.5 rounded-full text-[10px] font-semibold bg-zinc-900 text-zinc-300 border border-zinc-700">
+                Schedule Independent
+              </span>
+            </div>
           </div>
           <p className="text-[11px] text-zinc-400">
-            Select any eligible Reel below or in Upload History to preview AI metadata, confirm visibility, and publish immediately without altering the schedule.
+            {manualPublishEnabled
+              ? 'Select any eligible Reel below or in Upload History to preview AI metadata, confirm visibility, and publish immediately without altering the schedule.'
+              : 'Manual Publish Now is locked OFF on the server. AI Metadata preview & Gemini regeneration remain active without allowing live YouTube uploads.'}{' '}
+            <Link href="/automation" className="text-cyan-300 hover:underline font-medium">
+              Automation Controls →
+            </Link>
           </p>
         </div>
       </div>
@@ -558,16 +594,30 @@ export function UnifiedIngestionPanel({
                       !job.youtubeVideoId && (
                         <button
                           type="button"
+                          disabled={!manualPublishEnabled}
+                          title={
+                            manualPublishEnabled
+                              ? 'Manual Immediate Publishing without modifying schedule'
+                              : 'Manual Publishing Authorization is LOCKED (OFF) on the server'
+                          }
                           onClick={() =>
                             setModalState({
                               target: toPreviewTarget(job),
                               initialMode: 'confirm_publish',
                             })
                           }
-                          className="inline-flex items-center gap-1 px-2 py-1 rounded bg-emerald-600/20 border border-emerald-500/35 text-emerald-300 hover:bg-emerald-600/30 font-semibold"
+                          className={`inline-flex items-center gap-1 px-2 py-1 rounded border font-semibold ${
+                            manualPublishEnabled
+                              ? 'bg-emerald-600/20 border-emerald-500/35 text-emerald-300 hover:bg-emerald-600/30'
+                              : 'bg-zinc-900 border-zinc-800 text-zinc-500 cursor-not-allowed opacity-60'
+                          }`}
                         >
-                          <Rocket className="w-2.5 h-2.5" />
-                          Publish Now
+                          {manualPublishEnabled ? (
+                            <Rocket className="w-2.5 h-2.5" />
+                          ) : (
+                            <Lock className="w-2.5 h-2.5" />
+                          )}
+                          {manualPublishEnabled ? 'Publish Now' : 'Publish Locked'}
                         </button>
                       )}
                     {job.driveFileUrl && (
@@ -603,6 +653,7 @@ export function UnifiedIngestionPanel({
           target={modalState.target}
           initialMode={modalState.initialMode}
           isProduction={isProduction}
+          manualPublishEnabled={manualPublishEnabled}
           onClose={() => setModalState(null)}
           onUpdated={(notice) => {
             if (notice) onNotice?.(notice);

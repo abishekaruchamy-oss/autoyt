@@ -164,10 +164,20 @@ async function runTests() {
   if (logs2[0]) logs2[0].created_at = new Date(ytGrantMs).toISOString();
 
   const preHealth = await getGoogleOAuthHealthSummary({ nowMs: baseNow });
+  assert.strictEqual(preHealth.consentScreenMode, 'testing', 'Consent mode must remain in Testing');
   assert.strictEqual(preHealth.drive.warningStage, '24H');
   assert.strictEqual(preHealth.youtube.warningStage, '5D');
   assert.strictEqual(preHealth.overallUrgency, '24H');
   assert(preHealth.drive.countdownText.includes('18h'), `Expected 18h countdown, got ${preHealth.drive.countdownText}`);
+  assert(preHealth.drive.warningMessage?.includes('IST'), `Expected IST expiry in 24H warning, got ${preHealth.drive.warningMessage}`);
+  assert(preHealth.youtube.warningMessage?.includes('IST'), `Expected IST expiry in 5D warning, got ${preHealth.youtube.warningMessage}`);
+
+  // Also check explicit 48H warning threshold in Testing mode
+  const fortyEightHHealth = await getGoogleOAuthHealthSummary({
+    nowMs: ytGrantMs + TESTING_MODE_REFRESH_TTL_MS - 36 * 60 * 60 * 1000,
+  });
+  assert.strictEqual(fortyEightHHealth.youtube.warningStage, '48H');
+  assert(fortyEightHHealth.youtube.warningMessage?.includes('IST'), '48H warning includes exact IST expiry');
 
   // Run diagnostics with ordinary refresh -> MUST NOT reset grant timestamps
   const diagRes = await runGoogleOAuthDiagnostics({

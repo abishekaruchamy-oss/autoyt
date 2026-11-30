@@ -16,6 +16,7 @@ import {
   AlertCircle,
   Sparkles,
   Rocket,
+  Lock,
 } from 'lucide-react';
 import { Instagram } from '@/components/ui/Icons';
 import { getJobStatusBadge, formatRelativeTime } from '@/lib/utils';
@@ -29,6 +30,7 @@ interface UploadHistoryTableProps {
   jobs: UploadJob[];
   accounts: InstagramAccount[];
   isProduction?: boolean;
+  manualPublishEnabled?: boolean;
   onJobRetried: () => void;
   onNotice?: (notice: { type: 'success' | 'error' | 'warning'; message: string }) => void;
 }
@@ -70,6 +72,7 @@ export function UploadHistoryTable({
   jobs,
   accounts,
   isProduction = false,
+  manualPublishEnabled = false,
   onJobRetried,
   onNotice,
 }: UploadHistoryTableProps) {
@@ -343,6 +346,16 @@ export function UploadHistoryTable({
 
         {/* Filter dropdowns */}
         <div className="flex flex-wrap items-center gap-2.5 w-full md:w-auto">
+          <span
+            className={`px-2.5 py-1.5 rounded-xl text-[11px] font-semibold border inline-flex items-center gap-1.5 ${
+              manualPublishEnabled
+                ? 'bg-emerald-500/10 text-emerald-300 border-emerald-500/25'
+                : 'bg-rose-500/10 text-rose-300 border-rose-500/25'
+            }`}
+          >
+            <Lock className="w-3 h-3" />
+            {manualPublishEnabled ? 'Manual Publish: Authorized' : 'Manual Publish: Locked (OFF)'}
+          </span>
           {/* Account Filter */}
           <select
             aria-label="Filter by creator account"
@@ -552,17 +565,30 @@ export function UploadHistoryTable({
                             !job.youtube_video_id && (
                               <button
                                 type="button"
+                                disabled={!manualPublishEnabled}
                                 onClick={() =>
                                   setMetadataModalState({
                                     target: toPreviewTarget(job),
                                     initialMode: 'confirm_publish',
                                   })
                                 }
-                                className="px-2.5 py-1 bg-emerald-600/20 hover:bg-emerald-600/30 text-emerald-300 border border-emerald-500/35 rounded-lg text-xs font-semibold flex items-center gap-1 transition-colors"
-                                title="Manual Immediate Publishing without modifying schedule"
+                                className={`px-2.5 py-1 border rounded-lg text-xs font-semibold flex items-center gap-1 transition-colors ${
+                                  manualPublishEnabled
+                                    ? 'bg-emerald-600/20 hover:bg-emerald-600/30 text-emerald-300 border-emerald-500/35'
+                                    : 'bg-zinc-900 text-zinc-500 border-zinc-800 cursor-not-allowed opacity-60'
+                                }`}
+                                title={
+                                  manualPublishEnabled
+                                    ? 'Manual Immediate Publishing without modifying schedule'
+                                    : 'Manual Publishing Authorization is LOCKED (OFF) on the server'
+                                }
                               >
-                                <Rocket className="w-3 h-3" />
-                                <span>Publish Now</span>
+                                {manualPublishEnabled ? (
+                                  <Rocket className="w-3 h-3" />
+                                ) : (
+                                  <Lock className="w-3 h-3" />
+                                )}
+                                <span>{manualPublishEnabled ? 'Publish Now' : 'Publish Locked'}</span>
                               </button>
                             )}
                           <button
@@ -728,16 +754,30 @@ export function UploadHistoryTable({
                       !job.youtube_video_id && (
                         <button
                           type="button"
+                          disabled={!manualPublishEnabled}
+                          title={
+                            manualPublishEnabled
+                              ? 'Manual Immediate Publishing without modifying schedule'
+                              : 'Manual Publishing Authorization is LOCKED (OFF) on the server'
+                          }
                           onClick={() =>
                             setMetadataModalState({
                               target: toPreviewTarget(job),
                               initialMode: 'confirm_publish',
                             })
                           }
-                          className="px-2.5 py-1 bg-emerald-600/20 hover:bg-emerald-600/30 text-emerald-200 border border-emerald-500/35 rounded-lg text-xs font-semibold flex items-center gap-1"
+                          className={`px-2.5 py-1 border rounded-lg text-xs font-semibold flex items-center gap-1 ${
+                            manualPublishEnabled
+                              ? 'bg-emerald-600/20 hover:bg-emerald-600/30 text-emerald-200 border-emerald-500/35'
+                              : 'bg-zinc-900 text-zinc-500 border-zinc-800 cursor-not-allowed opacity-60'
+                          }`}
                         >
-                          <Rocket className="w-3 h-3" />
-                          <span>Publish Now</span>
+                          {manualPublishEnabled ? (
+                            <Rocket className="w-3 h-3" />
+                          ) : (
+                            <Lock className="w-3 h-3" />
+                          )}
+                          <span>{manualPublishEnabled ? 'Publish Now' : 'Publish Locked'}</span>
                         </button>
                       )}
 
@@ -1174,6 +1214,7 @@ export function UploadHistoryTable({
           target={metadataModalState.target}
           initialMode={metadataModalState.initialMode}
           isProduction={isProduction}
+          manualPublishEnabled={manualPublishEnabled}
           onClose={() => setMetadataModalState(null)}
           onUpdated={(notice) => {
             if (notice) onNotice?.(notice);

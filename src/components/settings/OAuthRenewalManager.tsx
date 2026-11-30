@@ -18,6 +18,7 @@ import type {
   GoogleOAuthServiceHealth,
   OAuthWarningStage,
 } from '@/types';
+import { formatIstTimestamp } from '@/lib/utils';
 
 interface OAuthRenewalManagerProps {
   oauthHealth?: GoogleOAuthHealthSummary | null;
@@ -29,10 +30,7 @@ interface OAuthRenewalManagerProps {
 }
 
 function formatIsoReadable(iso?: string | null): string {
-  if (!iso) return 'Unknown';
-  const ts = Date.parse(iso);
-  if (!Number.isFinite(ts)) return 'Unknown';
-  return new Date(ts).toLocaleString();
+  return formatIstTimestamp(iso);
 }
 
 function getStageBadgeConfig(stage: OAuthWarningStage): {
@@ -155,15 +153,15 @@ export function OAuthRenewalManager({
 
         <div className="space-y-1.5 text-[11px]">
           <div className="flex justify-between gap-2">
-            <span className="text-zinc-400">Countdown:</span>
+            <span className="text-zinc-400">Countdown (Asia/Kolkata):</span>
             <span className="font-semibold text-zinc-200">{current?.countdownText || 'Unknown'}</span>
           </div>
           <div className="flex justify-between gap-2">
-            <span className="text-zinc-400">Consent Granted:</span>
+            <span className="text-zinc-400">Consent Granted (IST):</span>
             <span className="font-mono text-zinc-300">{formatIsoReadable(current?.lastAuthorizedAt)}</span>
           </div>
           <div className="flex justify-between gap-2">
-            <span className="text-zinc-400">Next Expiry (7d Testing):</span>
+            <span className="text-zinc-400">Exact Expiry (7d Testing, IST):</span>
             <span className="font-mono text-zinc-200">
               {oauthHealth?.consentScreenMode === 'production'
                 ? 'No 7d Testing Cap'
