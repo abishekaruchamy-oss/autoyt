@@ -92,6 +92,7 @@ const STOP_WORDS = new Set([
   'your', 'we', 'they', 'their', 'he', 'she', 'his', 'her', 'and', 'or',
   'but', 'if', 'so', 'not', 'no', 'can', 'could', 'will', 'would', 'should',
   'just', 'very', 'here', 'there', 'than', 'then', 'up', 'out', 'off',
+  'how', 'why', 'what', 'when', 'where', 'who', 'which',
 ]);
 
 const GENERIC_FORMAT_HASHTAGS = new Set([
@@ -360,11 +361,18 @@ export class MetadataOriginalityValidator {
       // Stemmed + Synonym-Canonicalized overlap check (catches shallow word substitutions)
       const igCanon = igContentTokens.map(canonicalToken);
       const igCanonSet = new Set(igCanon);
-      const titleCanon = extractContentTokens(title).map(canonicalToken);
+      const titleTokensRaw = extractContentTokens(title);
+      const titleCanon = titleTokensRaw.map(canonicalToken);
       const titleCanonSet = new Set(titleCanon);
+      const overlappingWords: string[] = [];
 
       if (titleCanon.length > 0) {
         let overlapCount = 0;
+        for (let idx = 0; idx < titleCanon.length; idx++) {
+          if (igCanonSet.has(titleCanon[idx]) && !overlappingWords.includes(titleTokensRaw[idx])) {
+            overlappingWords.push(titleTokensRaw[idx]);
+          }
+        }
         for (const t of titleCanonSet) {
           if (igCanonSet.has(t)) overlapCount++;
         }
@@ -377,22 +385,22 @@ export class MetadataOriginalityValidator {
         const titleMinLcs = titleLcsLen / Math.max(1, Math.min(titleCanon.length, igCanon.length));
         const isShortTitleParaphrase =
           titleMinLcs >= 0.72 &&
-          Math.min(titleCanon.length, igCanon.length) >= 4 &&
-          titleCanon.length <= Math.ceil(igCanon.length * 1.6);
+          Math.min(titleCanon.length, igCanon.length) >= 5 &&
+          titleCanon.length <= Math.ceil(igCanon.length * 1.5);
 
         const titleSimScore = Math.max(jaccard, (containmentInIg + containmentInTitle) / 2, titleSymLcs * 0.95);
         maxSimilarity = Math.max(maxSimilarity, titleSimScore);
 
         if (
           jaccard >= 0.5 ||
-          (containmentInIg >= 0.65 && containmentInTitle >= 0.5) ||
+          (containmentInIg >= 0.68 && containmentInTitle >= 0.62) ||
           titleSymLcs >= 0.68 ||
           isShortTitleParaphrase
         ) {
           reasons.push(
             `Title closely mirrors Instagram caption wording or simple synonym replacements (similarity ${(
               Math.max(titleSimScore, isShortTitleParaphrase ? titleMinLcs : 0) * 100
-            ).toFixed(0)}%).`
+            ).toFixed(0)}%; overlapping terms: ${overlappingWords.join(', ') || 'multiple'}).`
           );
         }
       }
