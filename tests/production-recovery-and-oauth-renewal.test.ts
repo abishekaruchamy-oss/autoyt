@@ -296,10 +296,22 @@ async function runTests() {
   });
 
   // 5a: When public probe fails and no Apify is configured -> marks explicit recoverable FAILED without publishing
-  const diagReport = await PipelineService.diagnoseAndRecoverPendingJob(pendingJob.id, {
-    disableApifyFallback: true,
-    fetchFn: async () => new Response('<html><body>Instagram Login</body></html>', { status: 200, headers: { 'content-type': 'text/html' } }),
-  });
+  const { ReClipYtDlpProvider } = await import('../src/server/media/reclipProvider');
+  const origReclipCanResolve = ReClipYtDlpProvider.prototype.canResolve;
+  ReClipYtDlpProvider.prototype.canResolve = () => false;
+  let diagReport: Awaited<ReturnType<typeof PipelineService.diagnoseAndRecoverPendingJob>>;
+  try {
+    diagReport = await PipelineService.diagnoseAndRecoverPendingJob(pendingJob.id, {
+      disableApifyFallback: true,
+      fetchFn: async () =>
+        new Response('<html><body>Instagram Login</body></html>', {
+          status: 200,
+          headers: { 'content-type': 'text/html' },
+        }),
+    });
+  } finally {
+    ReClipYtDlpProvider.prototype.canResolve = origReclipCanResolve;
+  }
   assert.strictEqual(diagReport.outcome, 'RECOVERABLE_FAILURE');
   assert.strictEqual(diagReport.updatedStatus, 'FAILED');
   assert.strictEqual(diagReport.youtubeVideoExists, false);
