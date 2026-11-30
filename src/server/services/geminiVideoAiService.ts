@@ -1,6 +1,12 @@
 import { GoogleDriveService } from './googleDriveService';
 import { Repository } from '../db/repository';
 import { VideoAiMetadata } from '@/types';
+import {
+  MetadataOriginalityValidator,
+  OriginalityValidationResult,
+  resolveYouTubeCategory,
+  YOUTUBE_CATEGORIES,
+} from '../metadata/originalityValidator';
 
 export interface GeminiShortsMetadata {
   title: string;
@@ -8,7 +14,12 @@ export interface GeminiShortsMetadata {
   description: string;
   hashtags: string[];
   tags: string[];
+  keywords: string[];
+  category: string;
+  categoryId: string;
   ai_model: string;
+  generated_at: string;
+  originality?: OriginalityValidationResult;
 }
 
 export interface AnalyzeDriveVideoOptions {
@@ -17,18 +28,53 @@ export interface AnalyzeDriveVideoOptions {
   driveAccessToken: string;
   geminiApiKey: string;
   model?: string;
+  originalCaption?: string | null;
+  forceRegenerate?: boolean;
+  maxTitleLength?: number;
+  maxOriginalityAttempts?: number;
+  enforceOriginality?: boolean;
+  persistToDriveQueueCache?: boolean;
   fetchFn?: typeof fetch;
   skipProviderDeletion?: boolean; // For testing verification of deletion
 }
+
+export class MetadataOriginalityError extends Error {
+  readonly originality: OriginalityValidationResult;
+  readonly aiModel: string;
+
+  constructor(
+    message: string,
+    originality: OriginalityValidationResult,
+    aiModel: string
+  ) {
+    super(message);
+    this.name = 'MetadataOriginalityError';
+    this.originality = originality;
+    this.aiModel = aiModel;
+  }
+}
+
+export const DEFAULT_GEMINI_VIDEO_MODEL = 'gemini-3.8-flash';
+const SUPPORTED_GEMINI_VIDEO_MODELS = [
+  'gemini-4-hydrogen',
+  'gemini-3.8-flash',
+  'gemini-3.5-flash-lite',
+] as const;
 
 export class VideoAiMetadataValidator {
   /**
    * Validates and sanitizes raw AI response text into structured Shorts metadata.
    */
-  static parseAndValidate(rawText: string, modelName: string = 'gemini-3.8-flash'): GeminiShortsMetadata {
+  static parseAndValidate(
+    rawText: string,
+    modelName: string = DEFAULT_GEMINI_VIDEO_MODEL,
+    options?: { maxTitleLength?: number }
+  ): GeminiShortsMetadata {
     if (!rawText || typeof rawText !== 'string') {
       throw new Error('AI response text is empty or invalid');
     }
+
+    const maxTitleLength = options?.maxTitleLength ?? 70;
 
     // Strip markdown code fences if present (```json ... ```)
     let cleanJson = rawText.trim();
@@ -48,43 +94,82 @@ export class VideoAiMetadataValidator {
       );
     }
 
-    // Validate title: max 70 chars for Shorts display
+    // Validate title
     if (!parsed.title || typeof parsed.title !== 'string' || parsed.title.trim().length === 0) {
       throw new Error('Invalid or missing title in AI metadata');
     }
-    const title = parsed.title.trim();
-    if (title.length > 70) {
-      throw new Error(`Title exceeds 70 characters (${title.length}): "${title}"`);
+    const title = parsed.title.trim().replace(/@[A-Za-z0-9_.]+/g, '').replace(/\s+/g, ' ').trim();
+    if (!title) {
+      throw new Error('Invalid or missing title after sanitization');
+    }
+    if (title.length > maxTitleLength) {
+      throw new Error(`Title exceeds ${maxTitleLength} characters (${title.length}): "${title}"`);
     }
 
-    // Validate caption: 1 concise sentence
-    if (!parsed.caption || typeof parsed.caption !== 'string' || parsed.caption.trim().length === 0) {
+    // Caption / summary
+    const rawCaption =
+      typeof parsed.caption === 'string' && parsed.caption.trim().length > 0
+        ? parsed.caption.trim()
+        : typeof parsed.summary === 'string' && parsed.summary.trim().length > 0
+        ? parsed.summary.trim()
+        : '';
+    if (!rawCaption) {
       throw new Error('Invalid or missing caption in AI metadata');
     }
-    const caption = parsed.caption.trim();
+    const caption = rawCaption.replace(/@[A-Za-z0-9_.]+/g, '').trim();
 
-    // Validate description
-    if (!parsed.description || typeof parsed.description !== 'string') {
+    // Description
+    if (!parsed.description || typeof parsed.description !== 'string' || !parsed.description.trim()) {
       throw new Error('Invalid or missing description in AI metadata');
     }
-    const description = parsed.description.trim();
+    const description = parsed.description
+      .trim()
+      .replace(/@[A-Za-z0-9_.]+/g, '')
+      .replace(/\s+\|\s*credits?\s*(?:to|:)?.*/gi, '')
+      .trim();
 
-    // Validate hashtags: 3 to 5 items, must include #shorts
+    // Hashtags: 3 to 5 items, formatted #tag, lowercase normalized for compatibility while keeping #shorts
     if (!Array.isArray(parsed.hashtags) || parsed.hashtags.length < 3 || parsed.hashtags.length > 5) {
       throw new Error(`Hashtags must contain 3 to 5 items (got ${parsed.hashtags?.length})`);
     }
-    const hashtags = parsed.hashtags.map((h: any) => {
-      const s = String(h).trim();
-      return s.startsWith('#') ? s.toLowerCase() : `#${s.toLowerCase()}`;
-    });
+    const hashtagsSet = new Set<string>();
+    for (const h of parsed.hashtags) {
+      const clean = String(h).trim().replace(/^#+/, '').replace(/[^A-Za-z0-9_]/g, '');
+      if (clean) {
+        hashtagsSet.add(`#${clean.toLowerCase()}`);
+      }
+    }
+    const hashtags = Array.from(hashtagsSet).slice(0, 5);
     if (!hashtags.includes('#shorts')) {
-      hashtags[0] = '#shorts';
+      if (hashtags.length >= 5) {
+        hashtags[hashtags.length - 1] = '#shorts';
+      } else {
+        hashtags.unshift('#shorts');
+      }
+    }
+    if (hashtags.length < 3) {
+      throw new Error(`Hashtags must contain at least 3 valid items (got ${hashtags.length})`);
     }
 
-    // Validate tags: array of strings
-    const tags = Array.isArray(parsed.tags)
-      ? parsed.tags.map((t: any) => String(t).trim().toLowerCase()).filter(Boolean)
+    // Keywords / search tags
+    const rawKeywords = Array.isArray(parsed.keywords)
+      ? parsed.keywords
+      : Array.isArray(parsed.tags)
+      ? parsed.tags
       : [];
+    const rawTags = Array.isArray(parsed.tags) ? parsed.tags : rawKeywords;
+    const sanitizeTagList = (items: unknown[]): string[] =>
+      Array.from(
+        new Set(
+          items
+            .map((t) => String(t).replace(/^#+/, '').replace(/@[A-Za-z0-9_.]+/g, '').trim().toLowerCase())
+            .filter((t) => t.length > 1 && t !== 'credit' && t !== 'credits')
+        )
+      );
+
+    const keywords = sanitizeTagList(rawKeywords);
+    const tags = sanitizeTagList(rawTags.length > 0 ? rawTags : keywords);
+    const resolvedCategory = resolveYouTubeCategory(parsed.category || parsed.youtube_category || parsed.youtubeCategory);
 
     return {
       title,
@@ -92,7 +177,11 @@ export class VideoAiMetadataValidator {
       description,
       hashtags,
       tags,
+      keywords: keywords.length > 0 ? keywords : tags,
+      category: resolvedCategory.name,
+      categoryId: resolvedCategory.id,
       ai_model: modelName,
+      generated_at: new Date().toISOString(),
     };
   }
 }
@@ -123,6 +212,48 @@ export class GeminiVideoAiService {
   }
 
   /**
+   * Polls Gemini Files API while an uploaded video transitions from PROCESSING -> ACTIVE.
+   */
+  static async waitForGeminiFileActive(
+    fileName: string,
+    geminiApiKey: string,
+    fetchFn: typeof fetch = fetch,
+    initialState?: string,
+    maxWaitMs: number = 25000
+  ): Promise<void> {
+    if (!initialState || initialState === 'ACTIVE') {
+      return;
+    }
+    if (initialState === 'FAILED') {
+      throw new Error(`Gemini file processing failed for ${fileName}`);
+    }
+
+    const cleanName = fileName.startsWith('files/') ? fileName : `files/${fileName}`;
+    const deadline = Date.now() + maxWaitMs;
+
+    while (Date.now() < deadline) {
+      await new Promise((resolve) => setTimeout(resolve, 1500));
+      const statusRes = await fetchFn(
+        `https://generativelanguage.googleapis.com/v1beta/${cleanName}?key=${geminiApiKey}`,
+        { signal: AbortSignal.timeout(8000) }
+      );
+      if (!statusRes.ok) {
+        continue;
+      }
+      const statusData = (await statusRes.json().catch(() => ({}))) as any;
+      const state = statusData.state || statusData.file?.state;
+      if (!state || state === 'ACTIVE') {
+        return;
+      }
+      if (state === 'FAILED') {
+        throw new Error(`Gemini file processing failed for ${cleanName}`);
+      }
+    }
+
+    throw new Error(`Timed out waiting for Gemini file ${cleanName} to become ACTIVE.`);
+  }
+
+  /**
    * Uploads a video stream from Google Drive directly into the Gemini Files API
    * using bounded 5MB in-memory chunk streaming (0 bytes to local disk).
    */
@@ -133,8 +264,7 @@ export class GeminiVideoAiService {
     totalBytes: number,
     geminiApiKey: string,
     fetchFn: typeof fetch = fetch
-  ): Promise<{ fileUri: string; fileName: string }> {
-    // 1. Initiate Resumable Upload Session on Gemini Files API
+  ): Promise<{ fileUri: string; fileName: string; state?: string }> {
     const initUrl = `https://generativelanguage.googleapis.com/upload/v1beta/files?uploadType=resumable&key=${geminiApiKey}`;
     const initRes = await fetchFn(initUrl, {
       method: 'POST',
@@ -162,7 +292,6 @@ export class GeminiVideoAiService {
       throw new Error('Gemini File API did not return X-Goog-Upload-URL header.');
     }
 
-    // 2. Stream video from Google Drive and upload to Gemini in 5MB bounded chunks
     const driveRes = await fetchFn(streamUrl, {
       headers: { Authorization: streamAuthHeader },
       signal: AbortSignal.timeout(30000),
@@ -191,7 +320,6 @@ export class GeminiVideoAiService {
             bufferOffset += chunkRemaining.length;
             break;
           } else {
-            // Buffer full: upload chunk
             buffer.set(chunkRemaining.subarray(0, spaceInBuffer), bufferOffset);
             const uploadChunk = buffer.subarray(0, CHUNK_SIZE);
             const isLast = uploadedBytes + CHUNK_SIZE >= totalBytes;
@@ -251,15 +379,17 @@ export class GeminiVideoAiService {
     }
 
     const created = createdFileResult.file;
+    await this.waitForGeminiFileActive(created.name, geminiApiKey, fetchFn, created.state);
+
     return {
       fileUri: created.uri || `https://generativelanguage.googleapis.com/v1beta/${created.name}`,
       fileName: created.name,
+      state: created.state || 'ACTIVE',
     };
   }
 
   /**
-   * Deletes a temporary file from Gemini Files API immediately after analysis
-   * to guarantee zero data retention.
+   * Deletes a temporary file from Gemini Files API immediately after analysis.
    */
   static async deleteGeminiFile(
     fileName: string,
@@ -267,7 +397,7 @@ export class GeminiVideoAiService {
     fetchFn: typeof fetch = fetch
   ): Promise<boolean> {
     try {
-      const cleanName = fileName.replace(/^files\//, 'files/');
+      const cleanName = fileName.startsWith('files/') ? fileName : `files/${fileName}`;
       const deleteUrl = `https://generativelanguage.googleapis.com/v1beta/${cleanName}?key=${geminiApiKey}`;
       const res = await fetchFn(deleteUrl, { method: 'DELETE' });
       return res.status === 200 || res.status === 204;
@@ -276,14 +406,156 @@ export class GeminiVideoAiService {
     }
   }
 
+  private static buildMetadataPrompt(params: {
+    originalCaption?: string | null;
+    attemptNumber: number;
+    rejectionGuidance?: string | null;
+  }): string {
+    const cleanContext = (params.originalCaption || '').trim();
+    const igHashtags = (cleanContext.match(/#[A-Za-z0-9_]+/g) || []).filter(
+      (h) => h.toLowerCase() !== '#shorts'
+    );
+    const allowedCategories = YOUTUBE_CATEGORIES.map((c) => c.name).join(', ');
+
+    return [
+      'Analyze this video thoroughly using the actual video frames, visual scenes, actions, spoken audio/narration, and on-screen text as the PRIMARY source.',
+      cleanContext
+        ? `Optional Instagram background context (DO NOT copy sentences, phrases, structure, synonym swaps, or hashtags from this text): "${cleanContext.slice(0, 400)}"`
+        : 'No Instagram context provided; base everything purely on the video.',
+      igHashtags.length > 0
+        ? `Forbidden Instagram hashtags (never reuse these): ${igHashtags.join(', ')}`
+        : '',
+      params.rejectionGuidance ? `CORRECTION REQUIRED (Attempt ${params.attemptNumber}): ${params.rejectionGuidance}` : '',
+      '',
+      'Generate completely ORIGINAL YouTube Shorts metadata formatted strictly as valid JSON with these exact keys:',
+      '1. "title": Original, compelling YouTube Shorts title <= 95 characters (strict max 100 chars) grounded in the video content. Do NOT paraphrase or synonym-swap the Instagram caption. Never include @handles or "Credit:".',
+      '2. "caption": One concise factual sentence summarizing what happens visually or audibly in the clip.',
+      '3. "description": Original 2-3 sentence YouTube description explaining what viewers see in the clip, followed by relevant YouTube hashtags.',
+      '4. "hashtags": Array of 3 to 5 relevant YouTube hashtags (always include "#Shorts"; never copy hashtags from Instagram).',
+      '5. "keywords": Array of 5 to 10 relevant YouTube search keywords based on video subject matter.',
+      `6. "category": Choose the single best YouTube category from: ${allowedCategories}.`,
+      '',
+      'Strict rules:',
+      '- Never invent people, facts, events, or claims unsupported by the video.',
+      '- Never do simple synonym replacement of the Instagram caption.',
+      '- Write naturally with a fresh angle focused on what happens in the video.',
+      '- Return ONLY raw JSON.',
+    ]
+      .filter(Boolean)
+      .join('\n');
+  }
+
   /**
-   * Full end-to-end cloud video analysis workflow:
-   * 1. Check D1 cache (idempotent reuse on retry).
-   * 2. Stream video from Google Drive to Gemini Files API (5MB chunks in RAM, 0 disk writes).
-   * 3. Send multimodal structured prompt to Gemini generateContent.
-   * 4. Parse & validate JSON output.
-   * 5. Immediately delete temporary file from Gemini storage.
-   * 6. Persist metadata in D1 before returning.
+   * Executes one multimodal metadata call across supported current Gemini models.
+   */
+  private static async generateMetadataCandidate(params: {
+    fileUri: string;
+    promptText: string;
+    geminiApiKey: string;
+    preferredModel: string;
+    temperature: number;
+    maxTitleLength: number;
+    fetchFn: typeof fetch;
+  }): Promise<GeminiShortsMetadata> {
+    const modelsToTry = Array.from(
+      new Set([params.preferredModel, ...SUPPORTED_GEMINI_VIDEO_MODELS].filter(Boolean))
+    );
+
+    const payload = {
+      contents: [
+        {
+          role: 'user',
+          parts: [
+            {
+              file_data: {
+                file_uri: params.fileUri,
+                mime_type: 'video/mp4',
+              },
+            },
+            {
+              text: params.promptText,
+            },
+          ],
+        },
+      ],
+      generationConfig: {
+        responseMimeType: 'application/json',
+        temperature: params.temperature,
+        maxOutputTokens: 900,
+      },
+    };
+
+    let aiRes: Response | null = null;
+    let resolvedModel = params.preferredModel;
+    let lastErrText = '';
+
+    for (const targetModel of modelsToTry) {
+      let attempts = 0;
+      const maxAttempts = 2;
+      let modelSuccess = false;
+
+      while (attempts < maxAttempts) {
+        attempts++;
+        try {
+          const generateUrl = `https://generativelanguage.googleapis.com/v1beta/models/${targetModel}:generateContent?key=${params.geminiApiKey}`;
+          const res = await params.fetchFn(generateUrl, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify(payload),
+            signal: AbortSignal.timeout(45000),
+          });
+
+          if (res.ok) {
+            aiRes = res;
+            resolvedModel = targetModel;
+            modelSuccess = true;
+            break;
+          }
+
+          lastErrText = `HTTP ${res.status}: ${await res.text()}`;
+          if ((res.status === 503 || res.status === 429) && attempts < maxAttempts) {
+            await new Promise((resolve) => setTimeout(resolve, attempts * 1200));
+            continue;
+          }
+          break;
+        } catch (fetchErr: any) {
+          lastErrText = fetchErr?.message || String(fetchErr);
+          if (attempts < maxAttempts) {
+            await new Promise((resolve) => setTimeout(resolve, attempts * 1200));
+            continue;
+          }
+          break;
+        }
+      }
+
+      if (modelSuccess && aiRes) {
+        break;
+      }
+    }
+
+    if (!aiRes || !aiRes.ok) {
+      throw new Error(`Gemini multimodal analysis failed: ${lastErrText}`);
+    }
+
+    const aiData = (await aiRes.json()) as any;
+    const rawOutput =
+      aiData.candidates?.[0]?.content?.parts?.[0]?.text ||
+      aiData.steps?.slice(-1)?.[0]?.content?.[0]?.text ||
+      aiData.text ||
+      '';
+
+    if (!rawOutput) {
+      throw new Error('Gemini API returned empty text response.');
+    }
+
+    return VideoAiMetadataValidator.parseAndValidate(rawOutput, resolvedModel, {
+      maxTitleLength: params.maxTitleLength,
+    });
+  }
+
+  /**
+   * Full cloud video analysis workflow with zero-local-SSD streaming,
+   * originality validation against Instagram caption, and automatic regeneration.
    */
   static async analyzeDriveVideo(options: AnalyzeDriveVideoOptions): Promise<GeminiShortsMetadata> {
     const {
@@ -291,7 +563,13 @@ export class GeminiVideoAiService {
       driveFileName,
       driveAccessToken,
       geminiApiKey,
-      model = process.env.GEMINI_MODEL || 'gemini-3.8-flash',
+      model = process.env.GEMINI_MODEL || DEFAULT_GEMINI_VIDEO_MODEL,
+      originalCaption,
+      forceRegenerate = false,
+      maxTitleLength = 100,
+      maxOriginalityAttempts = 3,
+      enforceOriginality = true,
+      persistToDriveQueueCache = true,
       fetchFn = fetch,
       skipProviderDeletion = false,
     } = options;
@@ -300,38 +578,59 @@ export class GeminiVideoAiService {
       throw new Error('GeminiVideoAiService.analyzeDriveVideo requires driveFileId, driveAccessToken, and geminiApiKey');
     }
 
-    // 1. Check D1 cache: If already generated, return cached metadata (idempotent retry)
-    const cached = await Repository.getVideoAiMetadata(driveFileId);
-    if (cached && cached.generation_status === 'COMPLETED') {
-      let hashtags: string[] = [];
-      let tags: string[] = [];
-      try {
-        hashtags = JSON.parse(cached.hashtags_json);
-        tags = cached.tags_json ? JSON.parse(cached.tags_json) : [];
-      } catch {
-        hashtags = ['#shorts'];
+    // 1. Check D1 cache unless forced to regenerate
+    if (!forceRegenerate) {
+      const cached = await Repository.getVideoAiMetadata(driveFileId);
+      if (
+        cached &&
+        cached.generation_status === 'COMPLETED' &&
+        cached.originality_status !== 'FAILED'
+      ) {
+        let hashtags: string[] = ['#shorts'];
+        let tags: string[] = [];
+        let keywords: string[] = [];
+        try {
+          hashtags = JSON.parse(cached.hashtags_json);
+          tags = cached.tags_json ? JSON.parse(cached.tags_json) : [];
+          keywords = cached.keywords_json ? JSON.parse(cached.keywords_json) : tags;
+        } catch {
+          hashtags = ['#shorts'];
+        }
+        const cat = resolveYouTubeCategory(cached.youtube_category || cached.youtube_category_id);
+        return {
+          title: cached.title,
+          caption: cached.caption,
+          description: cached.description,
+          hashtags,
+          tags,
+          keywords,
+          category: cat.name,
+          categoryId: cat.id,
+          ai_model: cached.ai_model,
+          generated_at: cached.updated_at || cached.created_at,
+          originality: {
+            passed: true,
+            similarityScore: cached.similarity_score ?? 0,
+            reasons: [],
+            matchedPhrases: [],
+            matchedHashtags: [],
+            regenerationGuidance: null,
+          },
+        };
       }
-      return {
-        title: cached.title,
-        caption: cached.caption,
-        description: cached.description,
-        hashtags,
-        tags,
-        ai_model: cached.ai_model,
-      };
     }
 
-    // 2. Fetch Drive file metadata to get size
+    // 2. Fetch Drive file metadata to get byte size
     const meta = await GoogleDriveService.getFileMetadata(driveFileId, driveAccessToken, fetchFn);
     if (!meta || meta.sizeBytes <= 0) {
       throw new Error(`Invalid or empty file in Google Drive: ${driveFileId}`);
     }
 
     const driveMediaUrl = GoogleDriveService.getMediaDownloadUrl(driveFileId);
-    let uploadedFile: { fileUri: string; fileName: string } | null = null;
+    let uploadedFile: { fileUri: string; fileName: string; state?: string } | null = null;
 
     try {
-      // 3. Cloud-to-cloud streaming upload to Gemini Files API
+      // 3. Stream MP4 directly from Google Drive to Gemini Files API (0 local SSD writes)
       uploadedFile = await this.uploadStreamToGeminiFiles(
         driveMediaUrl,
         `Bearer ${driveAccessToken}`,
@@ -341,130 +640,88 @@ export class GeminiVideoAiService {
         fetchFn
       );
 
-      // 4. Multimodal Prompt Execution
-      const promptText = `Analyze this video thoroughly (inspecting visual scenes, spoken dialogue, and any visible on-screen text).
-Generate high-performing, accurate YouTube Shorts metadata formatted strictly as JSON with these exact keys:
-1. "title": A short, punchy headline (<70 characters) capturing the primary hook.
-2. "caption": Exactly ONE natural, engaging sentence accurately describing what actually happens in the video.
-3. "description": A short 2-3 sentence overview describing the video, ending with relevant hashtags.
-4. "hashtags": Array of 3 to 5 relevant hashtags, ALWAYS including "#shorts".
-5. "tags": Array of 3 to 8 topic keyword strings.
+      // 4. Generate and validate originality (auto-regenerate up to maxOriginalityAttempts)
+      let rejectionGuidance: string | null = null;
+      let lastCandidate: GeminiShortsMetadata | null = null;
+      let lastOriginality: OriginalityValidationResult | null = null;
 
-Strict quality rules:
-- Strictly describe what is observable in the video.
-- Do NOT fabricate facts, people, or events.
-- Do NOT use clickbait falsehoods.
-- Return ONLY valid JSON, with no surrounding explanations.`;
+      for (let attempt = 1; attempt <= maxOriginalityAttempts; attempt++) {
+        const promptText = this.buildMetadataPrompt({
+          originalCaption,
+          attemptNumber: attempt,
+          rejectionGuidance,
+        });
 
-      const generateUrl = `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${geminiApiKey}`;
-      const payload = {
-        contents: [
-          {
-            role: 'user',
-            parts: [
-              {
-                file_data: {
-                  file_uri: uploadedFile.fileUri,
-                  mime_type: 'video/mp4',
-                },
-              },
-              {
-                text: promptText,
-              },
-            ],
-          },
-        ],
-        generationConfig: {
-          responseMimeType: 'application/json',
-          temperature: 0.3,
-          maxOutputTokens: 800,
-        },
-      };
+        const candidate = await this.generateMetadataCandidate({
+          fileUri: uploadedFile.fileUri,
+          promptText,
+          geminiApiKey,
+          preferredModel: model,
+          temperature: attempt === 1 ? 0.35 : Math.min(0.85, 0.35 + attempt * 0.2),
+          maxTitleLength,
+          fetchFn,
+        });
 
-      let aiRes: Response | null = null;
-      let resolvedModel = model;
-      let lastErrText = '';
-      const modelsToTry = Array.from(new Set([model, 'gemini-2.5-flash', 'gemini-1.5-flash']));
+        const originality = MetadataOriginalityValidator.validate({
+          originalCaption,
+          title: candidate.title,
+          description: candidate.description,
+          hashtags: candidate.hashtags,
+          keywords: candidate.keywords,
+        });
 
-      for (const targetModel of modelsToTry) {
-        let attempts = 0;
-        const maxAttempts = 3;
-        let modelSuccess = false;
+        candidate.originality = originality;
+        lastCandidate = candidate;
+        lastOriginality = originality;
 
-        while (attempts < maxAttempts) {
-          attempts++;
-          try {
-            const generateUrl = `https://generativelanguage.googleapis.com/v1beta/models/${targetModel}:generateContent?key=${geminiApiKey}`;
-            const res = await fetchFn(generateUrl, {
-              method: 'POST',
-              headers: { 'Content-Type': 'application/json' },
-              body: JSON.stringify(payload),
-              signal: AbortSignal.timeout(45000),
-            });
-
-            if (res.ok) {
-              aiRes = res;
-              resolvedModel = targetModel;
-              modelSuccess = true;
-              break;
-            }
-
-            lastErrText = await res.text();
-            if ((res.status === 503 || res.status === 429) && attempts < maxAttempts) {
-              await new Promise((resolve) => setTimeout(resolve, attempts * 1500));
-              continue;
-            }
-            break; // Try next fallback model on fatal error
-          } catch (fetchErr: any) {
-            lastErrText = fetchErr.message;
-            if (attempts < maxAttempts) {
-              await new Promise((resolve) => setTimeout(resolve, attempts * 1500));
-              continue;
-            }
-            break;
+        if (!enforceOriginality || originality.passed) {
+          if (persistToDriveQueueCache) {
+            const nowIso = new Date().toISOString();
+            const d1Record: VideoAiMetadata = {
+              drive_file_id: driveFileId,
+              title: candidate.title,
+              caption: candidate.caption,
+              description: candidate.description,
+              hashtags_json: JSON.stringify(candidate.hashtags),
+              tags_json: JSON.stringify(candidate.tags),
+              original_caption: originalCaption ?? null,
+              keywords_json: JSON.stringify(candidate.keywords),
+              youtube_category: candidate.category,
+              youtube_category_id: candidate.categoryId,
+              ai_model: candidate.ai_model,
+              generation_status: 'COMPLETED',
+              originality_status: originality.passed ? 'PASSED' : 'FAILED',
+              originality_reason: originality.reasons.join(' ') || null,
+              similarity_score: originality.similarityScore,
+              created_at: nowIso,
+              updated_at: nowIso,
+            };
+            // Save best-effort to video_ai_metadata (FK applies only when drive_video_queue row exists)
+            await Repository.saveVideoAiMetadata(d1Record).catch(() => false);
           }
+
+          return candidate;
         }
 
-        if (modelSuccess && aiRes) {
-          break;
-        }
+        rejectionGuidance = originality.regenerationGuidance;
       }
 
-      if (!aiRes || !aiRes.ok) {
-        throw new Error(`Gemini generateContent failed: ${lastErrText}`);
-      }
+      const failModel = lastCandidate?.ai_model || model;
+      const failOrig =
+        lastOriginality ||
+        MetadataOriginalityValidator.validate({
+          originalCaption,
+          title: lastCandidate?.title || '',
+          description: lastCandidate?.description || '',
+          hashtags: lastCandidate?.hashtags || [],
+        });
 
-      const aiData = (await aiRes.json()) as any;
-      const rawOutput =
-        aiData.candidates?.[0]?.content?.parts?.[0]?.text ||
-        aiData.text ||
-        '';
-
-      if (!rawOutput) {
-        throw new Error('Gemini API returned empty text response.');
-      }
-
-      // 5. Parse and Validate Structured JSON Schema
-      const validated = VideoAiMetadataValidator.parseAndValidate(rawOutput, resolvedModel);
-
-      // 6. Persist generated metadata in Cloudflare D1 before returning
-      const d1Record: VideoAiMetadata = {
-        drive_file_id: driveFileId,
-        title: validated.title,
-        caption: validated.caption,
-        description: validated.description,
-        hashtags_json: JSON.stringify(validated.hashtags),
-        tags_json: JSON.stringify(validated.tags),
-        ai_model: resolvedModel,
-        generation_status: 'COMPLETED',
-        created_at: new Date().toISOString(),
-        updated_at: new Date().toISOString(),
-      };
-      await Repository.saveVideoAiMetadata(d1Record);
-
-      return validated;
+      throw new MetadataOriginalityError(
+        `Originality validation failed after ${maxOriginalityAttempts} attempts: ${failOrig.reasons.join(' ')}`,
+        failOrig,
+        failModel
+      );
     } finally {
-      // 7. Explicit Zero-Retention Cleanup: Immediately delete file from Gemini storage
       if (uploadedFile && !skipProviderDeletion) {
         await this.deleteGeminiFile(uploadedFile.fileName, geminiApiKey, fetchFn);
       }

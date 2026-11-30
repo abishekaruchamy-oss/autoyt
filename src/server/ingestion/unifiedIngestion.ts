@@ -348,7 +348,32 @@ export function normalizeUploadJob(
     youtubeVideoId: job.youtube_video_id,
     youtubeVideoUrl: job.youtube_video_url,
     canonicalUrl: job.original_reel_url,
-    titleOrCaption: job.caption,
+    titleOrCaption: job.ai_youtube_title || job.caption,
+    originalCaption: job.original_caption ?? job.caption ?? null,
+    aiYoutubeTitle: job.ai_youtube_title ?? null,
+    aiYoutubeDescription: job.ai_youtube_description ?? null,
+    aiHashtags: (() => {
+      try {
+        return job.ai_hashtags_json ? JSON.parse(job.ai_hashtags_json) : [];
+      } catch {
+        return [];
+      }
+    })(),
+    aiKeywords: (() => {
+      try {
+        return job.ai_keywords_json ? JSON.parse(job.ai_keywords_json) : [];
+      } catch {
+        return [];
+      }
+    })(),
+    aiYoutubeCategory: job.ai_youtube_category ?? null,
+    aiModel: job.ai_model ?? null,
+    aiGeneratedAt: job.ai_generated_at ?? null,
+    aiGenerationStatus: job.ai_generation_status ?? null,
+    aiOriginalityStatus: job.ai_originality_status ?? null,
+    aiOriginalityReason: job.ai_originality_reason ?? null,
+    publishingMode: job.publishing_mode ?? null,
+    rightsConfirmedExplicit: Boolean(job.rights_confirmed),
   };
 }
 
@@ -548,6 +573,7 @@ export class UnifiedIngestionService {
       readiness,
       activities,
       registryRecords,
+      publishingSchedule,
     ] = await Promise.all([
       Repository.getDriveQueueItems(),
       Repository.getDriveUploadRecords(),
@@ -562,6 +588,7 @@ export class UnifiedIngestionService {
       Repository.evaluateExecutionReadiness(),
       Repository.getActivityLogs(40),
       Repository.getUploadRegistryBridgeRecords(),
+      Repository.getPublishingScheduleSettings(),
     ]);
 
     const rightsActive = rightsDecl?.status === 'ACTIVE';
@@ -728,6 +755,12 @@ export class UnifiedIngestionService {
         budgetExhausted: remaining <= 0,
         activeAccountsCount: activeApifyAccounts.length,
         totalUsageRecordsThisMonth: budgetSummary.totalUsageRecordsThisMonth,
+      },
+      publishingSchedule: {
+        isEnabled: Boolean(publishingSchedule.is_enabled),
+        dailyTarget: publishingSchedule.daily_target,
+        slots: publishingSchedule.slots,
+        timezone: publishingSchedule.timezone,
       },
       jobs: allJobs.slice(0, 40),
     };

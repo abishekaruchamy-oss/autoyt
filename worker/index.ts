@@ -17,7 +17,8 @@ import {
 import { GoogleDriveService } from '../src/server/services/googleDriveService';
 import { YouTubeService } from '../src/server/services/youtubeService';
 import { signUploadReceipt } from '../src/server/backfill/uploadProvenance';
-import { validateAndSanitizeYouTubeMetadata } from '../src/server/metadata/TopicMetadataService';
+import { TopicMetadataService } from '../src/server/metadata/TopicMetadataService';
+import { resolveGeminiApiKey } from '../src/server/services/aiMetadataCoordinator';
 import { SequentialSchedulerService } from '../src/server/queue/SequentialSchedulerService';
 import { DriveShortsSchedulerService } from '../src/server/queue/DriveShortsSchedulerService';
 import { GeminiVideoAiService } from '../src/server/services/geminiVideoAiService';
@@ -84,6 +85,8 @@ const FORWARDED_ENV_KEYS = [
 ] as const;
 
 function applyWorkerEnv(env: CloudflareEnv): void {
+  (globalThis as Record<string, unknown>).__AUTOSHORTS_WORKER_RUNTIME__ = true;
+  process.env.PHASE9_STRICT_AI_METADATA = 'true';
   if (env.DB) {
     Repository.setD1Database(env.DB);
   }
@@ -361,6 +364,7 @@ export default {
               title: 'AutoShorts Staging Integration Canary #shorts',
               description: 'Automated staging integration verification test. Clean description with no creator credits. #shorts',
               privacyStatus: 'private', // Strictly private
+              requireValidatedMetadata: true,
               username: 'zackdfilms',
             },
             youtubeToken
@@ -436,24 +440,38 @@ export default {
           );
           const driveMetadata = await GoogleDriveService.getFileMetadata(driveUpload.fileId, driveToken);
 
-          // Step 3: AutoShorts Processing & YouTube Metadata Formatting
-          const sanitizedMeta = validateAndSanitizeYouTubeMetadata({
-            title: `${rawCaption} #shorts`,
-            description: `${rawCaption}\n\nArchived and published via AutoShorts.\n#shorts`,
-            tags: ['shorts', 'science', 'nature', 'discovery'],
+          // Step 3: Gemini Multimodal Video Analysis & Originality Validation (Zero IG caption fallback)
+          const geminiApiKey = resolveGeminiApiKey(env.GEMINI_API_KEY);
+          if (!geminiApiKey) {
+            throw new Error('[AI_METADATA_HOLD] GEMINI_API_KEY is not configured in worker environment.');
+          }
+          const aiMeta = await TopicMetadataService.resolveDriveVideoMetadata({
+            driveFileId: driveUpload.fileId,
+            driveFileName,
+            driveAccessToken: driveToken,
+            geminiApiKey,
+            model: env.GEMINI_MODEL,
+            originalCaption: rawCaption,
+            forceRegenerate: true,
           });
+          if (aiMeta.originalityStatus === 'FAILED') {
+            throw new Error(`[AI_METADATA_HOLD] Originality validation failed: ${aiMeta.originalityReason || 'Too similar to Instagram caption'}`);
+          }
 
-          // Step 4: Stream directly to YouTube Shorts with strictly 'private' visibility
+          // Step 4: Stream directly from Google Drive to YouTube Shorts with strictly 'private' visibility
           const ytResult = await YouTubeService.streamVideoToYouTube(
-            resolvedMediaUrl,
+            GoogleDriveService.getMediaDownloadUrl(driveUpload.fileId),
             {
-              title: sanitizedMeta.title,
-              description: sanitizedMeta.description,
-              tags: sanitizedMeta.tags,
+              title: aiMeta.title,
+              description: aiMeta.description,
+              tags: aiMeta.tags,
+              categoryId: aiMeta.categoryId || '24',
+              requireValidatedMetadata: true,
               privacyStatus: 'private',
               username,
             },
-            youtubeToken
+            youtubeToken,
+            { sourceHeaders: GoogleDriveService.getAuthHeaders(driveToken) }
           );
 
           // Step 5: Read-back verification of YouTube video privacy
@@ -477,12 +495,30 @@ export default {
           );
 
           // Step 7: Record and persist the job in D1
+          const generatedAtIso = aiMeta.generatedAt || new Date().toISOString();
           const completedJob = await Repository.addUploadJob({
             id: `job-e2e-${shortcode}-${Date.now()}`,
             reel_id: shortcode,
             instagram_account_id: 'prof-zackdfilms',
             account_username: username,
-            caption: sanitizedMeta.title,
+            caption: rawCaption,
+            original_caption: rawCaption,
+            youtube_title: aiMeta.title,
+            youtube_description: aiMeta.description,
+            youtube_tags_json: JSON.stringify(aiMeta.tags || []),
+            ai_youtube_title: aiMeta.title,
+            ai_youtube_description: aiMeta.description,
+            ai_hashtags_json: JSON.stringify(aiMeta.hashtags || []),
+            ai_keywords_json: JSON.stringify(aiMeta.keywords || aiMeta.tags || []),
+            ai_youtube_category: aiMeta.category || 'Entertainment',
+            ai_youtube_category_id: aiMeta.categoryId || '24',
+            ai_model: aiMeta.aiModel || env.GEMINI_MODEL || 'gemini-3.8-flash',
+            ai_generated_at: generatedAtIso,
+            ai_generation_status: 'COMPLETED',
+            ai_originality_status: aiMeta.originalityStatus || 'PASSED',
+            ai_originality_reason: aiMeta.originalityReason ?? null,
+            ai_similarity_score: aiMeta.similarityScore ?? 0,
+            publishing_mode: 'MANUAL_IMMEDIATE',
             original_reel_url: reelUrl,
             shortcode,
             media_source_type: extractionSource as any,
@@ -504,7 +540,10 @@ export default {
             success: true,
             shortcode,
             username,
-            caption: sanitizedMeta.title,
+            caption: rawCaption,
+            aiTitle: aiMeta.title,
+            aiOriginalityStatus: aiMeta.originalityStatus || 'PASSED',
+            aiModel: aiMeta.aiModel || env.GEMINI_MODEL || 'gemini-3.8-flash',
             extractionSource,
             drive: {
               folderId,
@@ -520,7 +559,8 @@ export default {
               videoUrl: ytResult.videoUrl,
               channelId: verifiedVideo.channelId,
               verifiedPrivacyStatus: verifiedVideo.privacyStatus,
-              title: sanitizedMeta.title,
+              title: aiMeta.title,
+              categoryId: aiMeta.categoryId || '24',
             },
             job: {
               id: completedJob.id,

@@ -2,6 +2,7 @@ import { NextRequest, NextResponse } from 'next/server';
 import { requireAdminApi } from '@/lib/auth';
 import {
   NO_STORE_HEADERS,
+  isProductionRuntime,
   sanitizeErrorMessage,
   sanitizeUploadJobForApi,
   sanitizeUploadJobsForApi,
@@ -26,7 +27,12 @@ export async function GET(request: NextRequest) {
     });
 
     return NextResponse.json(
-      { success: true, count: jobs.length, jobs: sanitizeUploadJobsForApi(jobs) },
+      {
+        success: true,
+        isProduction: isProductionRuntime(),
+        count: jobs.length,
+        jobs: sanitizeUploadJobsForApi(jobs),
+      },
       { headers: NO_STORE_HEADERS }
     );
   } catch (error) {

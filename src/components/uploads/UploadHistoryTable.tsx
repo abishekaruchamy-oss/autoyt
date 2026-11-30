@@ -14,15 +14,23 @@ import {
   Info,
   Film,
   AlertCircle,
+  Sparkles,
+  Rocket,
 } from 'lucide-react';
 import { Instagram } from '@/components/ui/Icons';
 import { getJobStatusBadge, formatRelativeTime } from '@/lib/utils';
 import { authFetch } from '@/lib/clientAuthFetch';
+import {
+  MetadataPublishModal,
+  MetadataPreviewTarget,
+} from './MetadataPublishModal';
 
 interface UploadHistoryTableProps {
   jobs: UploadJob[];
   accounts: InstagramAccount[];
+  isProduction?: boolean;
   onJobRetried: () => void;
+  onNotice?: (notice: { type: 'success' | 'error' | 'warning'; message: string }) => void;
 }
 
 function ThumbnailImage({
@@ -61,7 +69,9 @@ function ThumbnailImage({
 export function UploadHistoryTable({
   jobs,
   accounts,
+  isProduction = false,
   onJobRetried,
+  onNotice,
 }: UploadHistoryTableProps) {
   const [search, setSearch] = useState('');
   const [statusFilter, setStatusFilter] = useState<string>('ALL');
@@ -69,12 +79,56 @@ export function UploadHistoryTable({
   const [retryingId, setRetryingId] = useState<string | null>(null);
   const [actionError, setActionError] = useState<string | null>(null);
   const [selectedJob, setSelectedJob] = useState<UploadJob | null>(null);
+  const [metadataModalState, setMetadataModalState] = useState<{
+    target: MetadataPreviewTarget;
+    initialMode: 'preview' | 'confirm_publish';
+  } | null>(null);
   const [attachJob, setAttachJob] = useState<UploadJob | null>(null);
   const [attachDirectUrl, setAttachDirectUrl] = useState('');
   const [attachCaption, setAttachCaption] = useState('');
   const [attachVisibility, setAttachVisibility] = useState<'public' | 'unlisted' | 'private'>('private');
   const [attachError, setAttachError] = useState<string | null>(null);
   const [attaching, setAttaching] = useState(false);
+
+  const toPreviewTarget = (job: UploadJob): MetadataPreviewTarget => {
+    const parseArr = (raw?: string | null): string[] => {
+      if (!raw) return [];
+      try {
+        const parsed = JSON.parse(raw);
+        return Array.isArray(parsed) ? parsed.map((v) => String(v)) : [];
+      } catch {
+        return [];
+      }
+    };
+    return {
+      id: job.id,
+      shortcode: job.shortcode || job.reel_id.replace(/^reel_/, ''),
+      accountUsername: job.account_username,
+      status: job.status,
+      originalReelUrl: job.original_reel_url,
+      thumbnailUrl: job.thumbnail_url,
+      driveFileId: job.drive_file_id,
+      driveFileUrl: job.drive_file_url,
+      youtubeVideoId: job.youtube_video_id,
+      youtubeVideoUrl: job.youtube_video_url,
+      youtubePrivacyStatus: job.youtube_privacy_status,
+      rightsConfirmed: Boolean(job.rights_confirmed),
+      originalCaption: job.original_caption ?? job.caption ?? null,
+      aiYoutubeTitle: job.ai_youtube_title ?? null,
+      aiYoutubeDescription: job.ai_youtube_description ?? null,
+      aiHashtags: parseArr(job.ai_hashtags_json),
+      aiKeywords: parseArr(job.ai_keywords_json),
+      aiYoutubeCategory: job.ai_youtube_category ?? null,
+      aiModel: job.ai_model ?? null,
+      aiGeneratedAt: job.ai_generated_at ?? null,
+      aiGenerationStatus: job.ai_generation_status ?? null,
+      aiOriginalityStatus: job.ai_originality_status ?? null,
+      aiOriginalityReason: job.ai_originality_reason ?? null,
+      aiSimilarityScore: job.ai_similarity_score ?? null,
+      publishingMode: job.publishing_mode ?? null,
+      errorDetails: job.error_details ?? null,
+    };
+  };
 
   useEffect(() => {
     if (!selectedJob && !attachJob) return;
@@ -360,19 +414,41 @@ export function UploadHistoryTable({
                             />
                           </div>
                           <div className="min-w-0">
-                            <p className="font-medium text-zinc-200 line-clamp-2 leading-snug">
-                              {job.caption || 'No caption available'}
+                            {job.ai_youtube_title && (
+                              <p className="font-semibold text-white line-clamp-1 leading-snug" title={job.ai_youtube_title}>
+                                {job.ai_youtube_title}
+                              </p>
+                            )}
+                            <p className="text-[11px] text-zinc-400 line-clamp-1 leading-snug">
+                              IG: {job.original_caption || job.caption || 'No caption available'}
                             </p>
-                            <a
-                              href={job.original_reel_url}
-                              target="_blank"
-                              rel="noreferrer"
-                              className="inline-flex items-center gap-1 text-[11px] text-pink-400 hover:text-pink-300 mt-1"
-                            >
-                              <Instagram className="w-3 h-3" />
-                              <span>Original Reel</span>
-                              <ExternalLink className="w-2.5 h-2.5" />
-                            </a>
+                            <div className="flex flex-wrap items-center gap-2 mt-1">
+                              <a
+                                href={job.original_reel_url}
+                                target="_blank"
+                                rel="noreferrer"
+                                className="inline-flex items-center gap-1 text-[11px] text-pink-400 hover:text-pink-300"
+                              >
+                                <Instagram className="w-3 h-3" />
+                                <span>Original Reel</span>
+                                <ExternalLink className="w-2.5 h-2.5" />
+                              </a>
+                              {job.ai_originality_status === 'PASSED' && (
+                                <span className="px-1.5 py-0.5 rounded bg-cyan-500/10 border border-cyan-500/20 text-cyan-300 text-[10px] font-semibold">
+                                  AI Verified
+                                </span>
+                              )}
+                              {job.ai_originality_status === 'FAILED' && (
+                                <span className="px-1.5 py-0.5 rounded bg-rose-500/10 border border-rose-500/20 text-rose-300 text-[10px] font-semibold">
+                                  Metadata Held
+                                </span>
+                              )}
+                              {job.publishing_mode && (
+                                <span className="px-1.5 py-0.5 rounded bg-zinc-800 border border-zinc-700 text-zinc-300 text-[10px] font-medium">
+                                  {job.publishing_mode === 'MANUAL_IMMEDIATE' ? 'Manual Immediate' : 'Scheduled Auto'}
+                                </span>
+                              )}
+                            </div>
                           </div>
                         </div>
                       </td>
@@ -455,7 +531,40 @@ export function UploadHistoryTable({
 
                       {/* Actions */}
                       <td className="py-4 px-4 whitespace-nowrap text-right">
-                        <div className="flex items-center justify-end gap-2">
+                        <div className="flex items-center justify-end gap-1.5">
+                          <button
+                            type="button"
+                            onClick={() =>
+                              setMetadataModalState({
+                                target: toPreviewTarget(job),
+                                initialMode: 'preview',
+                              })
+                            }
+                            aria-label="Preview AI metadata"
+                            className="px-2 py-1 text-cyan-300 hover:bg-cyan-500/15 border border-cyan-500/25 rounded-lg text-[11px] font-semibold flex items-center gap-1 transition-colors"
+                            title="Preview / Regenerate AI YouTube Metadata"
+                          >
+                            <Sparkles className="w-3 h-3" />
+                            <span>Metadata</span>
+                          </button>
+                          {Boolean(job.drive_file_id) &&
+                            job.status !== 'COMPLETED' &&
+                            !job.youtube_video_id && (
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  setMetadataModalState({
+                                    target: toPreviewTarget(job),
+                                    initialMode: 'confirm_publish',
+                                  })
+                                }
+                                className="px-2.5 py-1 bg-emerald-600/20 hover:bg-emerald-600/30 text-emerald-300 border border-emerald-500/35 rounded-lg text-xs font-semibold flex items-center gap-1 transition-colors"
+                                title="Manual Immediate Publishing without modifying schedule"
+                              >
+                                <Rocket className="w-3 h-3" />
+                                <span>Publish Now</span>
+                              </button>
+                            )}
                           <button
                             type="button"
                             onClick={() => setSelectedJob(job)}
@@ -599,7 +708,39 @@ export function UploadHistoryTable({
                     )}
                   </div>
 
-                  <div className="flex items-center gap-2">
+                  <div className="flex items-center gap-2 flex-wrap">
+                    <button
+                      type="button"
+                      onClick={() =>
+                        setMetadataModalState({
+                          target: toPreviewTarget(job),
+                          initialMode: 'preview',
+                        })
+                      }
+                      className="px-2.5 py-1 bg-cyan-600/15 hover:bg-cyan-600/25 text-cyan-200 border border-cyan-500/30 rounded-lg text-xs font-semibold flex items-center gap-1"
+                    >
+                      <Sparkles className="w-3 h-3" />
+                      <span>Metadata</span>
+                    </button>
+
+                    {Boolean(job.drive_file_id) &&
+                      job.status !== 'COMPLETED' &&
+                      !job.youtube_video_id && (
+                        <button
+                          type="button"
+                          onClick={() =>
+                            setMetadataModalState({
+                              target: toPreviewTarget(job),
+                              initialMode: 'confirm_publish',
+                            })
+                          }
+                          className="px-2.5 py-1 bg-emerald-600/20 hover:bg-emerald-600/30 text-emerald-200 border border-emerald-500/35 rounded-lg text-xs font-semibold flex items-center gap-1"
+                        >
+                          <Rocket className="w-3 h-3" />
+                          <span>Publish Now</span>
+                        </button>
+                      )}
+
                     <button
                       type="button"
                       onClick={() => setSelectedJob(job)}
@@ -786,10 +927,67 @@ export function UploadHistoryTable({
               </div>
 
               <div>
-                <span className="text-zinc-400 block text-[10px] uppercase font-bold">Caption</span>
-                <p className="mt-1 bg-zinc-900 p-2.5 rounded-xl border border-zinc-800 whitespace-pre-wrap max-h-32 overflow-y-auto">
-                  {selectedJob.caption || 'No caption provided'}
+                <span className="text-zinc-400 block text-[10px] uppercase font-bold">
+                  Original Instagram Caption
+                </span>
+                <p className="mt-1 bg-zinc-900 p-2.5 rounded-xl border border-zinc-800 whitespace-pre-wrap max-h-24 overflow-y-auto">
+                  {selectedJob.original_caption || selectedJob.caption || 'No caption provided'}
                 </p>
+              </div>
+
+              <div className="p-3 rounded-2xl bg-cyan-500/5 border border-cyan-500/20 space-y-2">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-[10px] font-bold uppercase tracking-wider text-cyan-300">
+                    AI YouTube Metadata Preview
+                  </span>
+                  <div className="flex items-center gap-1.5 text-[10px]">
+                    <span className="px-1.5 py-0.5 rounded bg-zinc-900 border border-zinc-700 text-zinc-200">
+                      Gen: {selectedJob.ai_generation_status || 'PENDING'}
+                    </span>
+                    <span className="px-1.5 py-0.5 rounded bg-zinc-900 border border-zinc-700 text-zinc-200">
+                      Orig: {selectedJob.ai_originality_status || 'PENDING'}
+                    </span>
+                    {selectedJob.publishing_mode && (
+                      <span className="px-1.5 py-0.5 rounded bg-zinc-900 border border-zinc-700 text-emerald-300">
+                        {selectedJob.publishing_mode === 'MANUAL_IMMEDIATE' ? 'Manual Immediate' : 'Scheduled Auto'}
+                      </span>
+                    )}
+                  </div>
+                </div>
+                <div>
+                  <span className="text-zinc-400 block text-[10px] uppercase font-bold">
+                    AI YouTube Title
+                  </span>
+                  <p className="text-white font-semibold mt-0.5">
+                    {selectedJob.ai_youtube_title || 'Not generated yet'}
+                  </p>
+                </div>
+                {selectedJob.ai_youtube_description && (
+                  <div>
+                    <span className="text-zinc-400 block text-[10px] uppercase font-bold">
+                      AI YouTube Description
+                    </span>
+                    <p className="text-zinc-300 whitespace-pre-wrap max-h-20 overflow-y-auto mt-0.5">
+                      {selectedJob.ai_youtube_description}
+                    </p>
+                  </div>
+                )}
+                <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
+                  <span className="text-[10px] text-zinc-400 font-mono">
+                    {selectedJob.ai_youtube_category || 'No category'} • {selectedJob.ai_model || 'gemini-3.8-flash'}
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const target = toPreviewTarget(selectedJob);
+                      setSelectedJob(null);
+                      setMetadataModalState({ target, initialMode: 'preview' });
+                    }}
+                    className="px-2.5 py-1 rounded-lg bg-cyan-600/20 hover:bg-cyan-600/30 border border-cyan-500/30 text-cyan-200 text-[11px] font-semibold"
+                  >
+                    Open Metadata &amp; Publish Now
+                  </button>
+                </div>
               </div>
 
               {selectedJob.error_details && (
@@ -969,6 +1167,19 @@ export function UploadHistoryTable({
             </div>
           </form>
         </div>
+      )}
+
+      {metadataModalState && (
+        <MetadataPublishModal
+          target={metadataModalState.target}
+          initialMode={metadataModalState.initialMode}
+          isProduction={isProduction}
+          onClose={() => setMetadataModalState(null)}
+          onUpdated={(notice) => {
+            if (notice) onNotice?.(notice);
+            onJobRetried();
+          }}
+        />
       )}
     </div>
   );

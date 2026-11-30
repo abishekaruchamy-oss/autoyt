@@ -251,7 +251,13 @@ export default function DashboardPage() {
         <MetricsGrid metrics={metrics} />
 
         {/* 1b. Unified 3-Source Ingestion Telemetry & Apify Budget Panel */}
-        <UnifiedIngestionPanel ingestion={metrics.ingestion} />
+        <UnifiedIngestionPanel
+          ingestion={metrics.ingestion}
+          automation={metrics.automation}
+          isProduction={metrics.is_production}
+          onRefresh={fetchData}
+          onNotice={setNotice}
+        />
 
         {/* 2. Active Instagram Source Account Card (with 1-click switcher) */}
         <ActiveSourceCard

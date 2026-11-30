@@ -38,6 +38,8 @@ import { Repository } from '../db/repository';
 import { GlobalPublishingGateService } from '../services/globalPublishingGateService';
 import { GlobalDuplicatePreventionService } from '../services/globalDuplicatePreventionService';
 import { DriveShortsSchedulerService } from '../queue/DriveShortsSchedulerService';
+import { TopicMetadataService } from '../metadata/TopicMetadataService';
+import { resolveGeminiApiKey } from '../services/aiMetadataCoordinator';
 
 export interface UploadResult {
   success: boolean;
@@ -987,6 +989,7 @@ export class InstagramBackfillService {
     googleAccessToken: string;
     targetChannelId: string;
     receiptSigningSecret?: string;
+    geminiApiKey?: string;
   }): BackfillUploadAdapter {
     return async (reel: BackfillReel): Promise<UploadResult> => {
       // 1. Resolve media source
@@ -1015,12 +1018,12 @@ export class InstagramBackfillService {
       // 3. Google Drive Archival
       let driveFileId = reel.drive_file_id;
       let driveFileUrl = reel.drive_file_url;
+      const fileName = `instagram_${reel.shortcode}.mp4`;
       if (!driveFileId) {
         const folderId = await GoogleDriveService.getOrCreateFolder(
           'AutoShorts Backfill',
           params.googleAccessToken
         );
-        const fileName = `instagram_${reel.shortcode}.mp4`;
         const driveRes = await GoogleDriveService.streamVideoToDrive(
           mediaUrl,
           fileName,
@@ -1031,17 +1034,46 @@ export class InstagramBackfillService {
         driveFileUrl = driveRes.webViewLink || `https://drive.google.com/file/d/${driveRes.fileId}/view`;
       }
 
-      // 4. YouTube Shorts Upload (Strictly Private)
+      // 4. Generate & validate original AI YouTube metadata from the Drive video (never fall back to IG caption)
+      const geminiKey = resolveGeminiApiKey(params.geminiApiKey);
+      let aiMeta;
+      try {
+        aiMeta = await TopicMetadataService.resolveDriveVideoMetadata({
+          driveFileId,
+          driveFileName: fileName,
+          driveAccessToken: params.googleAccessToken,
+          geminiApiKey: geminiKey || undefined,
+          originalCaption: reel.caption || undefined,
+        });
+        if (aiMeta.originalityStatus === 'FAILED') {
+          return {
+            success: false,
+            error: `[AI_METADATA_HOLD] Originality validation failed: ${aiMeta.originalityReason || 'Generated metadata too similar to Instagram caption'}`,
+          };
+        }
+      } catch (aiErr: any) {
+        return {
+          success: false,
+          error: `[AI_METADATA_HOLD] ${aiErr?.message || 'Gemini metadata generation failed'}`,
+        };
+      }
+
+      // 5. YouTube Shorts Upload from Google Drive (Strictly Private, validated AI metadata only)
       const privacy = enforceServerSidePrivateVisibility('private');
       const ytUpload = await YouTubeService.streamVideoToYouTube(
-        mediaUrl,
+        GoogleDriveService.getMediaDownloadUrl(driveFileId),
         {
-          caption: reel.caption || undefined,
-          title: `Instagram Reel #${reel.shortcode} #shorts`,
-          description: reel.caption || `Instagram Reel #${reel.shortcode}`,
+          title: aiMeta.title,
+          description: aiMeta.description,
+          tags: aiMeta.tags,
+          categoryId: aiMeta.categoryId || '24',
+          requireValidatedMetadata: true,
           privacyStatus: privacy,
         },
-        params.googleAccessToken
+        params.googleAccessToken,
+        {
+          sourceHeaders: GoogleDriveService.getAuthHeaders(params.googleAccessToken),
+        }
       );
 
       if (!ytUpload.videoId || !isGenuineYouTubeVideoId(ytUpload.videoId)) {

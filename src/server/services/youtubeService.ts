@@ -13,6 +13,8 @@ export interface YouTubeUploadMetadata {
   description?: string;
   privacyStatus?: 'public' | 'unlisted' | 'private';
   tags?: string[];
+  categoryId?: string;
+  requireValidatedMetadata?: boolean;
   sizeBytes: number;
 }
 
@@ -120,23 +122,38 @@ export class YouTubeService {
     metadata: YouTubeUploadMetadata,
     accessToken: string
   ): Promise<{ sessionUri: string; title: string; description: string }> {
+    const strictMetadataRequired =
+      Boolean(metadata.requireValidatedMetadata) ||
+      process.env.PHASE9_STRICT_AI_METADATA === 'true' ||
+      Boolean((globalThis as any).__AUTOSHORTS_WORKER_RUNTIME__);
+
     let title: string;
     let description: string;
 
     if (metadata.title && metadata.description) {
-      title = metadata.title;
-      description = metadata.description;
+      title = metadata.title.trim();
+      description = metadata.description.trim();
+    } else if (strictMetadataRequired) {
+      throw new Error(
+        '[AI_METADATA_REQUIRED] Validated AI-generated title and description are required before YouTube upload. Instagram caption fallback is disabled.'
+      );
     } else {
       const formatted = formatCaptionForYouTube(metadata.caption || '', metadata.username);
       title = metadata.title || formatted.title;
       description = metadata.description || formatted.description;
     }
 
+    if (title.length > 100) {
+      throw new Error(
+        `[AI_METADATA_INVALID] YouTube title exceeds 100 characters (${title.length}).`
+      );
+    }
+
     // Ensure tags NEVER contain creator credit or username
     const rawTags =
       metadata.tags && metadata.tags.length > 0
         ? metadata.tags
-        : ['Shorts', 'Facts', 'Viral'];
+        : ['Shorts', 'Video', 'Highlights'];
     const safeTags = rawTags.filter(
       (t) => !t.startsWith('@') && !t.toLowerCase().includes('credit')
     );
@@ -159,7 +176,7 @@ export class YouTubeService {
         title,
         description,
         tags: safeTags,
-        categoryId: '22', // People & Blogs
+        categoryId: metadata.categoryId || '24',
       },
       status: {
         privacyStatus: enforcedPrivacy,
@@ -253,6 +270,8 @@ export class YouTubeService {
       title?: string;
       description?: string;
       tags?: string[];
+      categoryId?: string;
+      requireValidatedMetadata?: boolean;
       privacyStatus?: 'public' | 'unlisted' | 'private';
     },
     accessToken: string,
@@ -286,6 +305,8 @@ export class YouTubeService {
           caption: metadata.caption,
           username: metadata.username,
           tags: metadata.tags,
+          categoryId: metadata.categoryId,
+          requireValidatedMetadata: metadata.requireValidatedMetadata,
           privacyStatus: metadata.privacyStatus,
           sizeBytes: totalBytes,
         },

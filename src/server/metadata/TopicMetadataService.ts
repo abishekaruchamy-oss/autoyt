@@ -23,7 +23,14 @@ export interface GeneratedYouTubeMetadata {
   summaryText: string;
   hashtags: string[];
   tags: string[];
+  keywords?: string[];
   category: string;
+  categoryId?: string;
+  aiModel?: string;
+  generatedAt?: string;
+  originalityStatus?: 'PENDING' | 'PASSED' | 'FAILED';
+  originalityReason?: string | null;
+  similarityScore?: number;
   confidence: 'high' | 'medium' | 'low';
 }
 
@@ -560,6 +567,8 @@ export class TopicMetadataService {
     driveAccessToken?: string;
     geminiApiKey?: string;
     model?: string;
+    originalCaption?: string | null;
+    forceRegenerate?: boolean;
     fetchFn?: typeof fetch;
   }): Promise<GeneratedYouTubeMetadata> {
     const {
@@ -568,29 +577,46 @@ export class TopicMetadataService {
       driveAccessToken,
       geminiApiKey,
       model,
+      originalCaption,
+      forceRegenerate = false,
       fetchFn,
     } = input;
 
-    // 1. Check D1 for cached metadata
-    const cached = await Repository.getVideoAiMetadata(driveFileId);
-    if (cached && cached.generation_status === 'COMPLETED') {
-      let hashtags: string[] = ['#Shorts'];
-      let tags: string[] = ['shorts'];
-      try {
-        hashtags = JSON.parse(cached.hashtags_json);
-        tags = cached.tags_json ? JSON.parse(cached.tags_json) : ['shorts'];
-      } catch {
-        hashtags = ['#Shorts'];
+    // 1. Check D1 for cached metadata unless regeneration requested
+    if (!forceRegenerate) {
+      const cached = await Repository.getVideoAiMetadata(driveFileId);
+      if (
+        cached &&
+        cached.generation_status === 'COMPLETED' &&
+        cached.originality_status !== 'FAILED'
+      ) {
+        let hashtags: string[] = ['#Shorts'];
+        let tags: string[] = ['shorts'];
+        let keywords: string[] = [];
+        try {
+          hashtags = JSON.parse(cached.hashtags_json);
+          tags = cached.tags_json ? JSON.parse(cached.tags_json) : ['shorts'];
+          keywords = cached.keywords_json ? JSON.parse(cached.keywords_json) : tags;
+        } catch {
+          hashtags = ['#Shorts'];
+        }
+        return {
+          title: cached.title,
+          description: cached.description,
+          summaryText: cached.caption,
+          hashtags,
+          tags,
+          keywords,
+          category: cached.youtube_category || 'Entertainment',
+          categoryId: cached.youtube_category_id || '24',
+          aiModel: cached.ai_model,
+          generatedAt: cached.updated_at || cached.created_at,
+          originalityStatus: (cached.originality_status as 'PASSED' | 'PENDING' | 'FAILED') || 'PASSED',
+          originalityReason: cached.originality_reason ?? null,
+          similarityScore: cached.similarity_score ?? 0,
+          confidence: 'high',
+        };
       }
-      return {
-        title: cached.title,
-        description: cached.description,
-        summaryText: cached.caption,
-        hashtags,
-        tags,
-        category: 'ai_analyzed',
-        confidence: 'high',
-      };
     }
 
     // 2. If Gemini API key and Drive access token provided, run real AI analysis
@@ -602,6 +628,10 @@ export class TopicMetadataService {
           driveAccessToken,
           geminiApiKey,
           model,
+          originalCaption,
+          forceRegenerate,
+          maxTitleLength: 100,
+          enforceOriginality: true,
           fetchFn,
         });
 
@@ -611,12 +641,19 @@ export class TopicMetadataService {
           summaryText: aiMetadata.caption,
           hashtags: aiMetadata.hashtags,
           tags: aiMetadata.tags,
-          category: 'ai_analyzed',
+          keywords: aiMetadata.keywords,
+          category: aiMetadata.category,
+          categoryId: aiMetadata.categoryId,
+          aiModel: aiMetadata.ai_model,
+          generatedAt: aiMetadata.generated_at,
+          originalityStatus: aiMetadata.originality?.passed === false ? 'FAILED' : 'PASSED',
+          originalityReason: aiMetadata.originality?.reasons.join(' ') || null,
+          similarityScore: aiMetadata.originality?.similarityScore ?? 0,
           confidence: 'high',
         };
       } catch (err: any) {
         console.error(`Gemini video analysis failed for ${driveFileId}:`, err.message);
-        throw new Error(`AI Video Analysis failed: ${err.message}`);
+        throw err;
       }
     }
 

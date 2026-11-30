@@ -487,7 +487,25 @@ async function runParentChildBarrierTest(): Promise<void> {
     const creditedB = phaseBResults.filter((r) => r.credited === true);
     assert.strictEqual(creditedB.length, 1, `Strictly 1 isolate can credit quota (got ${JSON.stringify(phaseBResults)})`);
 
+    // Wait for child processes to finish closing SQLite handles cleanly before parent verification
+    await Promise.all(
+      children.map(
+        (c) =>
+          new Promise<void>((res) => {
+            if (c.exitCode !== null || c.signalCode !== null) return res();
+            c.once('exit', () => res());
+            setTimeout(() => {
+              try {
+                c.kill();
+              } catch {}
+              res();
+            }, 3000);
+          })
+      )
+    );
+
     const verifyDb = new DatabaseSync(dbPath);
+    verifyDb.exec('PRAGMA busy_timeout = 5000;');
     const resCount = verifyDb
       .prepare("SELECT COUNT(*) as cnt FROM global_publishing_slot_reservations WHERE ist_date = '2026-11-28'")
       .get() as { cnt: number };
@@ -522,7 +540,11 @@ async function runParentChildBarrierTest(): Promise<void> {
           })
       )
     );
-    fs.rmSync(tmpDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
+    try {
+      fs.rmSync(tmpDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
+    } catch (rmErr: any) {
+      if (rmErr?.code !== 'EPERM' && rmErr?.code !== 'EBUSY') throw rmErr;
+    }
   }
 }
 

@@ -146,6 +146,8 @@ async function runTests(): Promise<void> {
   await seedBaseEnv();
 
   const origFetch = globalThis.fetch;
+  const origGeminiKey = process.env.GEMINI_API_KEY;
+  process.env.GEMINI_API_KEY = 'p81_test_mock_gemini_key';
   let apifyCalls = 0;
 
   try {
@@ -330,6 +332,43 @@ async function runTests(): Promise<void> {
       }
       if (u.includes('drive/v3/files/drv_DgTYxitBh2m')) {
         return new Response(JSON.stringify({ id: 'drv_DgTYxitBh2m', name: 'reel_DgTYxitBh2m_tfilm_source.mp4', size: String(VALID_MP4_HEADER.byteLength), mimeType: 'video/mp4', trashed: false }), { status: 200 });
+      }
+      if (u.includes('generativelanguage.googleapis.com/upload/v1beta/files')) {
+        return new Response(null, { status: 200, headers: { 'X-Goog-Upload-URL': 'https://gemini.upload.mock/p81_e2e' } });
+      }
+      if (u === 'https://gemini.upload.mock/p81_e2e') {
+        return new Response(
+          JSON.stringify({ file: { name: 'files/gem_p81_e2e', uri: 'https://generativelanguage.googleapis.com/v1beta/files/gem_p81_e2e', state: 'ACTIVE' } }),
+          { status: 200 }
+        );
+      }
+      if (u.includes('generativelanguage.googleapis.com/v1beta/files/') && init?.method === 'DELETE') {
+        return new Response(null, { status: 204 });
+      }
+      if (u.includes(':generateContent')) {
+        return new Response(
+          JSON.stringify({
+            candidates: [
+              {
+                content: {
+                  parts: [
+                    {
+                      text: JSON.stringify({
+                        title: 'Dynamic Camera Tracking Shot Inside Neon Tunnel',
+                        caption: 'Smooth continuous lens movement reveals glowing geometric light panels along a dark corridor.',
+                        description: 'Visual motion sequence highlighting neon lighting reflections and steady wide-angle framing.\n\n#Shorts #Cinematography #Lighting #VisualArt',
+                        hashtags: ['#Shorts', '#Cinematography', '#Lighting', '#VisualArt'],
+                        keywords: ['camera tracking', 'neon lighting', 'visual motion', 'wide framing'],
+                        category: 'Film & Animation',
+                      }),
+                    },
+                  ],
+                },
+              },
+            ],
+          }),
+          { status: 200 }
+        );
       }
       if (u.includes('upload/youtube/v3/videos?uploadType=resumable')) {
         return new Response(null, { status: 200, headers: { Location: 'https://upload.youtube.test/dg_yt_put' } });
@@ -563,6 +602,43 @@ async function runTests(): Promise<void> {
       if (u === 'https://upload.drive.test/f1') return new Response(JSON.stringify({ id: 'drv_ytfail', name: 'reel.mp4', webViewLink: 'https://drive.google.com/file/d/drv_ytfail/view' }), { status: 200 });
       if (u.includes('drive/v3/files/drv_ytfail?alt=media')) return new Response(init?.method === 'HEAD' ? null : VALID_MP4_HEADER, { status: 200, headers: { 'content-type': 'video/mp4', 'content-length': String(VALID_MP4_HEADER.byteLength) } });
       if (u.includes('drive/v3/files/drv_ytfail')) return new Response(JSON.stringify({ id: 'drv_ytfail', name: 'reel.mp4', size: String(VALID_MP4_HEADER.byteLength), mimeType: 'video/mp4', trashed: false, webViewLink: 'https://drive.google.com/file/d/drv_ytfail/view' }), { status: 200 });
+      if (u.includes('generativelanguage.googleapis.com/upload/v1beta/files')) {
+        return new Response(null, { status: 200, headers: { 'X-Goog-Upload-URL': 'https://gemini.upload.mock/p81_e2e' } });
+      }
+      if (u === 'https://gemini.upload.mock/p81_e2e') {
+        return new Response(
+          JSON.stringify({ file: { name: 'files/gem_p81_e2e', uri: 'https://generativelanguage.googleapis.com/v1beta/files/gem_p81_e2e', state: 'ACTIVE' } }),
+          { status: 200 }
+        );
+      }
+      if (u.includes('generativelanguage.googleapis.com/v1beta/files/') && init?.method === 'DELETE') {
+        return new Response(null, { status: 204 });
+      }
+      if (u.includes(':generateContent')) {
+        return new Response(
+          JSON.stringify({
+            candidates: [
+              {
+                content: {
+                  parts: [
+                    {
+                      text: JSON.stringify({
+                        title: 'Dynamic Camera Tracking Shot Inside Neon Tunnel',
+                        caption: 'Smooth continuous lens movement reveals glowing geometric light panels along a dark corridor.',
+                        description: 'Visual motion sequence highlighting neon lighting reflections and steady wide-angle framing.\n\n#Shorts #Cinematography #Lighting #VisualArt',
+                        hashtags: ['#Shorts', '#Cinematography', '#Lighting', '#VisualArt'],
+                        keywords: ['camera tracking', 'neon lighting', 'visual motion', 'wide framing'],
+                        category: 'Film & Animation',
+                      }),
+                    },
+                  ],
+                },
+              },
+            ],
+          }),
+          { status: 200 }
+        );
+      }
       if (u.includes('upload/youtube/v3/videos?uploadType=resumable')) {
         if (String(init?.body || '').includes('Ambig')) {
           return new Response(null, { status: 200, headers: { Location: 'https://upload.youtube.test/ambig_put' } });
@@ -680,6 +756,43 @@ async function runTests(): Promise<void> {
       if (u.includes('drive/v3/files/drv_ctrl_1')) {
         return new Response(JSON.stringify({ id: 'drv_ctrl_1', name: 'reel_CtrlTest001_zackdfilms.mp4', size: String(VALID_MP4_HEADER.byteLength), mimeType: 'video/mp4', trashed: false, webViewLink: 'https://drive.google.com/file/d/drv_ctrl_1/view' }), { status: 200 });
       }
+      if (u.includes('generativelanguage.googleapis.com/upload/v1beta/files')) {
+        return new Response(null, { status: 200, headers: { 'X-Goog-Upload-URL': 'https://gemini.upload.mock/p81_ctrl' } });
+      }
+      if (u === 'https://gemini.upload.mock/p81_ctrl') {
+        return new Response(
+          JSON.stringify({ file: { name: 'files/gem_p81_ctrl', uri: 'https://generativelanguage.googleapis.com/v1beta/files/gem_p81_ctrl', state: 'ACTIVE' } }),
+          { status: 200 }
+        );
+      }
+      if (u.includes('generativelanguage.googleapis.com/v1beta/files/') && init?.method === 'DELETE') {
+        return new Response(null, { status: 204 });
+      }
+      if (u.includes(':generateContent')) {
+        return new Response(
+          JSON.stringify({
+            candidates: [
+              {
+                content: {
+                  parts: [
+                    {
+                      text: JSON.stringify({
+                        title: 'Slow Motion Water Droplet Ripple Study in Studio Light',
+                        caption: 'High-speed lens captures concentric water waves expanding across a calm reflective tray.',
+                        description: 'Close-up fluid dynamics study under clean studio illumination.\n\n#Shorts #SlowMotion #FluidDynamics #StudioShot',
+                        hashtags: ['#Shorts', '#SlowMotion', '#FluidDynamics', '#StudioShot'],
+                        keywords: ['water droplet', 'slow motion', 'fluid dynamics', 'studio lighting'],
+                        category: 'Science & Technology',
+                      }),
+                    },
+                  ],
+                },
+              },
+            ],
+          }),
+          { status: 200 }
+        );
+      }
       if (u.includes('upload/youtube/v3/videos?uploadType=resumable')) {
         try {
           const parsedBody = JSON.parse(String(init?.body || '{}'));
@@ -747,6 +860,8 @@ async function runTests(): Promise<void> {
     console.log(`================================================================`);
   } finally {
     globalThis.fetch = origFetch;
+    if (origGeminiKey !== undefined) process.env.GEMINI_API_KEY = origGeminiKey;
+    else delete process.env.GEMINI_API_KEY;
   }
 }
 

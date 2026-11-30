@@ -89,6 +89,7 @@ export async function POST(request: NextRequest) {
 
     const job = await PipelineService.processSubmission(payload, {
       sandbox: Boolean(sandbox),
+      requireAiMetadata: !sandbox,
     });
 
     let fallbackMeta: {

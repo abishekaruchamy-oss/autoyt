@@ -208,7 +208,9 @@ export class DriveShortsPipeline {
       // Check cache first to avoid unnecessary AI API calls on retries
       const existingCached = await Repository.getVideoAiMetadata(queueItem.drive_file_id);
       const cachedMetadataUsed = Boolean(
-        existingCached && existingCached.generation_status === 'COMPLETED'
+        existingCached &&
+          existingCached.generation_status === 'COMPLETED' &&
+          existingCached.originality_status !== 'FAILED'
       );
 
       let metadata: {
@@ -217,6 +219,7 @@ export class DriveShortsPipeline {
         description: string;
         hashtags: string[];
         tags: string[];
+        categoryId?: string;
       };
 
       if (cachedMetadataUsed && existingCached) {
@@ -234,6 +237,7 @@ export class DriveShortsPipeline {
           description: existingCached.description,
           hashtags,
           tags,
+          categoryId: existingCached.youtube_category_id || undefined,
         };
       } else if (mock) {
         // Mock metadata generator for isolated tests
@@ -245,6 +249,7 @@ export class DriveShortsPipeline {
           description: `Watch this full breakdown.\n\n#shorts #autoshorts #viral`,
           hashtags: ['#shorts', '#autoshorts', '#viral'],
           tags: ['shorts', 'autoshorts', 'viral'],
+          categoryId: '24',
         };
 
         // Persist mock metadata to D1
@@ -257,6 +262,9 @@ export class DriveShortsPipeline {
           tags_json: JSON.stringify(metadata.tags),
           ai_model: 'gemini-3.8-flash',
           generation_status: 'COMPLETED',
+          originality_status: 'PASSED',
+          youtube_category: 'Entertainment',
+          youtube_category_id: '24',
           created_at: new Date().toISOString(),
           updated_at: new Date().toISOString(),
         };
@@ -277,6 +285,7 @@ export class DriveShortsPipeline {
           description: resolved.description,
           hashtags: resolved.hashtags,
           tags: resolved.tags || ['shorts'],
+          categoryId: resolved.categoryId,
         };
       }
 
@@ -318,6 +327,8 @@ export class DriveShortsPipeline {
             caption: metadata.caption,
             description: metadata.description,
             tags: metadata.tags,
+            categoryId: metadata.categoryId,
+            requireValidatedMetadata: true,
             privacyStatus,
           },
           youtubeToken!,

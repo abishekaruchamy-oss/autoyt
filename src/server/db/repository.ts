@@ -1190,6 +1190,23 @@ export class Repository {
       youtube_title: r.youtube_title ?? null,
       youtube_description: r.youtube_description ?? null,
       youtube_tags_json: r.youtube_tags_json ?? null,
+      original_caption: r.original_caption ?? null,
+      ai_youtube_title: r.ai_youtube_title ?? null,
+      ai_youtube_description: r.ai_youtube_description ?? null,
+      ai_hashtags_json: r.ai_hashtags_json ?? null,
+      ai_keywords_json: r.ai_keywords_json ?? null,
+      ai_youtube_category: r.ai_youtube_category ?? null,
+      ai_youtube_category_id: r.ai_youtube_category_id ?? null,
+      ai_model: r.ai_model ?? null,
+      ai_generated_at: r.ai_generated_at ?? null,
+      ai_generation_status: r.ai_generation_status ?? null,
+      ai_originality_status: r.ai_originality_status ?? null,
+      ai_originality_reason: r.ai_originality_reason ?? null,
+      ai_similarity_score:
+        r.ai_similarity_score !== undefined && r.ai_similarity_score !== null
+          ? Number(r.ai_similarity_score)
+          : null,
+      publishing_mode: r.publishing_mode ?? null,
       bulk_batch_id: r.bulk_batch_id ?? null,
       bulk_item_id: r.bulk_item_id ?? null,
       created_at: r.created_at,
@@ -1503,48 +1520,120 @@ export class Repository {
       shortcode: job.shortcode,
       rights_confirmed: job.rights_confirmed,
       media_source_type: job.media_source_type || 'PUBLIC_PROBE',
+      original_caption: job.original_caption ?? (job.caption || null),
+      ai_youtube_title: job.ai_youtube_title ?? null,
+      ai_youtube_description: job.ai_youtube_description ?? null,
+      ai_hashtags_json: job.ai_hashtags_json ?? null,
+      ai_keywords_json: job.ai_keywords_json ?? null,
+      ai_youtube_category: job.ai_youtube_category ?? null,
+      ai_youtube_category_id: job.ai_youtube_category_id ?? null,
+      ai_model: job.ai_model ?? null,
+      ai_generated_at: job.ai_generated_at ?? null,
+      ai_generation_status: job.ai_generation_status ?? null,
+      ai_originality_status: job.ai_originality_status ?? null,
+      ai_originality_reason: job.ai_originality_reason ?? null,
+      ai_similarity_score: job.ai_similarity_score ?? null,
+      publishing_mode: job.publishing_mode ?? null,
       created_at: now,
       updated_at: now,
     };
 
     const d1 = getD1Database();
     if (d1) {
-      const res = await d1
-        .prepare(`
-          INSERT OR IGNORE INTO upload_jobs (
-            id, reel_id, profile_id, account_username, caption,
-            thumbnail_url, original_reel_url, shortcode, media_source_type,
-            rights_confirmed, drive_file_id, drive_file_url, youtube_video_id,
-            youtube_video_url, encrypted_youtube_upload_session_uri, status, error_details, retry_count, max_retries,
-            detected_at, completed_at, created_at, updated_at
-          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-        `)
-        .bind(
-          newJob.id,
-          newJob.reel_id,
-          newJob.instagram_account_id || null,
-          newJob.account_username,
-          newJob.caption,
-          newJob.thumbnail_url,
-          newJob.original_reel_url,
-          newJob.shortcode || null,
-          newJob.media_source_type || 'PUBLIC_PROBE',
-          newJob.rights_confirmed ? 1 : 0,
-          newJob.drive_file_id,
-          newJob.drive_file_url,
-          newJob.youtube_video_id,
-          newJob.youtube_video_url,
-          newJob.encrypted_youtube_upload_session_uri || null,
-          newJob.status,
-          newJob.error_details,
-          newJob.retry_count,
-          newJob.max_retries,
-          newJob.detected_at,
-          newJob.completed_at,
-          newJob.created_at,
-          newJob.updated_at
-        )
-        .run();
+      let res: any;
+      try {
+        res = await d1
+          .prepare(`
+            INSERT OR IGNORE INTO upload_jobs (
+              id, reel_id, profile_id, account_username, caption,
+              thumbnail_url, original_reel_url, shortcode, media_source_type,
+              rights_confirmed, drive_file_id, drive_file_url, youtube_video_id,
+              youtube_video_url, encrypted_youtube_upload_session_uri, status, error_details, retry_count, max_retries,
+              original_caption, ai_youtube_title, ai_youtube_description, ai_hashtags_json,
+              ai_keywords_json, ai_youtube_category, ai_youtube_category_id, ai_model,
+              ai_generated_at, ai_generation_status, ai_originality_status, ai_originality_reason,
+              ai_similarity_score, publishing_mode,
+              detected_at, completed_at, created_at, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+          `)
+          .bind(
+            newJob.id,
+            newJob.reel_id,
+            newJob.instagram_account_id || null,
+            newJob.account_username,
+            newJob.caption,
+            newJob.thumbnail_url,
+            newJob.original_reel_url,
+            newJob.shortcode || null,
+            newJob.media_source_type || 'PUBLIC_PROBE',
+            newJob.rights_confirmed ? 1 : 0,
+            newJob.drive_file_id,
+            newJob.drive_file_url,
+            newJob.youtube_video_id,
+            newJob.youtube_video_url,
+            newJob.encrypted_youtube_upload_session_uri || null,
+            newJob.status,
+            newJob.error_details,
+            newJob.retry_count,
+            newJob.max_retries,
+            newJob.original_caption ?? null,
+            newJob.ai_youtube_title ?? null,
+            newJob.ai_youtube_description ?? null,
+            newJob.ai_hashtags_json ?? null,
+            newJob.ai_keywords_json ?? null,
+            newJob.ai_youtube_category ?? null,
+            newJob.ai_youtube_category_id ?? null,
+            newJob.ai_model ?? null,
+            newJob.ai_generated_at ?? null,
+            newJob.ai_generation_status ?? null,
+            newJob.ai_originality_status ?? null,
+            newJob.ai_originality_reason ?? null,
+            newJob.ai_similarity_score ?? null,
+            newJob.publishing_mode ?? null,
+            newJob.detected_at,
+            newJob.completed_at,
+            newJob.created_at,
+            newJob.updated_at
+          )
+          .run();
+      } catch {
+        res = await d1
+          .prepare(`
+            INSERT OR IGNORE INTO upload_jobs (
+              id, reel_id, profile_id, account_username, caption,
+              thumbnail_url, original_reel_url, shortcode, media_source_type,
+              rights_confirmed, drive_file_id, drive_file_url, youtube_video_id,
+              youtube_video_url, encrypted_youtube_upload_session_uri, status, error_details, retry_count, max_retries,
+              detected_at, completed_at, created_at, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+          `)
+          .bind(
+            newJob.id,
+            newJob.reel_id,
+            newJob.instagram_account_id || null,
+            newJob.account_username,
+            newJob.caption,
+            newJob.thumbnail_url,
+            newJob.original_reel_url,
+            newJob.shortcode || null,
+            newJob.media_source_type || 'PUBLIC_PROBE',
+            newJob.rights_confirmed ? 1 : 0,
+            newJob.drive_file_id,
+            newJob.drive_file_url,
+            newJob.youtube_video_id,
+            newJob.youtube_video_url,
+            newJob.encrypted_youtube_upload_session_uri || null,
+            newJob.status,
+            newJob.error_details,
+            newJob.retry_count,
+            newJob.max_retries,
+            newJob.detected_at,
+            newJob.completed_at,
+            newJob.created_at,
+            newJob.updated_at
+          )
+          .run();
+      }
 
       // If an existing record was not inserted due to unique constraint, retrieve and return canonical job
       if ((res.meta.changes || 0) === 0) {
@@ -1598,6 +1687,11 @@ export class Repository {
                 rights_confirmed = ?, resolved_provider = ?, media_duration_seconds = ?,
                 media_size_bytes = ?, youtube_privacy_status = ?, stage_retries_json = ?,
                 youtube_title = ?, youtube_description = ?, youtube_tags_json = ?,
+                original_caption = ?, ai_youtube_title = ?, ai_youtube_description = ?,
+                ai_hashtags_json = ?, ai_keywords_json = ?, ai_youtube_category = ?,
+                ai_youtube_category_id = ?, ai_model = ?, ai_generated_at = ?,
+                ai_generation_status = ?, ai_originality_status = ?, ai_originality_reason = ?,
+                ai_similarity_score = ?, publishing_mode = ?,
                 updated_at = ?
             WHERE id = ?
           `)
@@ -1624,11 +1718,67 @@ export class Repository {
             updated.youtube_title ?? null,
             updated.youtube_description ?? null,
             updated.youtube_tags_json ?? null,
+            updated.original_caption ?? null,
+            updated.ai_youtube_title ?? null,
+            updated.ai_youtube_description ?? null,
+            updated.ai_hashtags_json ?? null,
+            updated.ai_keywords_json ?? null,
+            updated.ai_youtube_category ?? null,
+            updated.ai_youtube_category_id ?? null,
+            updated.ai_model ?? null,
+            updated.ai_generated_at ?? null,
+            updated.ai_generation_status ?? null,
+            updated.ai_originality_status ?? null,
+            updated.ai_originality_reason ?? null,
+            updated.ai_similarity_score ?? null,
+            updated.publishing_mode ?? null,
             now,
             id
           )
           .run();
       } catch {
+        try {
+          await d1
+            .prepare(`
+              UPDATE upload_jobs
+              SET caption = ?, thumbnail_url = ?, status = ?, drive_file_id = ?,
+                  drive_file_url = ?, youtube_video_id = ?, youtube_video_url = ?,
+                  encrypted_youtube_upload_session_uri = ?, error_details = ?, retry_count = ?,
+                  completed_at = ?, account_username = ?, media_source_type = ?,
+                  rights_confirmed = ?, resolved_provider = ?, media_duration_seconds = ?,
+                  media_size_bytes = ?, youtube_privacy_status = ?, stage_retries_json = ?,
+                  youtube_title = ?, youtube_description = ?, youtube_tags_json = ?,
+                  updated_at = ?
+              WHERE id = ?
+            `)
+            .bind(
+              updated.caption,
+              updated.thumbnail_url,
+              updated.status,
+              updated.drive_file_id,
+              updated.drive_file_url,
+              updated.youtube_video_id,
+              updated.youtube_video_url,
+              updated.encrypted_youtube_upload_session_uri || null,
+              updated.error_details,
+              updated.retry_count,
+              updated.completed_at,
+              updated.account_username,
+              updated.media_source_type || 'PUBLIC_PROBE',
+              updated.rights_confirmed ? 1 : 0,
+              updated.resolved_provider ?? null,
+              updated.media_duration_seconds ?? null,
+              updated.media_size_bytes ?? null,
+              updated.youtube_privacy_status ?? null,
+              updated.stage_retries_json ?? null,
+              updated.youtube_title ?? null,
+              updated.youtube_description ?? null,
+              updated.youtube_tags_json ?? null,
+              now,
+              id
+            )
+            .run();
+        } catch {
         try {
           // Fallback for pre-0005 (0004) schemas
           await d1
@@ -1695,6 +1845,7 @@ export class Repository {
               id
             )
             .run();
+        }
         }
       }
 
@@ -6327,35 +6478,84 @@ export class Repository {
     const d1 = getD1Database();
 
     if (d1) {
-      const res = await d1
-        .prepare(`
-          INSERT INTO video_ai_metadata (
-            drive_file_id, title, caption, description, hashtags_json, tags_json,
-            ai_model, generation_status, created_at, updated_at
-          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-          ON CONFLICT(drive_file_id) DO UPDATE SET
-            title = excluded.title,
-            caption = excluded.caption,
-            description = excluded.description,
-            hashtags_json = excluded.hashtags_json,
-            tags_json = excluded.tags_json,
-            ai_model = excluded.ai_model,
-            generation_status = excluded.generation_status,
-            updated_at = excluded.updated_at
-        `)
-        .bind(
-          metadata.drive_file_id,
-          metadata.title,
-          metadata.caption,
-          metadata.description,
-          metadata.hashtags_json,
-          metadata.tags_json ?? null,
-          metadata.ai_model,
-          metadata.generation_status,
-          metadata.created_at || nowIso,
-          nowIso
-        )
-        .run();
+      let res: any;
+      try {
+        res = await d1
+          .prepare(`
+            INSERT INTO video_ai_metadata (
+              drive_file_id, title, caption, description, hashtags_json, tags_json,
+              original_caption, keywords_json, youtube_category, youtube_category_id,
+              ai_model, generation_status, originality_status, originality_reason, similarity_score,
+              created_at, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(drive_file_id) DO UPDATE SET
+              title = excluded.title,
+              caption = excluded.caption,
+              description = excluded.description,
+              hashtags_json = excluded.hashtags_json,
+              tags_json = excluded.tags_json,
+              original_caption = excluded.original_caption,
+              keywords_json = excluded.keywords_json,
+              youtube_category = excluded.youtube_category,
+              youtube_category_id = excluded.youtube_category_id,
+              ai_model = excluded.ai_model,
+              generation_status = excluded.generation_status,
+              originality_status = excluded.originality_status,
+              originality_reason = excluded.originality_reason,
+              similarity_score = excluded.similarity_score,
+              updated_at = excluded.updated_at
+          `)
+          .bind(
+            metadata.drive_file_id,
+            metadata.title,
+            metadata.caption,
+            metadata.description,
+            metadata.hashtags_json,
+            metadata.tags_json ?? null,
+            metadata.original_caption ?? null,
+            metadata.keywords_json ?? null,
+            metadata.youtube_category ?? null,
+            metadata.youtube_category_id ?? null,
+            metadata.ai_model,
+            metadata.generation_status,
+            metadata.originality_status ?? 'PASSED',
+            metadata.originality_reason ?? null,
+            metadata.similarity_score ?? null,
+            metadata.created_at || nowIso,
+            nowIso
+          )
+          .run();
+      } catch {
+        res = await d1
+          .prepare(`
+            INSERT INTO video_ai_metadata (
+              drive_file_id, title, caption, description, hashtags_json, tags_json,
+              ai_model, generation_status, created_at, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(drive_file_id) DO UPDATE SET
+              title = excluded.title,
+              caption = excluded.caption,
+              description = excluded.description,
+              hashtags_json = excluded.hashtags_json,
+              tags_json = excluded.tags_json,
+              ai_model = excluded.ai_model,
+              generation_status = excluded.generation_status,
+              updated_at = excluded.updated_at
+          `)
+          .bind(
+            metadata.drive_file_id,
+            metadata.title,
+            metadata.caption,
+            metadata.description,
+            metadata.hashtags_json,
+            metadata.tags_json ?? null,
+            metadata.ai_model,
+            metadata.generation_status,
+            metadata.created_at || nowIso,
+            nowIso
+          )
+          .run();
+      }
       return (res.meta?.changes ?? 0) > 0;
     } else {
       store.videoAiMetadata.set(metadata.drive_file_id, {
@@ -6384,8 +6584,18 @@ export class Repository {
         description: res.description,
         hashtags_json: res.hashtags_json,
         tags_json: res.tags_json,
+        original_caption: res.original_caption ?? null,
+        keywords_json: res.keywords_json ?? null,
+        youtube_category: res.youtube_category ?? null,
+        youtube_category_id: res.youtube_category_id ?? null,
         ai_model: res.ai_model,
         generation_status: res.generation_status,
+        originality_status: res.originality_status ?? null,
+        originality_reason: res.originality_reason ?? null,
+        similarity_score:
+          res.similarity_score !== undefined && res.similarity_score !== null
+            ? Number(res.similarity_score)
+            : null,
         created_at: res.created_at,
         updated_at: res.updated_at,
       };

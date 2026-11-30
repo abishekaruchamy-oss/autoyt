@@ -15,16 +15,28 @@ import {
   DollarSign,
   ArrowUpRight,
   ExternalLink,
+  Sparkles,
+  Rocket,
+  Clock,
 } from 'lucide-react';
 import {
+  AutomationSettings,
   UnifiedIngestionOverview,
   UnifiedIngestionSourceType,
   UnifiedIngestionJob,
 } from '@/types';
 import { formatRelativeTime } from '@/lib/utils';
+import {
+  MetadataPreviewTarget,
+  MetadataPublishModal,
+} from '@/components/uploads/MetadataPublishModal';
 
 interface UnifiedIngestionPanelProps {
   ingestion?: UnifiedIngestionOverview;
+  automation?: AutomationSettings;
+  isProduction?: boolean;
+  onRefresh?: () => void;
+  onNotice?: (notice: { type: 'success' | 'error' | 'warning'; message: string }) => void;
 }
 
 type SourceFilter = 'ALL' | UnifiedIngestionSourceType;
@@ -66,8 +78,44 @@ function getStageBadgeClass(job: UnifiedIngestionJob): string {
   }
 }
 
-export function UnifiedIngestionPanel({ ingestion }: UnifiedIngestionPanelProps) {
+export function UnifiedIngestionPanel({
+  ingestion,
+  automation,
+  isProduction = false,
+  onRefresh,
+  onNotice,
+}: UnifiedIngestionPanelProps) {
   const [sourceFilter, setSourceFilter] = useState<SourceFilter>('ALL');
+  const [modalState, setModalState] = useState<{
+    target: MetadataPreviewTarget;
+    initialMode: 'preview' | 'confirm_publish';
+  } | null>(null);
+
+  const toPreviewTarget = (job: UnifiedIngestionJob): MetadataPreviewTarget => ({
+    id: job.id,
+    shortcode: job.contentIdentifier,
+    accountUsername: job.sourceIdentifier.replace(/^@/, '') || 'creator',
+    status: job.acquisitionStatus,
+    originalReelUrl: job.canonicalUrl || '',
+    driveFileId: job.driveFileId,
+    driveFileUrl: job.driveFileUrl,
+    youtubeVideoId: job.youtubeVideoId,
+    youtubeVideoUrl: job.youtubeVideoUrl,
+    rightsConfirmed: job.rightsConfirmedExplicit ?? job.rightsConfirmed,
+    originalCaption: job.originalCaption ?? job.titleOrCaption ?? null,
+    aiYoutubeTitle: job.aiYoutubeTitle ?? null,
+    aiYoutubeDescription: job.aiYoutubeDescription ?? null,
+    aiHashtags: job.aiHashtags || [],
+    aiKeywords: job.aiKeywords || [],
+    aiYoutubeCategory: job.aiYoutubeCategory ?? null,
+    aiModel: job.aiModel ?? null,
+    aiGeneratedAt: job.aiGeneratedAt ?? null,
+    aiGenerationStatus: job.aiGenerationStatus ?? null,
+    aiOriginalityStatus: job.aiOriginalityStatus ?? null,
+    aiOriginalityReason: job.aiOriginalityReason ?? null,
+    publishingMode: job.publishingMode ?? null,
+    errorDetails: job.failureReason,
+  });
 
   const filteredJobs = useMemo(() => {
     if (!ingestion?.jobs) return [];
@@ -133,6 +181,46 @@ export function UnifiedIngestionPanel({ ingestion }: UnifiedIngestionPanelProps)
               ${apifyBudget.monthlyRemainingUsd.toFixed(2)} left
             </span>
           </span>
+        </div>
+      </div>
+
+      {/* Publishing Modes Separation Strip */}
+      <div className="grid grid-cols-1 md:grid-cols-2 gap-3 text-xs">
+        <div className="p-3.5 rounded-xl bg-zinc-950/70 border border-zinc-800 space-y-1">
+          <div className="flex items-center justify-between gap-2">
+            <span className="font-bold text-white flex items-center gap-1.5">
+              <Clock className="w-3.5 h-3.5 text-cyan-400" />
+              Automated Publishing
+            </span>
+            <span
+              className={`px-2 py-0.5 rounded-full text-[10px] font-semibold border ${
+                (ingestion.publishingSchedule?.isEnabled ?? automation?.is_enabled)
+                  ? 'bg-emerald-500/10 text-emerald-300 border-emerald-500/20'
+                  : 'bg-amber-500/10 text-amber-300 border-amber-500/20'
+              }`}
+            >
+              {(ingestion.publishingSchedule?.isEnabled ?? automation?.is_enabled)
+                ? `Schedule Active (${(ingestion.publishingSchedule?.slots || ['12:00', '18:30']).join(', ')})`
+                : 'Schedule Paused'}
+            </span>
+          </div>
+          <p className="text-[11px] text-zinc-400">
+            Publishes eligible Drive-backed Reels automatically during configured schedule slots using validated Gemini metadata.
+          </p>
+        </div>
+        <div className="p-3.5 rounded-xl bg-emerald-500/5 border border-emerald-500/20 space-y-1">
+          <div className="flex items-center justify-between gap-2">
+            <span className="font-bold text-emerald-300 flex items-center gap-1.5">
+              <Rocket className="w-3.5 h-3.5 text-emerald-400" />
+              Manual Immediate Publishing (Publish Now)
+            </span>
+            <span className="px-2 py-0.5 rounded-full text-[10px] font-semibold bg-emerald-500/15 text-emerald-200 border border-emerald-500/30">
+              Schedule Independent
+            </span>
+          </div>
+          <p className="text-[11px] text-zinc-400">
+            Select any eligible Reel below or in Upload History to preview AI metadata, confirm visibility, and publish immediately without altering the schedule.
+          </p>
         </div>
       </div>
 
@@ -414,12 +502,32 @@ export function UnifiedIngestionPanel({ ingestion }: UnifiedIngestionPanelProps)
                       {job.rightsConfirmed && (
                         <span className="text-[10px] text-emerald-400 font-medium">✓ Rights</span>
                       )}
+                      {job.aiOriginalityStatus === 'PASSED' && (
+                        <span className="px-1.5 py-0.5 rounded bg-cyan-500/10 border border-cyan-500/20 text-cyan-300 text-[10px] font-semibold">
+                          AI Verified
+                        </span>
+                      )}
+                      {job.aiOriginalityStatus === 'FAILED' && (
+                        <span className="px-1.5 py-0.5 rounded bg-rose-500/10 border border-rose-500/20 text-rose-300 text-[10px] font-semibold">
+                          Metadata Held
+                        </span>
+                      )}
+                      {job.publishingMode && (
+                        <span className="px-1.5 py-0.5 rounded bg-zinc-800 border border-zinc-700 text-zinc-300 text-[10px] font-medium">
+                          {job.publishingMode === 'MANUAL_IMMEDIATE' ? 'Manual Immediate' : 'Scheduled Auto'}
+                        </span>
+                      )}
                       {job.retryCount > 0 && (
                         <span className="text-[10px] text-amber-300 font-mono">
                           Retries: {job.retryCount}/{job.maxRetries}
                         </span>
                       )}
                     </div>
+                    {job.aiYoutubeTitle && (
+                      <p className="text-[11px] text-zinc-200 font-medium truncate">
+                        YouTube: {job.aiYoutubeTitle}
+                      </p>
+                    )}
                     <p className="text-[11px] text-zinc-400 truncate">
                       Fingerprint: <span className="font-mono">{job.duplicateFingerprint}</span> •{' '}
                       {job.acquisitionStatus} • {formatRelativeTime(job.updatedAt || job.submittedAt)}
@@ -429,7 +537,39 @@ export function UnifiedIngestionPanel({ ingestion }: UnifiedIngestionPanelProps)
                     )}
                   </div>
 
-                  <div className="flex items-center gap-2 shrink-0 text-[11px]">
+                  <div className="flex flex-wrap items-center gap-2 shrink-0 text-[11px]">
+                    {job.sourceType !== 'DRIVE_FIFO' && (
+                      <button
+                        type="button"
+                        onClick={() =>
+                          setModalState({
+                            target: toPreviewTarget(job),
+                            initialMode: 'preview',
+                          })
+                        }
+                        className="inline-flex items-center gap-1 px-2 py-1 rounded bg-cyan-500/10 border border-cyan-500/25 text-cyan-300 hover:bg-cyan-500/20 font-medium"
+                      >
+                        <Sparkles className="w-2.5 h-2.5" />
+                        Metadata
+                      </button>
+                    )}
+                    {job.sourceType !== 'DRIVE_FIFO' &&
+                      Boolean(job.driveFileId) &&
+                      !job.youtubeVideoId && (
+                        <button
+                          type="button"
+                          onClick={() =>
+                            setModalState({
+                              target: toPreviewTarget(job),
+                              initialMode: 'confirm_publish',
+                            })
+                          }
+                          className="inline-flex items-center gap-1 px-2 py-1 rounded bg-emerald-600/20 border border-emerald-500/35 text-emerald-300 hover:bg-emerald-600/30 font-semibold"
+                        >
+                          <Rocket className="w-2.5 h-2.5" />
+                          Publish Now
+                        </button>
+                      )}
                     {job.driveFileUrl && (
                       <a
                         href={job.driveFileUrl}
@@ -457,6 +597,19 @@ export function UnifiedIngestionPanel({ ingestion }: UnifiedIngestionPanelProps)
           </div>
         )}
       </div>
+
+      {modalState && (
+        <MetadataPublishModal
+          target={modalState.target}
+          initialMode={modalState.initialMode}
+          isProduction={isProduction}
+          onClose={() => setModalState(null)}
+          onUpdated={(notice) => {
+            if (notice) onNotice?.(notice);
+            onRefresh?.();
+          }}
+        />
+      )}
     </section>
   );
 }

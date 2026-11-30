@@ -94,6 +94,7 @@ export async function POST(
           captionOverride: body.captionOverride,
           visibility: effectiveVisibility,
           controlledOneTimeUpload: Boolean(body.controlledOneTimeUpload),
+          requireAiMetadata: true,
         });
         return NextResponse.json(
           {

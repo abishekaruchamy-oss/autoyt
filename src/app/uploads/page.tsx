@@ -14,15 +14,20 @@ import { History, RefreshCw, CheckCircle2, AlertTriangle, Clock } from 'lucide-r
 export default function UploadsPage() {
   const [jobs, setJobs] = useState<UploadJob[]>([]);
   const [accounts, setAccounts] = useState<InstagramAccount[]>([]);
+  const [isProduction, setIsProduction] = useState(false);
   const [loading, setLoading] = useState(true);
   const [retrying, setRetrying] = useState(false);
   const [loadError, setLoadError] = useState<string | null>(null);
+  const [notice, setNotice] = useState<{
+    type: 'success' | 'error' | 'warning';
+    message: string;
+  } | null>(null);
 
   const fetchData = useCallback(async () => {
     try {
       setRetrying(true);
       const [jobsRes, accRes] = await Promise.all([
-        fetchJsonWithTimeout<{ success: boolean; jobs?: UploadJob[]; error?: string }>(
+        fetchJsonWithTimeout<{ success: boolean; isProduction?: boolean; jobs?: UploadJob[]; error?: string }>(
           '/api/uploads'
         ),
         fetchJsonWithTimeout<{ success: boolean; accounts?: InstagramAccount[]; error?: string }>(
@@ -32,6 +37,7 @@ export default function UploadsPage() {
 
       if (jobsRes.ok && jobsRes.data?.success && jobsRes.data.jobs) {
         setJobs(jobsRes.data.jobs);
+        setIsProduction(Boolean(jobsRes.data.isProduction));
         setLoadError(null);
       } else {
         setLoadError(jobsRes.error || jobsRes.data?.error || 'Failed to load upload history.');
@@ -66,6 +72,13 @@ export default function UploadsPage() {
 
   return (
     <div className="p-4 sm:p-8 space-y-6 max-w-7xl w-full mx-auto">
+      {notice && (
+        <InlineNoticeBanner
+          type={notice.type}
+          message={notice.message}
+          onDismiss={() => setNotice(null)}
+        />
+      )}
       {loadError && (
         <InlineNoticeBanner
           type="warning"
@@ -124,7 +137,9 @@ export default function UploadsPage() {
       <UploadHistoryTable
         jobs={jobs}
         accounts={accounts}
+        isProduction={isProduction}
         onJobRetried={fetchData}
+        onNotice={setNotice}
       />
     </div>
   );

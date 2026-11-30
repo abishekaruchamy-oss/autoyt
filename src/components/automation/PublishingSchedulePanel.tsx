@@ -511,9 +511,9 @@ export function PublishingSchedulePanel() {
         </div>
 
         {/* Submit Button */}
-        <div className="flex items-center justify-between pt-3 border-t border-zinc-800/80">
+        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 pt-3 border-t border-zinc-800/80">
           <span className="text-xs text-zinc-500">
-            Changes persist durably to Cloudflare D1 across worker restarts.
+            Automated Publishing runs at these slots; Manual Immediate Publishing (Publish Now) in Dashboard &amp; Upload History never alters this schedule.
           </span>
           <button
             type="submit"

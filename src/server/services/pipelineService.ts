@@ -43,6 +43,10 @@ import {
   stripCreatorAttribution,
   validateAndSanitizeYouTubeMetadata,
 } from '../metadata/TopicMetadataService';
+import {
+  AiMetadataCoordinator,
+  resolveGeminiApiKey,
+} from './aiMetadataCoordinator';
 import { GlobalDuplicatePreventionService } from './globalDuplicatePreventionService';
 import { GlobalPublishingGateService } from './globalPublishingGateService';
 import { UnifiedIngestionService } from '../ingestion/unifiedIngestion';
@@ -73,6 +77,531 @@ export interface PipelineSyncResult {
 }
 
 export class PipelineService {
+  private static manualPublishInFlightIds = new Set<string>();
+
+  /**
+   * Shared metadata preparation used across Automated Scheduled Publishing and Manual Publish Now.
+   * Never falls back to Instagram captions in live Worker / Phase 9 strict paths.
+   */
+  private static async prepareYouTubePayloadForJob(params: {
+    jobId: string;
+    rawCaption?: string | null;
+    shortcode: string;
+    driveToken?: string;
+    geminiApiKey?: string;
+    requireAiMetadata?: boolean;
+    sandbox?: boolean;
+    mockStream?: boolean;
+    descriptionOverride?: string;
+    fetchFn?: typeof fetch;
+  }): Promise<{
+    title: string;
+    description: string;
+    tags: string[];
+    categoryId: string;
+    strictAiUsed: boolean;
+  }> {
+    const job = await Repository.getUploadJobById(params.jobId);
+    if (!job) {
+      throw new Error(`Upload job ${params.jobId} not found.`);
+    }
+
+    const savedAi = AiMetadataCoordinator.extractSavedValidatedMetadata(job);
+    if (savedAi) {
+      return {
+        title: savedAi.title,
+        description: savedAi.description,
+        tags: savedAi.tags,
+        categoryId: savedAi.categoryId,
+        strictAiUsed: true,
+      };
+    }
+
+    const strictAiRequired =
+      Boolean(params.requireAiMetadata) ||
+      process.env.PHASE9_STRICT_AI_METADATA === 'true' ||
+      Boolean((globalThis as any).__AUTOSHORTS_WORKER_RUNTIME__);
+
+    if (strictAiRequired) {
+      const validated = await AiMetadataCoordinator.ensureValidatedMetadataForJob(params.jobId, {
+        driveToken: params.driveToken,
+        geminiApiKey: params.geminiApiKey,
+        holdJobStatusOnFailure: true,
+        fetchFn: params.fetchFn,
+      });
+      return {
+        title: validated.title,
+        description: validated.description,
+        tags: validated.tags,
+        categoryId: validated.categoryId,
+        strictAiUsed: true,
+      };
+    }
+
+    // Legacy offline/unit test harnesses running without strict AI enforcement
+    if (job.youtube_title && job.youtube_description) {
+      let existingTags: string[] = [];
+      if (job.youtube_tags_json) {
+        try {
+          existingTags = JSON.parse(job.youtube_tags_json);
+        } catch {
+          existingTags = [];
+        }
+      }
+      return {
+        title: job.youtube_title,
+        description: job.youtube_description,
+        tags: existingTags,
+        categoryId: '24',
+        strictAiUsed: false,
+      };
+    }
+
+    const generated = TopicMetadataService.generateMetadata({
+      rawCaption: params.rawCaption,
+      shortcode: params.shortcode,
+      options: params.descriptionOverride ? { descriptionOverride: params.descriptionOverride } : undefined,
+    });
+    return {
+      title: generated.title,
+      description: generated.description,
+      tags: generated.tags,
+      categoryId: '24',
+      strictAiUsed: false,
+    };
+  }
+
+  /**
+   * Manual Immediate Publishing ("Publish Now"):
+   * - Operates independently of automated scheduled publishing (works while schedule is paused or between slots).
+   * - Never enables, disables, or modifies publishing_schedule_settings or automation_settings.
+   * - Never bypasses rights confirmation, Drive archival, AI originality validation, daily/weekly quotas,
+   *   or duplicate/reconciliation locks.
+   * - Guards against simultaneous double-click execution on the same Reel.
+   */
+  static async publishJobNow(
+    jobId: string,
+    options: {
+      confirmed: boolean;
+      visibility?: 'public' | 'unlisted' | 'private';
+      nowMs?: number;
+      geminiApiKey?: string;
+      fetchFn?: typeof fetch;
+    }
+  ): Promise<{
+    success: boolean;
+    mode: 'MANUAL_IMMEDIATE';
+    duplicatePrevented?: boolean;
+    job: UploadJob;
+  }> {
+    if (!options?.confirmed) {
+      throw new Error('Explicit user confirmation is required on the final preview before Publish Now.');
+    }
+
+    if (this.manualPublishInFlightIds.has(jobId)) {
+      throw new Error('CONCURRENT_PUBLISH_LOCKED: Manual immediate publishing is already in progress for this Reel.');
+    }
+
+    this.manualPublishInFlightIds.add(jobId);
+
+    let activeReservationId: string | undefined;
+    let reservationSettled = false;
+
+    const releaseReservationIfNeeded = async () => {
+      if (activeReservationId && !reservationSettled) {
+        reservationSettled = true;
+        await GlobalPublishingGateService.releasePublishReservation(activeReservationId);
+      }
+    };
+
+    try {
+      const job = await Repository.getUploadJobById(jobId);
+      if (!job) {
+        throw new Error(`Upload job ${jobId} not found.`);
+      }
+
+      const shortcode = job.shortcode || job.reel_id.replace(/^reel_/, '');
+      const authorUsername =
+        job.account_username && job.account_username !== 'creator'
+          ? job.account_username
+          : 'creator';
+
+      // 1. Duplicate upload prevention & completed job guard
+      if (job.status === 'COMPLETED' || job.youtube_video_id) {
+        const synced =
+          job.status !== 'COMPLETED' && job.youtube_video_id
+            ? await this.completeReconciledUpload({
+                job,
+                videoId: job.youtube_video_id,
+                videoUrl: job.youtube_video_url || undefined,
+                authorUsername,
+                nowMs: options.nowMs,
+              })
+            : job;
+        return {
+          success: true,
+          mode: 'MANUAL_IMMEDIATE',
+          duplicatePrevented: true,
+          job: synced,
+        };
+      }
+
+      const preDup = await GlobalDuplicatePreventionService.checkGlobalDuplicate(shortcode);
+      if (preDup.isDuplicate && preDup.status === 'DUPLICATE_ALREADY_PUBLISHED' && preDup.youtubeVideoId) {
+        const synced = await this.completeReconciledUpload({
+          job,
+          videoId: preDup.youtubeVideoId,
+          videoUrl: preDup.youtubeVideoUrl || undefined,
+          authorUsername,
+          reasonNote: `Publish Now intercepted duplicate: Reel #${shortcode} already published (${preDup.youtubeVideoId}).`,
+          nowMs: options.nowMs,
+        });
+        return {
+          success: true,
+          mode: 'MANUAL_IMMEDIATE',
+          duplicatePrevented: true,
+          job: synced,
+        };
+      }
+
+      if (preDup.isDuplicate && preDup.status === 'EXISTING_JOB_IN_PROGRESS') {
+        throw new Error(preDup.message || `Reel #${shortcode} is already actively uploading.`);
+      }
+
+      if (
+        preDup.isDuplicate &&
+        preDup.status === 'RECONCILIATION_REQUIRED' &&
+        job.status !== 'AMBIGUOUS_UPLOAD'
+      ) {
+        throw new Error(preDup.message || `Reel #${shortcode} is locked pending YouTube reconciliation.`);
+      }
+
+      // 2. Rights confirmation check (never silently bypassed)
+      const standingRightsActive = await Repository.hasActiveRightsDeclaration();
+      if (!job.rights_confirmed && !standingRightsActive) {
+        throw new Error('Compliance block: Publishing rights must be confirmed before Publish Now.');
+      }
+
+      // 3. Google Drive archive presence check
+      if (!job.drive_file_id) {
+        throw new Error(
+          `Reel #${shortcode} must be archived in Google Drive before Publish Now. Run Recover first.`
+        );
+      }
+
+      // 4. AI-generated metadata & originality validation check (must be valid BEFORE confirming upload)
+      const validatedMeta = AiMetadataCoordinator.extractSavedValidatedMetadata(job);
+      if (!validatedMeta) {
+        throw new Error(
+          `[AI_METADATA_REQUIRED] Reel #${shortcode} requires validated original AI metadata before Publish Now. Generate or regenerate metadata and confirm originality first.`
+        );
+      }
+
+      // 5. OAuth tokens check & live Google Drive file verification
+      const [driveToken, youtubeToken, automation] = await Promise.all([
+        getValidDriveAccessToken(),
+        getValidYouTubeAccessToken(),
+        Repository.getAutomationSettings(),
+      ]);
+
+      const driveMeta = await GoogleDriveService.getFileMetadata(
+        job.drive_file_id,
+        driveToken,
+        options.fetchFn
+      );
+      if (driveMeta.trashed || driveMeta.sizeBytes <= 0) {
+        throw new Error(
+          `Google Drive video ${job.drive_file_id} is unavailable or empty (size=${driveMeta.sizeBytes}, trashed=${driveMeta.trashed}).`
+        );
+      }
+
+      // 6. Enforce staging private visibility lock without altering global schedule config
+      const isStagingEnv =
+        process.env.ENVIRONMENT === 'staging' ||
+        process.env.PASSIVE_STAGING_MODE === 'true';
+      const targetVisibility: 'public' | 'unlisted' | 'private' = isStagingEnv
+        ? 'private'
+        : options.visibility || automation.default_visibility || 'private';
+
+      // 7. Reserve quota slot in global gate with controlledPauseOverride (bypasses paused schedule & slot clock, still enforces daily/weekly cap & duplicate reel reservation)
+      const gate = await GlobalPublishingGateService.evaluateAndReservePublishGate({
+        nowMs: options.nowMs,
+        source: 'MANUAL_IMMEDIATE',
+        shortcode,
+        reelId: job.reel_id,
+        driveFileId: job.drive_file_id,
+        controlledPauseOverride: true,
+      });
+
+      if (!gate.allowed) {
+        throw new Error(gate.reason);
+      }
+      activeReservationId = gate.reservationId;
+
+      // 8. Acquire atomic registry lock before uploading
+      const claim = await GlobalDuplicatePreventionService.claimOrRegisterReelAtomic({
+        inputUrl: job.original_reel_url,
+        source: 'MANUAL_SUBMISSION',
+        jobId: job.id,
+        driveFileId: job.drive_file_id,
+      });
+
+      if (!claim.claimed) {
+        await releaseReservationIfNeeded();
+        if (claim.status === 'DUPLICATE_ALREADY_PUBLISHED' && claim.youtubeVideoId) {
+          const synced = await this.completeReconciledUpload({
+            job,
+            videoId: claim.youtubeVideoId,
+            videoUrl: claim.youtubeVideoUrl || undefined,
+            authorUsername,
+            nowMs: options.nowMs,
+          });
+          return {
+            success: true,
+            mode: 'MANUAL_IMMEDIATE',
+            duplicatePrevented: true,
+            job: synced,
+          };
+        }
+        throw new Error(claim.error || `Publish Now blocked by registry lock (${claim.status}).`);
+      }
+
+      let currentSessionUri: string | undefined;
+      if (job.encrypted_youtube_upload_session_uri) {
+        try {
+          currentSessionUri = decryptToken(job.encrypted_youtube_upload_session_uri);
+        } catch {
+          currentSessionUri = undefined;
+        }
+      }
+
+      if (job.status === 'AMBIGUOUS_UPLOAD' && !currentSessionUri) {
+        const minPublishedAtMs = Date.parse(job.created_at || '') || undefined;
+        const recon = await YouTubeService.reconcilePublishedVideoOnChannel(youtubeToken, {
+          expectedTitle: validatedMeta.title,
+          expectedDescription: validatedMeta.description,
+          shortcode,
+          minPublishedAtMs,
+        });
+        if (recon.status === 'FOUND_PUBLISHED' && recon.videoId) {
+          await GlobalPublishingGateService.confirmPublishReservation(activeReservationId, {
+            youtubeVideoId: recon.videoId,
+            shortcode,
+            reelId: job.reel_id,
+            driveFileId: job.drive_file_id,
+            confirmedAtMs: options.nowMs,
+          });
+          reservationSettled = true;
+          const synced = await this.completeReconciledUpload({
+            job,
+            videoId: recon.videoId,
+            videoUrl: recon.videoUrl,
+            privacyStatus: recon.privacyStatus,
+            authorUsername,
+            reasonNote: `Manual Publish Now reconciled existing channel upload (${recon.videoId}) without duplicate.`,
+            nowMs: options.nowMs,
+          });
+          return {
+            success: true,
+            mode: 'MANUAL_IMMEDIATE',
+            duplicatePrevented: true,
+            job: synced,
+          };
+        }
+      }
+
+      await Repository.updateUploadJob(job.id, {
+        status: 'UPLOADING_TO_YOUTUBE',
+        publishing_mode: 'MANUAL_IMMEDIATE',
+        youtube_title: validatedMeta.title,
+        youtube_description: validatedMeta.description,
+        youtube_tags_json: JSON.stringify(validatedMeta.tags),
+        error_details: null,
+      });
+
+      await Repository.logActivity(
+        'MANUAL_PUBLISH_TRIGGERED',
+        `Manual immediate Publish Now started for Reel #${shortcode} (${targetVisibility}, "${validatedMeta.title}") while automated scheduler remained independent`,
+        authorUsername,
+        {
+          jobId: job.id,
+          shortcode,
+          driveFileId: job.drive_file_id,
+          visibility: targetVisibility,
+          aiModel: validatedMeta.aiModel,
+          mode: 'MANUAL_IMMEDIATE',
+        }
+      );
+
+      try {
+        const driveStreamUrl = GoogleDriveService.getMediaDownloadUrl(job.drive_file_id);
+        const driveHeaders = GoogleDriveService.getAuthHeaders(driveToken);
+
+        const ytResult = await YouTubeService.streamVideoToYouTube(
+          driveStreamUrl,
+          {
+            title: validatedMeta.title,
+            description: validatedMeta.description,
+            tags: validatedMeta.tags,
+            categoryId: validatedMeta.categoryId,
+            requireValidatedMetadata: true,
+            username: authorUsername,
+            privacyStatus: targetVisibility,
+          },
+          youtubeToken,
+          {
+            sourceHeaders: driveHeaders,
+            sessionUri: currentSessionUri,
+            onSessionInitiated: async (newSessionUri) => {
+              currentSessionUri = newSessionUri;
+              const enc = newSessionUri ? encryptToken(newSessionUri) : null;
+              await Repository.updateUploadJob(job.id, {
+                encrypted_youtube_upload_session_uri: enc,
+              });
+            },
+          }
+        );
+
+        await Repository.updateUploadJob(job.id, { status: 'VERIFYING_YOUTUBE_PUBLICATION' });
+        let verifiedPrivacy = targetVisibility;
+        try {
+          const ytDetails = await YouTubeService.getVideoDetails(ytResult.videoId, youtubeToken);
+          if (ytDetails.privacyStatus) {
+            verifiedPrivacy = ytDetails.privacyStatus as typeof targetVisibility;
+            if (isStagingEnv && ytDetails.privacyStatus !== 'private') {
+              throw new Error(
+                `[SECURITY_VIOLATION] Staging Publish Now video ${ytResult.videoId} had privacyStatus "${ytDetails.privacyStatus}" instead of "private".`
+              );
+            }
+          }
+        } catch (verifyErr) {
+          if (verifyErr instanceof Error && verifyErr.message.includes('[SECURITY_VIOLATION]')) {
+            throw verifyErr;
+          }
+        }
+
+        const finalSession = ytResult.sessionUri || currentSessionUri;
+        const completedJob = await Repository.updateUploadJob(job.id, {
+          status: 'COMPLETED',
+          publishing_mode: 'MANUAL_IMMEDIATE',
+          youtube_video_id: ytResult.videoId,
+          youtube_video_url: ytResult.videoUrl,
+          youtube_privacy_status: verifiedPrivacy,
+          encrypted_youtube_upload_session_uri: finalSession ? encryptToken(finalSession) : null,
+          completed_at: new Date(options.nowMs ?? Date.now()).toISOString(),
+          error_details: null,
+        });
+
+        await Repository.recordReel(job.reel_id, job.instagram_account_id, job.original_reel_url);
+        ReelDeduplicationStore.recordReel(job.reel_id);
+
+        await GlobalDuplicatePreventionService.recordSuccessfulPublication({
+          shortcode,
+          youtubeVideoId: ytResult.videoId,
+          youtubeVideoUrl: ytResult.videoUrl,
+          driveFileId: job.drive_file_id,
+          jobId: job.id,
+        }).catch(() => null);
+
+        await Repository.updateMasterReelStatus(shortcode, {
+          acquisition_status: 'ARCHIVED',
+          publishing_status: 'PUBLISHED',
+          publishing_mode: 'MANUAL_IMMEDIATE',
+          youtube_video_id: ytResult.videoId,
+          youtube_video_url: ytResult.videoUrl,
+          youtube_privacy_status: verifiedPrivacy,
+          published_at: new Date(options.nowMs ?? Date.now()).toISOString(),
+        }).catch(() => false);
+
+        await GlobalPublishingGateService.recordConfirmedGlobalPublish({
+          nowMs: options.nowMs,
+          youtubeVideoId: ytResult.videoId,
+          shortcode,
+          reelId: job.reel_id,
+          driveFileId: job.drive_file_id,
+          jobId: job.id,
+          reservationId: activeReservationId,
+        });
+        await GlobalPublishingGateService.confirmPublishReservation(activeReservationId, {
+          youtubeVideoId: ytResult.videoId,
+          shortcode,
+          reelId: job.reel_id,
+          driveFileId: job.drive_file_id,
+          confirmedAtMs: options.nowMs,
+        });
+        reservationSettled = true;
+
+        await Repository.logActivity(
+          'YOUTUBE_UPLOAD',
+          `Published YouTube Short via Manual Publish Now (${verifiedPrivacy}): "${ytResult.title}"`,
+          authorUsername,
+          {
+            jobId: job.id,
+            shortcode,
+            videoId: ytResult.videoId,
+            videoUrl: ytResult.videoUrl,
+            visibility: verifiedPrivacy,
+            mode: 'MANUAL_IMMEDIATE',
+          }
+        );
+
+        return {
+          success: true,
+          mode: 'MANUAL_IMMEDIATE',
+          job: completedJob || job,
+        };
+      } catch (uploadErr: any) {
+        const errMsg = uploadErr?.message || String(uploadErr);
+        const sessionUri = uploadErr?.sessionUri || currentSessionUri;
+        const newStatus = sessionUri ? 'AMBIGUOUS_UPLOAD' : 'FAILED';
+        const enc = sessionUri ? encryptToken(sessionUri) : null;
+
+        await Repository.updateUploadJob(job.id, {
+          status: newStatus,
+          publishing_mode: 'MANUAL_IMMEDIATE',
+          encrypted_youtube_upload_session_uri: enc,
+          error_details: errMsg,
+        });
+
+        if (newStatus === 'AMBIGUOUS_UPLOAD') {
+          await GlobalDuplicatePreventionService.markReconciliationRequired(
+            shortcode,
+            errMsg,
+            job.id,
+            job.drive_file_id
+          ).catch(() => null);
+          await GlobalPublishingGateService.markPublishReservationAmbiguous(activeReservationId, {
+            reason: errMsg,
+            shortcode,
+            reelId: job.reel_id,
+            driveFileId: job.drive_file_id,
+            nowMs: options.nowMs,
+          });
+          reservationSettled = true;
+        } else {
+          await releaseReservationIfNeeded();
+          await Repository.upsertUploadRegistry({
+            shortcode,
+            reel_id: job.reel_id,
+            publishing_status: 'FAILED',
+            job_id: job.id,
+          }).catch(() => null);
+        }
+
+        await Repository.logActivity(
+          'UPLOAD_FAILED',
+          `Manual Publish Now failed (${newStatus}) for Reel #${shortcode}: ${errMsg}`,
+          authorUsername,
+          { jobId: job.id, shortcode, error: errMsg, mode: 'MANUAL_IMMEDIATE' }
+        );
+
+        throw uploadErr;
+      }
+    } finally {
+      this.manualPublishInFlightIds.delete(jobId);
+      await releaseReservationIfNeeded();
+    }
+  }
   /**
    * Main automation sync orchestrator:
    * 1. Acquires concurrency lock
@@ -466,17 +995,22 @@ export class PipelineService {
       );
 
       // Step 2: YouTube Shorts Streaming Publication via authenticated Drive backup
-      await Repository.updateUploadJob(jobId, { status: 'PREPARING_YOUTUBE_METADATA' });
-      const generatedMeta = TopicMetadataService.generateMetadata({
+      await Repository.updateUploadJob(jobId, {
+        status: 'PREPARING_YOUTUBE_METADATA',
+        original_caption: reel.caption || null,
+      });
+      const preparedMeta = await this.prepareYouTubePayloadForJob({
+        jobId,
         rawCaption: reel.caption,
         shortcode: reel.reel_id,
+        driveToken,
+        sandbox,
       });
       await Repository.updateUploadJob(jobId, {
-        youtube_title: generatedMeta.title,
-        youtube_description: generatedMeta.description,
-        youtube_tags_json: JSON.stringify(generatedMeta.tags),
+        youtube_title: preparedMeta.title,
+        youtube_description: preparedMeta.description,
+        youtube_tags_json: JSON.stringify(preparedMeta.tags),
         status: 'UPLOADING_TO_YOUTUBE',
-        caption: generatedMeta.title,
       });
 
       const driveStreamUrl = GoogleDriveService.getMediaDownloadUrl(driveResult.fileId);
@@ -491,10 +1025,11 @@ export class PipelineService {
         const ytResult = await YouTubeService.streamVideoToYouTube(
           driveStreamUrl,
           {
-            title: generatedMeta.title,
-            description: generatedMeta.description,
-            tags: generatedMeta.tags,
-            caption: generatedMeta.title,
+            title: preparedMeta.title,
+            description: preparedMeta.description,
+            tags: preparedMeta.tags,
+            categoryId: preparedMeta.categoryId,
+            requireValidatedMetadata: preparedMeta.strictAiUsed,
             username,
             privacyStatus: effectiveVisibility,
           },
@@ -515,6 +1050,7 @@ export class PipelineService {
           youtube_video_id: ytResult.videoId,
           youtube_video_url: ytResult.videoUrl,
           youtube_privacy_status: effectiveVisibility,
+          publishing_mode: 'SCHEDULED',
           encrypted_youtube_upload_session_uri: ytResult.sessionUri ? encryptToken(ytResult.sessionUri) : null,
           completed_at: new Date(nowMs ?? Date.now()).toISOString(),
           error_details: null,
@@ -698,6 +1234,8 @@ export class PipelineService {
       visibility?: 'public' | 'unlisted' | 'private';
       nowMs?: number;
       controlledOneTimeUpload?: boolean;
+      requireAiMetadata?: boolean;
+      geminiApiKey?: string;
     }
   ): Promise<UploadJob> {
     const job = await Repository.getUploadJobById(jobId);
@@ -1229,46 +1767,28 @@ export class PipelineService {
       // 3. Prepare YouTube metadata & upload using authenticated Drive stream + session tracking
       await Repository.updateUploadJob(jobId, { status: 'PREPARING_YOUTUBE_METADATA' });
 
-      // Reuse persisted metadata if available for idempotency and retry consistency
-      let targetTitle = job.youtube_title;
-      let targetDescription = job.youtube_description;
-      let targetTags: string[] = [];
-      if (job.youtube_tags_json) {
-        try {
-          targetTags = JSON.parse(job.youtube_tags_json);
-        } catch {
-          targetTags = [];
-        }
-      }
-
-      if (!targetTitle || !targetDescription) {
-        const generated = TopicMetadataService.generateMetadata({
-          rawCaption: options?.captionOverride || resolvedCaption,
-          shortcode: fileShortcode,
-          options: {
-            descriptionOverride: options?.captionOverride,
-          },
-        });
-        targetTitle = generated.title;
-        targetDescription = generated.description;
-        targetTags = generated.tags;
-
-        await Repository.updateUploadJob(jobId, {
-          youtube_title: targetTitle,
-          youtube_description: targetDescription,
-          youtube_tags_json: JSON.stringify(targetTags),
-        });
-      }
+      const freshJob = (await Repository.getUploadJobById(jobId)) || job;
+      const preparedMeta = await this.prepareYouTubePayloadForJob({
+        jobId,
+        rawCaption: options?.captionOverride || resolvedCaption,
+        shortcode: fileShortcode,
+        driveToken,
+        geminiApiKey: options?.geminiApiKey,
+        requireAiMetadata: options?.requireAiMetadata,
+        descriptionOverride: options?.captionOverride,
+      });
 
       const validatedMeta = validateAndSanitizeYouTubeMetadata({
-        title: targetTitle,
-        description: targetDescription,
-        tags: targetTags,
+        title: preparedMeta.title,
+        description: preparedMeta.description,
+        tags: preparedMeta.tags,
       });
 
       await Repository.updateUploadJob(jobId, {
+        youtube_title: validatedMeta.title,
+        youtube_description: validatedMeta.description,
+        youtube_tags_json: JSON.stringify(validatedMeta.tags),
         status: 'UPLOADING_TO_YOUTUBE',
-        caption: validatedMeta.title,
         account_username: resolvedUsername,
       });
 
@@ -1278,7 +1798,8 @@ export class PipelineService {
           title: validatedMeta.title,
           description: validatedMeta.description,
           tags: validatedMeta.tags,
-          caption: validatedMeta.title,
+          categoryId: preparedMeta.categoryId,
+          requireValidatedMetadata: preparedMeta.strictAiUsed,
           username: resolvedUsername,
           privacyStatus: targetVisibility,
         },
@@ -1323,6 +1844,7 @@ export class PipelineService {
         youtube_video_id: ytResult.videoId,
         youtube_video_url: ytResult.videoUrl,
         youtube_privacy_status: verifiedPrivacy,
+        publishing_mode: options?.controlledOneTimeUpload ? 'MANUAL_IMMEDIATE' : (freshJob.publishing_mode || 'SCHEDULED'),
         encrypted_youtube_upload_session_uri: finalSession ? encryptToken(finalSession) : null,
         completed_at: new Date(options?.nowMs ?? Date.now()).toISOString(),
         error_details: null,
@@ -1458,6 +1980,8 @@ export class PipelineService {
       mockStream?: boolean;
       nowMs?: number;
       existingReservationId?: string;
+      requireAiMetadata?: boolean;
+      geminiApiKey?: string;
       queueContext?: { itemId: string; leaseToken: string };
     }
   ): Promise<UploadJob> {
@@ -2011,27 +2535,32 @@ export class PipelineService {
         );
 
         // Step B: Prepare YouTube Metadata & Upload directly from verified Google Drive archive
-        await Repository.updateUploadJob(job.id, { status: 'PREPARING_YOUTUBE_METADATA' });
-
-        // Generate clean, topic-specific YouTube metadata (zero creator credit)
-        const generatedMeta = TopicMetadataService.generateMetadata({
-          rawCaption: cleanCaption,
-          shortcode,
-          options: {
-            descriptionOverride: payload.captionOverride,
-          },
+        await Repository.updateUploadJob(job.id, {
+          status: 'PREPARING_YOUTUBE_METADATA',
+          original_caption: cleanCaption,
         });
 
-        const tagsJson = JSON.stringify(generatedMeta.tags);
+        const preparedMeta = await this.prepareYouTubePayloadForJob({
+          jobId: job.id,
+          rawCaption: cleanCaption,
+          shortcode,
+          driveToken,
+          geminiApiKey: options?.geminiApiKey,
+          requireAiMetadata: options?.requireAiMetadata,
+          sandbox: options?.sandbox,
+          mockStream: options?.mockStream,
+          descriptionOverride: payload.captionOverride,
+        });
+
+        const tagsJson = JSON.stringify(preparedMeta.tags);
         await Repository.updateUploadJob(job.id, {
-          youtube_title: generatedMeta.title,
-          youtube_description: generatedMeta.description,
+          youtube_title: preparedMeta.title,
+          youtube_description: preparedMeta.description,
           youtube_tags_json: tagsJson,
         });
 
         await Repository.updateUploadJob(job.id, {
           status: 'UPLOADING_TO_YOUTUBE',
-          caption: generatedMeta.title,
           account_username: resolvedUsername,
         });
 
@@ -2041,10 +2570,11 @@ export class PipelineService {
         const ytResult = await YouTubeService.streamVideoToYouTube(
           ytStreamUrl,
           {
-            title: generatedMeta.title,
-            description: generatedMeta.description,
-            tags: generatedMeta.tags,
-            caption: generatedMeta.title,
+            title: preparedMeta.title,
+            description: preparedMeta.description,
+            tags: preparedMeta.tags,
+            categoryId: preparedMeta.categoryId,
+            requireValidatedMetadata: preparedMeta.strictAiUsed,
             username: resolvedUsername,
             privacyStatus: visibility,
           },
@@ -2089,6 +2619,7 @@ export class PipelineService {
           youtube_video_id: ytResult.videoId,
           youtube_video_url: ytResult.videoUrl,
           youtube_privacy_status: verifiedPrivacy,
+          publishing_mode: 'SCHEDULED',
           encrypted_youtube_upload_session_uri: ytResult.sessionUri ? encryptToken(ytResult.sessionUri) : null,
           completed_at: new Date(options?.nowMs ?? Date.now()).toISOString(),
           error_details: null,
@@ -2409,17 +2940,25 @@ export class PipelineService {
           GoogleDriveService.getMediaDownloadUrl(job.drive_file_id),
           GoogleDriveService.getAuthHeaders(driveToken)
         );
-        if (!meta.trashed && meta.sizeBytes > 0 && (!tracks.hasMoov || (tracks.hasVideoTrack && tracks.hasAudioTrack))) {
+          if (!meta.trashed && meta.sizeBytes > 0 && (!tracks.hasMoov || (tracks.hasVideoTrack && tracks.hasAudioTrack))) {
           const archived = await Repository.updateUploadJob(jobId, {
             status: 'STORED_IN_DRIVE',
             media_size_bytes: meta.sizeBytes,
             error_details: null,
           });
+          if (resolveGeminiApiKey() && archived && !AiMetadataCoordinator.extractSavedValidatedMetadata(archived)) {
+            await AiMetadataCoordinator.ensureValidatedMetadataForJob(jobId, {
+              driveToken,
+              holdJobStatusOnFailure: true,
+              fetchFn: options?.fetchFn,
+            }).catch(() => null);
+          }
+          const finalExisting = (await Repository.getUploadJobById(jobId)) || archived || job;
           return {
             jobId,
             shortcode,
             outcome: 'RECOVERED_TO_DRIVE',
-            updatedStatus: archived?.status || 'STORED_IN_DRIVE',
+            updatedStatus: finalExisting.status || 'STORED_IN_DRIVE',
             failureStage: null,
             rightsConfirmed: true,
             driveArchiveExists: true,
@@ -2428,7 +2967,7 @@ export class PipelineService {
             apifyConfigured,
             audioVideoVerified: Boolean(tracks.hasAudioTrack),
             message: `Existing Google Drive archive ${job.drive_file_id} passed audio+video verification; job ready in STORED_IN_DRIVE.`,
-            job: archived || job,
+            job: finalExisting,
           };
         }
         if (tracks.hasMoov && (!tracks.hasVideoTrack || !tracks.hasAudioTrack)) {
@@ -2513,6 +3052,14 @@ export class PipelineService {
         resolvedCaption: cleanCaptionText(resolution.caption || job.caption, shortcode),
         usedProvider: options?.directVideoUrl ? 'USER_DIRECT_STREAM' : resolution.provider,
       });
+
+      if (resolveGeminiApiKey()) {
+        await AiMetadataCoordinator.ensureValidatedMetadataForJob(jobId, {
+          driveToken,
+          holdJobStatusOnFailure: true,
+          fetchFn: options?.fetchFn,
+        }).catch(() => null);
+      }
 
       const refreshedJob = (await Repository.getUploadJobById(jobId)) || job;
       await Repository.logActivity(

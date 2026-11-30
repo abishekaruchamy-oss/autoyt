@@ -8,6 +8,7 @@ export type PublishingSource =
   | 'OLD_VIDEOS'
   | 'BACKFILL'
   | 'MANUAL_SUBMISSION'
+  | 'MANUAL_IMMEDIATE'
   | 'RETRY'
   | 'BULK_QUEUE'
   | 'SEQUENTIAL_BATCH'

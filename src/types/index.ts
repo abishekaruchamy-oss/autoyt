@@ -160,6 +160,20 @@ export interface UploadJob {
   youtube_title?: string | null;
   youtube_description?: string | null;
   youtube_tags_json?: string | null;
+  original_caption?: string | null;
+  ai_youtube_title?: string | null;
+  ai_youtube_description?: string | null;
+  ai_hashtags_json?: string | null;
+  ai_keywords_json?: string | null;
+  ai_youtube_category?: string | null;
+  ai_youtube_category_id?: string | null;
+  ai_model?: string | null;
+  ai_generated_at?: string | null;
+  ai_generation_status?: 'PENDING' | 'COMPLETED' | 'VALIDATION_FAILED' | 'FAILED' | null;
+  ai_originality_status?: 'PENDING' | 'PASSED' | 'FAILED' | null;
+  ai_originality_reason?: string | null;
+  ai_similarity_score?: number | null;
+  publishing_mode?: 'SCHEDULED' | 'MANUAL_IMMEDIATE' | null;
   bulk_batch_id?: string | null;
   bulk_item_id?: string | null;
   created_at: string;
@@ -187,7 +201,10 @@ export type ActivityEventType =
   | 'OAUTH_RENEWAL_WARNING'
   | 'OAUTH_MONITOR_CHECK'
   | 'OAUTH_MONITOR_FAILED'
-  | 'JOB_DIAGNOSED';
+  | 'JOB_DIAGNOSED'
+  | 'AI_METADATA_GENERATED'
+  | 'AI_METADATA_HELD'
+  | 'MANUAL_PUBLISH_TRIGGERED';
 
 export interface ActivityLog {
   id: string;
@@ -671,8 +688,15 @@ export interface VideoAiMetadata {
   description: string;
   hashtags_json: string;
   tags_json?: string | null;
+  original_caption?: string | null;
+  keywords_json?: string | null;
+  youtube_category?: string | null;
+  youtube_category_id?: string | null;
   ai_model: string;
-  generation_status: 'PENDING' | 'COMPLETED' | 'FAILED';
+  generation_status: 'PENDING' | 'COMPLETED' | 'VALIDATION_FAILED' | 'FAILED';
+  originality_status?: 'PENDING' | 'PASSED' | 'FAILED' | null;
+  originality_reason?: string | null;
+  similarity_score?: number | null;
   created_at: string;
   updated_at: string;
 }
@@ -822,6 +846,16 @@ export interface MasterReel {
   last_error?: string | null;
   archived_at?: string | null;
   published_at?: string | null;
+  ai_youtube_title?: string | null;
+  ai_youtube_description?: string | null;
+  ai_hashtags_json?: string | null;
+  ai_keywords_json?: string | null;
+  ai_youtube_category?: string | null;
+  ai_model?: string | null;
+  ai_generated_at?: string | null;
+  ai_generation_status?: string | null;
+  ai_originality_status?: string | null;
+  publishing_mode?: 'SCHEDULED' | 'MANUAL_IMMEDIATE' | null;
   created_at: string;
   updated_at: string;
 }
@@ -1021,6 +1055,19 @@ export interface UnifiedIngestionJob {
   youtubeVideoUrl?: string | null;
   canonicalUrl?: string | null;
   titleOrCaption?: string | null;
+  originalCaption?: string | null;
+  aiYoutubeTitle?: string | null;
+  aiYoutubeDescription?: string | null;
+  aiHashtags?: string[];
+  aiKeywords?: string[];
+  aiYoutubeCategory?: string | null;
+  aiModel?: string | null;
+  aiGeneratedAt?: string | null;
+  aiGenerationStatus?: string | null;
+  aiOriginalityStatus?: string | null;
+  aiOriginalityReason?: string | null;
+  publishingMode?: 'SCHEDULED' | 'MANUAL_IMMEDIATE' | null;
+  rightsConfirmedExplicit?: boolean;
 }
 
 export interface UnifiedIngestionDuplicateEvent {
@@ -1108,6 +1155,12 @@ export interface UnifiedIngestionOverview {
     budgetExhausted: boolean;
     activeAccountsCount: number;
     totalUsageRecordsThisMonth: number;
+  };
+  publishingSchedule?: {
+    isEnabled: boolean;
+    dailyTarget: number;
+    slots: string[];
+    timezone: string;
   };
   jobs: UnifiedIngestionJob[];
 }

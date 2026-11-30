@@ -201,7 +201,7 @@ function exportSqliteDump(db: DatabaseSync): string {
 
 async function runProductionMigrationRehearsal() {
   console.log('================================================================');
-  console.log('AUTOSHORTS — PRODUCTION MIGRATION REHEARSAL (0006 -> 0017)');
+  console.log('AUTOSHORTS — PRODUCTION MIGRATION REHEARSAL (0006 -> 0018)');
   console.log('================================================================\n');
 
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'autoshorts-mig-rehearsal-'));
@@ -214,7 +214,7 @@ async function runProductionMigrationRehearsal() {
     .readdirSync(migrationsDir)
     .filter((f) => /^\d{4}_.*\.sql$/.test(f))
     .sort();
-  assert.strictEqual(allMigrationFiles.length, 17, 'Expected exactly migrations 0001..0017');
+  assert.strictEqual(allMigrationFiles.length, 18, 'Expected exactly migrations 0001..0018');
 
   const plainDriveAccess = 'ya29.synthetic_prod_drive_access_tok_do_not_leak';
   const plainDriveRefresh = '1//synthetic_prod_drive_refresh_tok_do_not_leak';
@@ -338,9 +338,9 @@ async function runProductionMigrationRehearsal() {
     console.log('  ✓ Backup SQL zero-plaintext check & restore-from-dump rehearsal passed.');
 
     // =========================================================================
-    // STEP 3: Replay Migrations 0006 -> 0017 IN EXACT ORDER
+    // STEP 3: Replay Migrations 0006 -> 0018 IN EXACT ORDER
     // =========================================================================
-    console.log('[Step 3] Replaying migrations 0006..0017 in order against baseline copy...');
+    console.log('[Step 3] Replaying migrations 0006..0018 in order against baseline copy...');
     for (const file of allMigrationFiles.slice(5)) {
       const sql = fs.readFileSync(path.join(migrationsDir, file), 'utf8');
       db.exec(sql);
@@ -348,7 +348,7 @@ async function runProductionMigrationRehearsal() {
     }
 
     const fkErrors = db.prepare('PRAGMA foreign_key_check;').all();
-    assert.deepStrictEqual(fkErrors, [], `Foreign key errors detected after 0006..0017: ${JSON.stringify(fkErrors)}`);
+    assert.deepStrictEqual(fkErrors, [], `Foreign key errors detected after 0006..0018: ${JSON.stringify(fkErrors)}`);
     const integrity = db.prepare('PRAGMA integrity_check;').get() as { integrity_check: string };
     assert.strictEqual(integrity.integrity_check, 'ok');
 
@@ -427,7 +427,11 @@ async function runProductionMigrationRehearsal() {
     const postJobSess = db.prepare("SELECT encrypted_youtube_upload_session_uri FROM upload_jobs WHERE id='job_p1'").get() as any;
     assert.strictEqual(postJobSess.encrypted_youtube_upload_session_uri, encSess1);
     assert.strictEqual(decryptToken(postJobSess.encrypted_youtube_upload_session_uri), plainSessUri1);
-    console.log('  ✓ Migrations 0006..0017 applied cleanly; all tables, indexes, rows, and AES ciphertexts preserved.');
+    const uploadCols = (db.prepare("PRAGMA table_info('upload_jobs')").all() as Array<{ name: string }>).map((c) => c.name);
+    assert.ok(uploadCols.includes('ai_youtube_title'), 'Migration 0018 column ai_youtube_title missing');
+    assert.ok(uploadCols.includes('ai_originality_status'), 'Migration 0018 column ai_originality_status missing');
+    assert.ok(uploadCols.includes('publishing_mode'), 'Migration 0018 column publishing_mode missing');
+    console.log('  ✓ Migrations 0006..0018 applied cleanly; all tables, indexes, rows, and AES ciphertexts preserved.');
 
     // =========================================================================
     // STEP 4: Verify upload_registry conflicts are NEVER overwritten
