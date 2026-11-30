@@ -194,7 +194,7 @@ async function runPhase9Tests() {
 
     const shortHookGenuineCheck = MetadataOriginalityValidator.validate({
       originalCaption: 'How This Bug Disappears In A Blink! #nature #insects #camouflage',
-      title: 'Stick Insect Camouflage Pattern Along Tropical Bark',
+      title: 'How Forest Stick Insects Blend Perfectly Into Tree Bark',
       description:
         'Macro footage shows how a tree-dwelling insect aligns its speckled wings with mossy bark and vanishes rapidly from view.\n\n#Shorts #Entomology #WildCamouflage',
       hashtags: ['#Shorts', '#Entomology', '#WildCamouflage'],
@@ -203,8 +203,16 @@ async function runPhase9Tests() {
     assert.strictEqual(
       shortHookGenuineCheck.passed,
       true,
-      `Genuine rich description for short IG hook must pass (reasons: ${shortHookGenuineCheck.reasons.join('; ')})`
+      `Genuine rich metadata for short IG hook must pass (reasons: ${shortHookGenuineCheck.reasons.join('; ')})`
     );
+
+    const shortHookSynonymTrap = MetadataOriginalityValidator.validate({
+      originalCaption: 'How This Bug Disappears In A Blink! #nature #insects #camouflage',
+      title: 'Insect Vanishes Instantly',
+      description: 'Wild animal hides.\n\n#Shorts #Biology #Macro',
+      hashtags: ['#Shorts', '#Biology', '#Macro'],
+    });
+    assert.strictEqual(shortHookSynonymTrap.passed, false, 'Short direct synonym-swap title must still fail');
     console.log('  ✓ PASS: Verbatim, synonym-swap, and Instagram hashtag copy blocked cleanly.');
 
     // -----------------------------------------------------------------------

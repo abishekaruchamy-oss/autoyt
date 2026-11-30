@@ -372,21 +372,26 @@ export class MetadataOriginalityValidator {
         const jaccard = unionSize > 0 ? overlapCount / unionSize : 0;
         const containmentInIg = overlapCount / igCanonSet.size;
         const containmentInTitle = overlapCount / titleCanonSet.size;
-        const lcsRatio =
-          longestCommonSubsequenceLength(titleCanon, igCanon) /
-          Math.max(1, Math.min(titleCanon.length, igCanon.length));
+        const titleLcsLen = longestCommonSubsequenceLength(titleCanon, igCanon);
+        const titleSymLcs = titleLcsLen / Math.max(1, Math.max(titleCanon.length, igCanon.length));
+        const titleMinLcs = titleLcsLen / Math.max(1, Math.min(titleCanon.length, igCanon.length));
+        const isShortTitleParaphrase =
+          titleMinLcs >= 0.72 &&
+          Math.min(titleCanon.length, igCanon.length) >= 4 &&
+          titleCanon.length <= Math.ceil(igCanon.length * 1.6);
 
-        const titleSimScore = Math.max(jaccard, (containmentInIg + containmentInTitle) / 2, lcsRatio * 0.95);
+        const titleSimScore = Math.max(jaccard, (containmentInIg + containmentInTitle) / 2, titleSymLcs * 0.95);
         maxSimilarity = Math.max(maxSimilarity, titleSimScore);
 
         if (
           jaccard >= 0.5 ||
           (containmentInIg >= 0.65 && containmentInTitle >= 0.5) ||
-          (lcsRatio >= 0.72 && Math.min(titleCanon.length, igCanon.length) >= 3)
+          titleSymLcs >= 0.68 ||
+          isShortTitleParaphrase
         ) {
           reasons.push(
             `Title closely mirrors Instagram caption wording or simple synonym replacements (similarity ${(
-              titleSimScore * 100
+              Math.max(titleSimScore, isShortTitleParaphrase ? titleMinLcs : 0) * 100
             ).toFixed(0)}%).`
           );
         }
