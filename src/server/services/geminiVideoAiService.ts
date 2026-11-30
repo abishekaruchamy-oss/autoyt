@@ -255,7 +255,8 @@ export class GeminiVideoAiService {
 
   /**
    * Uploads a video stream from Google Drive directly into the Gemini Files API
-   * using bounded 5MB in-memory chunk streaming (0 bytes to local disk).
+   * using bounded in-memory chunk streaming (0 bytes to local disk) aligned to
+   * Gemini's mandatory 8 MiB chunk granularity (`X-Goog-Upload-Chunk-Granularity`).
    */
   static async uploadStreamToGeminiFiles(
     streamUrl: string,
@@ -292,9 +293,18 @@ export class GeminiVideoAiService {
       throw new Error('Gemini File API did not return X-Goog-Upload-URL header.');
     }
 
+    // Gemini Files API requires intermediate chunks to match X-Goog-Upload-Chunk-Granularity (8 MiB default).
+    const DEFAULT_GEMINI_CHUNK_GRANULARITY = 8 * 1024 * 1024; // 8,388,608 bytes
+    const rawGranularity = initRes.headers.get('X-Goog-Upload-Chunk-Granularity');
+    const parsedGranularity = rawGranularity ? Number.parseInt(rawGranularity, 10) : NaN;
+    const CHUNK_SIZE =
+      Number.isFinite(parsedGranularity) && parsedGranularity > 0 && parsedGranularity <= 16 * 1024 * 1024
+        ? parsedGranularity
+        : DEFAULT_GEMINI_CHUNK_GRANULARITY;
+
     const driveRes = await fetchFn(streamUrl, {
       headers: { Authorization: streamAuthHeader },
-      signal: AbortSignal.timeout(30000),
+      signal: AbortSignal.timeout(45000),
     });
 
     if (!driveRes.ok || !driveRes.body) {
@@ -302,7 +312,6 @@ export class GeminiVideoAiService {
     }
 
     const reader = driveRes.body.getReader();
-    const CHUNK_SIZE = 5 * 1024 * 1024; // 5 MB RAM buffer limit
     let buffer = new Uint8Array(CHUNK_SIZE);
     let bufferOffset = 0;
     let uploadedBytes = 0;
@@ -369,6 +378,20 @@ export class GeminiVideoAiService {
             throw new Error(`Gemini final chunk upload failed (HTTP ${chunkRes.status}): ${err}`);
           }
           createdFileResult = await chunkRes.json();
+        } else if (!createdFileResult) {
+          const finalizeRes = await fetchFn(sessionUri, {
+            method: 'POST',
+            headers: {
+              'Content-Length': '0',
+              'X-Goog-Upload-Offset': uploadedBytes.toString(),
+              'X-Goog-Upload-Command': 'finalize',
+            },
+          });
+          if (!finalizeRes.ok) {
+            const err = await finalizeRes.text();
+            throw new Error(`Gemini finalize upload failed (HTTP ${finalizeRes.status}): ${err}`);
+          }
+          createdFileResult = await finalizeRes.json();
         }
         break;
       }

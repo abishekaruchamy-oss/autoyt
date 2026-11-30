@@ -25,6 +25,7 @@ import { createSqliteD1Adapter } from '../src/server/db/d1Client';
 import { Repository } from '../src/server/db/repository';
 import { PipelineService } from '../src/server/services/pipelineService';
 import { AiMetadataCoordinator } from '../src/server/services/aiMetadataCoordinator';
+import { GeminiVideoAiService } from '../src/server/services/geminiVideoAiService';
 import { MetadataOriginalityValidator } from '../src/server/metadata/originalityValidator';
 import { YouTubeService } from '../src/server/services/youtubeService';
 import { encryptToken } from '../src/lib/crypto';
@@ -698,10 +699,70 @@ async function runPhase9Tests() {
     assert.strictEqual(scheduledYtPayload.snippet.categoryId, '28');
     console.log('  ✓ PASS: Automated scheduled publish used Gemini original metadata & Science category (28).');
 
-    // Scenario 12: Zero-Local-SSD invariant
+    // Scenario 12: Zero-Local-SSD & 8 MiB Gemini Chunk Granularity invariant
+    const largeBytes = 9 * 1024 * 1024 + 512; // 9 MiB + 512 B
+    const chunkSizes: number[] = [];
+    const chunkCmds: string[] = [];
+    const largeMockFetch = (async (url: any, init?: RequestInit) => {
+      const u = String(url);
+      if (u.includes('generativelanguage.googleapis.com/upload/v1beta/files')) {
+        return new Response(null, {
+          status: 200,
+          headers: {
+            'X-Goog-Upload-URL': 'https://gemini.upload.mock/granularity_8m',
+            'X-Goog-Upload-Chunk-Granularity': '8388608',
+          },
+        });
+      }
+      if (u === 'https://drive.stream.mock/large.mp4') {
+        const stream = new ReadableStream({
+          start(controller) {
+            // Stream in 1 MiB slices to exercise multi-chunk buffering
+            let remaining = largeBytes;
+            while (remaining > 0) {
+              const sliceLen = Math.min(1024 * 1024, remaining);
+              controller.enqueue(new Uint8Array(sliceLen));
+              remaining -= sliceLen;
+            }
+            controller.close();
+          },
+        });
+        return new Response(stream, { status: 200 });
+      }
+      if (u === 'https://gemini.upload.mock/granularity_8m') {
+        const hdrs = init?.headers as Record<string, string>;
+        const len = Number(hdrs['Content-Length']);
+        const cmd = hdrs['X-Goog-Upload-Command'];
+        chunkSizes.push(len);
+        chunkCmds.push(cmd);
+        if (cmd === 'upload' && len % 8388608 !== 0) {
+          return new Response(`Chunk ${len} is not a multiple of 8388608`, { status: 400 });
+        }
+        return new Response(
+          cmd.includes('finalize')
+            ? JSON.stringify({ file: { name: 'files/gem_8m', uri: 'https://generativelanguage.googleapis.com/v1beta/files/gem_8m', state: 'ACTIVE' } })
+            : null,
+          { status: 200 }
+        );
+      }
+      return new Response('Not found', { status: 404 });
+    }) as typeof fetch;
+
+    const uploaded8m = await GeminiVideoAiService.uploadStreamToGeminiFiles(
+      'https://drive.stream.mock/large.mp4',
+      'Bearer drv_tok',
+      'large_clip.mp4',
+      largeBytes,
+      'mock_gem_key',
+      largeMockFetch
+    );
+    assert.strictEqual(uploaded8m.fileName, 'files/gem_8m');
+    assert.deepStrictEqual(chunkSizes, [8388608, 1049088]);
+    assert.deepStrictEqual(chunkCmds, ['upload', 'upload, finalize']);
+
     const rootFilesAfter = fs.readdirSync(process.cwd()).length;
     assert.strictEqual(rootFilesBefore, rootFilesAfter, 'Zero local disk files written');
-    console.log('  ✓ PASS: Zero-local-SSD requirement preserved.');
+    console.log('  ✓ PASS: Zero-local-SSD & 8 MiB Gemini chunk granularity preserved.');
 
     console.log('\n================================================================');
     console.log('PHASE 9 TEST SUITE: ALL 12 SCENARIOS VERIFIED & PASSED');

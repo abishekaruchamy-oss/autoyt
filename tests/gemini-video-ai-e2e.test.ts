@@ -167,8 +167,8 @@ ${cleanJson}
   const filesAfter = fs.readdirSync(process.cwd()).length;
 
   assert(filesBefore === filesAfter, 'Zero bytes written to local disk (Zero-Local-SSD invariant preserved)');
-  assert(peakMemoryChunkBytes <= CHUNK_SIZE, 'Peak RAM buffer strictly bounded at 5MB');
-  assert(chunksReceived === 3, '14MB video streamed across 3 bounded chunks (5MB + 5MB + 4MB)');
+  assert(peakMemoryChunkBytes <= CHUNK_SIZE, 'Mock source stream slices strictly bounded at 5MB');
+  assert(chunksReceived === 2, '14MB video streamed across 2 8-MiB-aligned Gemini chunks (8MiB + 6MiB)');
   assert(totalUploadedBytes === mockTotalBytes, 'All 14,680,064 bytes transferred');
   assert(uploadResult.fileName === 'files/mock-cloud-video-789', 'Gemini File resource created');
 
