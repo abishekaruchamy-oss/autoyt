@@ -5,6 +5,22 @@ export type ProfileMonitoringStatus =
   | 'NOT_FOUND'
   | 'ERROR';
 
+export type AccountPrivacyStatus = 'PUBLIC' | 'PRIVATE' | 'UNKNOWN';
+
+export type ProviderAccessStatus =
+  | 'ACCESSIBLE'
+  | 'LOGIN_GATED'
+  | 'RATE_LIMITED'
+  | 'TRANSIENT_ERROR'
+  | 'APIFY_FALLBACK_ACTIVE'
+  | 'NOT_FOUND'
+  | 'PRIVATE';
+
+export type PerReelRightsStatus =
+  | 'PENDING_RIGHTS_REVIEW'
+  | 'RIGHTS_CONFIRMED'
+  | 'RIGHTS_REJECTED';
+
 // Retained for backward compatibility during migration
 export type AccountStatus = 'ACTIVE' | 'EXPIRED' | 'DISCONNECTED' | 'ERROR';
 
@@ -47,6 +63,8 @@ export interface ReelSubmissionPayload {
   captionOverride?: string;
   visibility?: PublishingVisibility;
   confirmedRights?: boolean;
+  rightsEvidence?: string;
+  rightsOperatorIdentity?: string;
   sandbox?: boolean;
 }
 
@@ -73,6 +91,16 @@ export interface MonitoredProfile {
   avatar_url: string;
   status: ProfileMonitoringStatus;
   status_reason: string; // Explains accessibility state honestly (e.g. "Public profile accessible", "Login wall encountered")
+  account_privacy?: AccountPrivacyStatus;
+  provider_access_status?: ProviderAccessStatus;
+  privacy_source?: string | null;
+  last_attempted_check_at?: string | null;
+  last_successful_check_at?: string | null;
+  current_provider?: string | null;
+  last_provider_error?: string | null;
+  consecutive_failures?: number;
+  next_retry_at?: string | null;
+  linked_instagram_source_id?: string | null;
   is_active_source: boolean; // Currently selected active source for automation pipeline
   last_checked_at: string | null;
   reels_detected_count: number;
@@ -153,6 +181,10 @@ export interface UploadJob {
   completed_at: string | null;
   shortcode?: string;
   rights_confirmed?: boolean;
+  rights_status?: PerReelRightsStatus | null;
+  rights_decided_at?: string | null;
+  rights_operator_identity?: string | null;
+  rights_evidence?: string | null;
   media_source_type?: string;
   resolved_provider?: string | null;
   media_duration_seconds?: number | null;
@@ -207,7 +239,8 @@ export type ActivityEventType =
   | 'AI_METADATA_GENERATED'
   | 'AI_METADATA_HELD'
   | 'MANUAL_PUBLISH_TRIGGERED'
-  | 'MANUAL_PUBLISH_AUTHORIZATION_UPDATED';
+  | 'MANUAL_PUBLISH_AUTHORIZATION_UPDATED'
+  | 'RIGHTS_DECISION_RECORDED';
 
 export interface ActivityLog {
   id: string;
@@ -417,6 +450,9 @@ export interface ProfileCheckResult {
   profile_url: string;
   status: ProfileMonitoringStatus;
   status_reason: string;
+  account_privacy?: AccountPrivacyStatus;
+  provider_access_status?: ProviderAccessStatus;
+  privacy_source?: string;
   status_code?: number;
   avatar_url?: string;
   display_name?: string;
@@ -494,6 +530,11 @@ export interface BulkQueueItem {
   lease_expires_at: number | null;
   attempts: number;
   max_attempts: number;
+  rights_confirmed?: boolean;
+  rights_status?: PerReelRightsStatus | null;
+  rights_decided_at?: string | null;
+  rights_operator_identity?: string | null;
+  rights_evidence?: string | null;
   error_details: string | null;
   result_summary: string | null;
   started_at: string | null;
@@ -538,6 +579,8 @@ export interface BulkSubmissionPayload {
   rawUrlsText: string;
   batchName?: string;
   confirmedRights?: boolean;
+  rightsEvidence?: string;
+  rightsOperatorIdentity?: string;
 }
 
 export interface BulkQueueProgressSummary {
@@ -636,6 +679,11 @@ export interface AutomationBatchItem {
   status: AutomationBatchItemStatus;
   youtube_video_id: string | null;
   drive_file_id: string | null;
+  rights_confirmed?: boolean;
+  rights_status?: PerReelRightsStatus | null;
+  rights_decided_at?: string | null;
+  rights_operator_identity?: string | null;
+  rights_evidence?: string | null;
   error_details: string | null;
   started_at: string | null;
   completed_at: string | null;
@@ -789,6 +837,14 @@ export interface InstagramSource {
   total_reels_discovered: number;
   last_monitored_at?: string | null;
   last_error?: string | null;
+  monitored_profile_id?: string | null;
+  account_privacy?: AccountPrivacyStatus;
+  provider_access_status?: ProviderAccessStatus;
+  privacy_source?: string | null;
+  last_attempted_at?: string | null;
+  last_successful_at?: string | null;
+  consecutive_failures?: number;
+  next_retry_at?: string | null;
   created_at: string;
   updated_at: string;
 }
@@ -842,6 +898,10 @@ export interface MasterReel {
   youtube_video_url?: string | null;
   youtube_privacy_status?: string;
   rights_confirmed: boolean;
+  rights_status?: PerReelRightsStatus | null;
+  rights_decided_at?: string | null;
+  rights_operator_identity?: string | null;
+  rights_evidence?: string | null;
   retry_count: number;
   max_retries: number;
   lease_token?: string | null;
@@ -1071,6 +1131,12 @@ export interface UnifiedIngestionJob {
   aiOriginalityReason?: string | null;
   publishingMode?: 'SCHEDULED' | 'MANUAL_IMMEDIATE' | null;
   rightsConfirmedExplicit?: boolean;
+  rightsStatus?: PerReelRightsStatus;
+  rightsDecidedAt?: string | null;
+  rightsOperatorIdentity?: string | null;
+  rightsEvidence?: string | null;
+  publishingEligible?: boolean;
+  publishingBlockers?: string[];
 }
 
 export interface UnifiedIngestionDuplicateEvent {
@@ -1117,6 +1183,22 @@ export interface UnifiedIngestionOverview {
       pausedSources: number;
       totalReelsDiscovered: number;
       apifyConnected: boolean;
+      profiles?: Array<{
+        id: string;
+        username: string;
+        status: ProfileMonitoringStatus;
+        accountPrivacy: AccountPrivacyStatus;
+        providerAccessStatus: ProviderAccessStatus;
+        privacySource?: string | null;
+        currentProvider?: string | null;
+        lastProviderError?: string | null;
+        lastAttemptedCheckAt?: string | null;
+        lastSuccessfulCheckAt?: string | null;
+        nextRetryAt?: string | null;
+        consecutiveFailures?: number;
+        linkedInstagramSourceId?: string | null;
+        reelsDetectedCount: number;
+      }>;
     };
   };
   stages: {
@@ -1149,6 +1231,8 @@ export interface UnifiedIngestionOverview {
     declaredAt: string | null;
     confirmedJobsCount: number;
     unconfirmedJobsCount: number;
+    pendingReviewCount?: number;
+    rejectedRightsCount?: number;
   };
   apifyBudget: {
     hardMonthlyCeilingUsd: number;

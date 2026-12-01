@@ -135,7 +135,7 @@ async function runRecoveryTests() {
     drive_file_id: testFileId,
     drive_file_url: `https://drive.google.com/file/d/${testFileId}/view`,
     status: 'STORED_IN_DRIVE',
-    rights_confirmed: true,
+    rights_confirmed: true, rights_status: 'RIGHTS_CONFIRMED', rights_evidence: 'Test fixture explicit rights confirmation',
   });
 
   // Spy on fetch requests during retry
@@ -207,7 +207,7 @@ async function runRecoveryTests() {
     account_username: 'creator',
     caption: 'Failure before upload test',
     status: 'SUBMITTED',
-    rights_confirmed: true,
+    rights_confirmed: true, rights_status: 'RIGHTS_CONFIRMED', rights_evidence: 'Test fixture explicit rights confirmation',
   });
 
   globalThis.fetch = async (url: any) => {
@@ -242,7 +242,7 @@ async function runRecoveryTests() {
     caption: 'Failure mid upload test',
     drive_file_id: 'drive_mid_fail_file',
     status: 'STORED_DRIVE',
-    rights_confirmed: true,
+    rights_confirmed: true, rights_status: 'RIGHTS_CONFIRMED', rights_evidence: 'Test fixture explicit rights confirmation',
   });
 
   globalThis.fetch = async (url: any, init: any) => {
@@ -309,7 +309,7 @@ async function runRecoveryTests() {
     drive_file_id: 'drive_file_for_reconcile',
     encrypted_youtube_upload_session_uri: encryptToken('https://www.googleapis.com/upload/youtube/v3/videos?upload_id=crashed_session_99'),
     status: 'AMBIGUOUS_UPLOAD',
-    rights_confirmed: true,
+    rights_confirmed: true, rights_status: 'RIGHTS_CONFIRMED', rights_evidence: 'Test fixture explicit rights confirmation',
   });
 
   let uploadAttempted = false;
@@ -423,7 +423,7 @@ async function runRecoveryTests() {
         'https://www.googleapis.com/upload/youtube/v3/videos?upload_id=sess_lost_200_a'
       ),
       status: 'AMBIGUOUS_UPLOAD',
-      rights_confirmed: true,
+      rights_confirmed: true, rights_status: 'RIGHTS_CONFIRMED', rights_evidence: 'Test fixture explicit rights confirmation',
     });
 
     let uploadMutations6 = 0;
@@ -511,7 +511,7 @@ async function runRecoveryTests() {
           'https://www.googleapis.com/upload/youtube/v3/videos?upload_id=sess_lost_200_a'
         ),
         status: 'AMBIGUOUS_UPLOAD',
-        rights_confirmed: true,
+        rights_confirmed: true, rights_status: 'RIGHTS_CONFIRMED', rights_evidence: 'Test fixture explicit rights confirmation',
       });
       await assert.rejects(
         () => PipelineService.retryJob(lostJobB.id, { nowMs: t6Ms + 7 * 3600_000 + 60_000 }),
@@ -588,7 +588,7 @@ async function runRecoveryTests() {
         'https://www.googleapis.com/upload/youtube/v3/videos?upload_id=sess_410_pub'
       ),
       status: 'AMBIGUOUS_UPLOAD',
-      rights_confirmed: true,
+      rights_confirmed: true, rights_status: 'RIGHTS_CONFIRMED', rights_evidence: 'Test fixture explicit rights confirmation',
     });
     await Repository.updateUploadJob(job410Published.id, {
       youtube_title: 'Already Published 410 Short #shorts',
@@ -688,7 +688,7 @@ async function runRecoveryTests() {
           'https://www.googleapis.com/upload/youtube/v3/videos?upload_id=sess_404_fail'
         ),
         status: 'AMBIGUOUS_UPLOAD',
-        rights_confirmed: true,
+        rights_confirmed: true, rights_status: 'RIGHTS_CONFIRMED', rights_evidence: 'Test fixture explicit rights confirmation',
       });
 
       await assert.rejects(
@@ -781,7 +781,7 @@ async function runRecoveryTests() {
         'https://www.googleapis.com/upload/youtube/v3/videos?upload_id=sess_308_resume'
       ),
       status: 'AMBIGUOUS_UPLOAD',
-      rights_confirmed: true,
+      rights_confirmed: true, rights_status: 'RIGHTS_CONFIRMED', rights_evidence: 'Test fixture explicit rights confirmation',
     });
 
     const sentContentRanges: string[] = [];

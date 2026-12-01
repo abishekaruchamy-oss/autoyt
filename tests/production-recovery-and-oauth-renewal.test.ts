@@ -297,7 +297,7 @@ async function runTests() {
     original_reel_url: 'https://www.instagram.com/reel/DgAnFm8PZkv/',
     shortcode: 'DgAnFm8PZkv',
     media_source_type: 'PUBLIC_IG_NATIVE',
-    rights_confirmed: true,
+    rights_confirmed: true, rights_status: 'RIGHTS_CONFIRMED', rights_evidence: 'Test fixture explicit rights confirmation',
     status: 'MEDIA_AVAILABLE',
     error_details: 'Media source ready. YouTube channel not connected - connect in Settings to execute Drive archive and YouTube upload.',
     retry_count: 0,

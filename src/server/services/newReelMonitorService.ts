@@ -109,6 +109,7 @@ export class NewReelMonitorService {
       webhookUrl = `${cleanBase}/api/webhooks/apify?sourceId=${encodeURIComponent(source.id)}&accountId=${encodeURIComponent(apifyAccount.id)}${sigQuery}`;
     }
 
+    const nowIso = new Date().toISOString();
     try {
       const run = await ApifyService.startActorRun(plainToken, actorId, input, {
         webhookUrl,
@@ -116,15 +117,41 @@ export class NewReelMonitorService {
       });
 
       await Repository.updateInstagramSource(source.id, {
-        last_monitored_at: new Date().toISOString(),
+        last_monitored_at: nowIso,
+        last_attempted_at: nowIso,
+        provider_access_status: 'APIFY_FALLBACK_ACTIVE',
         last_error: null,
       });
 
+      if (source.monitored_profile_id) {
+        await Repository.updateMonitoredProfile(source.monitored_profile_id, {
+          last_attempted_check_at: nowIso,
+          current_provider: 'APIFY_MONITOR',
+          provider_access_status: 'APIFY_FALLBACK_ACTIVE',
+        });
+      }
+
       return { success: true, runId: run.runId };
     } catch (err: any) {
+      const nextFailures = (source.consecutive_failures || 0) + 1;
+      const nextRetryAt = Repository.computeRetryBackoffIso(nextFailures);
       await Repository.updateInstagramSource(source.id, {
+        last_attempted_at: nowIso,
+        consecutive_failures: nextFailures,
+        next_retry_at: nextRetryAt,
+        provider_access_status: 'TRANSIENT_ERROR',
         last_error: err.message,
       });
+      if (source.monitored_profile_id) {
+        await Repository.updateMonitoredProfile(source.monitored_profile_id, {
+          last_attempted_check_at: nowIso,
+          current_provider: 'APIFY_MONITOR',
+          provider_access_status: 'TRANSIENT_ERROR',
+          last_provider_error: err.message,
+          consecutive_failures: nextFailures,
+          next_retry_at: nextRetryAt,
+        });
+      }
       return { success: false, error: err.message };
     }
   }
@@ -216,7 +243,11 @@ export class NewReelMonitorService {
         apify_dataset_id: datasetId,
         acquisition_status: isValidMedia ? 'PENDING' : 'URL_EXPIRED',
         publishing_status: 'PENDING',
-        rights_confirmed: true,
+        rights_confirmed: false,
+        rights_status: 'PENDING_RIGHTS_REVIEW',
+        rights_decided_at: null,
+        rights_operator_identity: null,
+        rights_evidence: null,
         retry_count: 0,
         max_retries: 3,
         created_at: nowIso,
@@ -342,7 +373,8 @@ export class NewReelMonitorService {
       workflow: 'NEW_REEL_MONITOR',
     });
 
-    // 6. Record usage telemetry
+    // 6. Record usage telemetry and reset retry/backoff on source & linked profile
+    const completedIso = new Date().toISOString();
     await Repository.recordApifyUsage({
       id: `usage_${randomUUID()}`,
       apify_account_id: account.id,
@@ -351,8 +383,33 @@ export class NewReelMonitorService {
       workflow_type: 'NEW_REEL_MONITOR',
       charge_usd: 0.025, // default cost estimation per batch
       dataset_items_count: items.length,
-      recorded_at: new Date().toISOString(),
+      recorded_at: completedIso,
     });
+
+    await Repository.updateInstagramSource(source.id, {
+      last_successful_at: completedIso,
+      consecutive_failures: 0,
+      next_retry_at: null,
+      provider_access_status: 'ACCESSIBLE',
+      last_error: null,
+    });
+
+    if (source.monitored_profile_id) {
+      const linkedProfile = await Repository.getMonitoredProfileById(source.monitored_profile_id);
+      await Repository.updateMonitoredProfile(source.monitored_profile_id, {
+        status: 'ACTIVE',
+        status_reason: `Apify source synchronized cleanly (${discoveryResult.newlyDiscoveredCount} new Reels queued pending rights review).`,
+        provider_access_status: 'ACCESSIBLE',
+        current_provider: 'APIFY_MONITOR',
+        last_successful_check_at: completedIso,
+        last_checked_at: completedIso,
+        last_provider_error: null,
+        consecutive_failures: 0,
+        next_retry_at: null,
+        reels_detected_count:
+          (linkedProfile?.reels_detected_count || 0) + discoveryResult.newlyDiscoveredCount,
+      });
+    }
 
     await Repository.updateApifyWebhookStatus(
       eventId,
@@ -396,6 +453,17 @@ export class NewReelMonitorService {
       if (!source.is_monitoring_enabled) {
         skipped += 1;
         results.push({ sourceId: source.id, username: source.username, status: 'SKIPPED', reason: 'Monitoring paused' });
+        continue;
+      }
+
+      if (source.next_retry_at && Date.parse(source.next_retry_at) > nowMs) {
+        skipped += 1;
+        results.push({
+          sourceId: source.id,
+          username: source.username,
+          status: 'SKIPPED',
+          reason: `Backoff active until ${source.next_retry_at}`,
+        });
         continue;
       }
 

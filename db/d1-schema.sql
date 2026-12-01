@@ -10,6 +10,16 @@ CREATE TABLE IF NOT EXISTS monitored_profiles (
     avatar_url TEXT,
     status TEXT NOT NULL DEFAULT 'ACTIVE' CHECK (status IN ('ACTIVE', 'PAUSED', 'RESTRICTED', 'NOT_FOUND', 'ERROR')),
     status_reason TEXT,
+    account_privacy TEXT NOT NULL DEFAULT 'UNKNOWN',
+    provider_access_status TEXT NOT NULL DEFAULT 'ACCESSIBLE',
+    privacy_source TEXT,
+    last_attempted_check_at TEXT,
+    last_successful_check_at TEXT,
+    current_provider TEXT,
+    last_provider_error TEXT,
+    consecutive_failures INTEGER NOT NULL DEFAULT 0,
+    next_retry_at TEXT,
+    linked_instagram_source_id TEXT,
     is_active_source INTEGER NOT NULL DEFAULT 0,
     last_checked_at TEXT,
     reels_detected_count INTEGER DEFAULT 0,
@@ -19,6 +29,8 @@ CREATE TABLE IF NOT EXISTS monitored_profiles (
 
 CREATE INDEX IF NOT EXISTS idx_monitored_profiles_active ON monitored_profiles(is_active_source);
 CREATE INDEX IF NOT EXISTS idx_monitored_profiles_status ON monitored_profiles(status);
+CREATE INDEX IF NOT EXISTS idx_monitored_profiles_next_retry ON monitored_profiles(next_retry_at);
+CREATE INDEX IF NOT EXISTS idx_monitored_profiles_linked_source ON monitored_profiles(linked_instagram_source_id);
 
 -- 2. Automation Settings (Schedule, Locks, Visibility)
 CREATE TABLE IF NOT EXISTS automation_settings (
@@ -69,6 +81,10 @@ CREATE TABLE IF NOT EXISTS upload_jobs (
     shortcode TEXT,
     media_source_type TEXT DEFAULT 'PUBLIC_PROBE',
     rights_confirmed INTEGER NOT NULL DEFAULT 0,
+    rights_status TEXT NOT NULL DEFAULT 'PENDING_RIGHTS_REVIEW',
+    rights_decided_at TEXT,
+    rights_operator_identity TEXT,
+    rights_evidence TEXT,
     drive_file_id TEXT,
     drive_file_url TEXT,
     youtube_video_id TEXT,
@@ -228,6 +244,11 @@ CREATE TABLE IF NOT EXISTS bulk_queue_items (
     lease_expires_at INTEGER,
     attempts INTEGER NOT NULL DEFAULT 0,
     max_attempts INTEGER NOT NULL DEFAULT 3,
+    rights_confirmed INTEGER NOT NULL DEFAULT 0,
+    rights_status TEXT NOT NULL DEFAULT 'PENDING_RIGHTS_REVIEW',
+    rights_decided_at TEXT,
+    rights_operator_identity TEXT,
+    rights_evidence TEXT,
     error_details TEXT,
     result_summary TEXT,
     started_at TEXT,
@@ -585,6 +606,11 @@ CREATE TABLE IF NOT EXISTS automation_batch_items (
     )),
     youtube_video_id TEXT,
     drive_file_id TEXT,
+    rights_confirmed INTEGER NOT NULL DEFAULT 0,
+    rights_status TEXT NOT NULL DEFAULT 'PENDING_RIGHTS_REVIEW',
+    rights_decided_at TEXT,
+    rights_operator_identity TEXT,
+    rights_evidence TEXT,
     error_details TEXT,
     started_at TEXT,
     completed_at TEXT,
@@ -715,6 +741,14 @@ CREATE TABLE IF NOT EXISTS instagram_sources (
     total_reels_discovered INTEGER NOT NULL DEFAULT 0,
     last_monitored_at TEXT,
     last_error TEXT,
+    monitored_profile_id TEXT,
+    account_privacy TEXT NOT NULL DEFAULT 'UNKNOWN',
+    provider_access_status TEXT NOT NULL DEFAULT 'ACCESSIBLE',
+    privacy_source TEXT,
+    last_attempted_at TEXT,
+    last_successful_at TEXT,
+    consecutive_failures INTEGER NOT NULL DEFAULT 0,
+    next_retry_at TEXT,
     created_at TEXT NOT NULL DEFAULT (datetime('now')),
     updated_at TEXT NOT NULL DEFAULT (datetime('now'))
 );
@@ -755,7 +789,13 @@ CREATE TABLE IF NOT EXISTS master_reels (
     youtube_video_id TEXT,
     youtube_video_url TEXT,
     youtube_privacy_status TEXT DEFAULT 'private',
-    rights_confirmed INTEGER NOT NULL DEFAULT 1,
+    rights_confirmed INTEGER NOT NULL DEFAULT 0,
+    rights_status TEXT NOT NULL DEFAULT 'PENDING_RIGHTS_REVIEW' CHECK (rights_status IN (
+        'PENDING_RIGHTS_REVIEW', 'RIGHTS_CONFIRMED', 'RIGHTS_REJECTED'
+    )),
+    rights_decided_at TEXT,
+    rights_operator_identity TEXT,
+    rights_evidence TEXT,
     retry_count INTEGER NOT NULL DEFAULT 0,
     max_retries INTEGER NOT NULL DEFAULT 3,
     lease_token TEXT,
@@ -782,6 +822,7 @@ CREATE INDEX IF NOT EXISTS idx_master_reels_source ON master_reels(source_id);
 CREATE INDEX IF NOT EXISTS idx_master_reels_acq_status ON master_reels(acquisition_status);
 CREATE INDEX IF NOT EXISTS idx_master_reels_pub_status ON master_reels(publishing_status);
 CREATE INDEX IF NOT EXISTS idx_master_reels_published_at ON master_reels(original_published_at ASC);
+CREATE INDEX IF NOT EXISTS idx_master_reels_rights_status ON master_reels(rights_status);
 
 CREATE TABLE IF NOT EXISTS historical_backfill_cursor (
     source_id TEXT PRIMARY KEY REFERENCES instagram_sources(id) ON DELETE CASCADE,
@@ -956,5 +997,21 @@ CREATE INDEX IF NOT EXISTS idx_global_quota_receipts_root
 
 CREATE INDEX IF NOT EXISTS idx_global_quota_receipts_date
     ON global_publishing_quota_receipts(ist_date);
+
+-- ============================================================================
+-- 17. Durable Cross-Isolate Provider Circuit Breakers (Migration 0020)
+-- ============================================================================
+
+CREATE TABLE IF NOT EXISTS provider_circuit_breakers (
+    provider_name TEXT PRIMARY KEY,
+    state TEXT NOT NULL DEFAULT 'CLOSED' CHECK (state IN ('CLOSED', 'HALF_OPEN', 'OPEN')),
+    consecutive_failures INTEGER NOT NULL DEFAULT 0,
+    open_until_at TEXT,
+    last_failure_type TEXT,
+    last_reason TEXT,
+    half_open_probe_token TEXT,
+    updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+);
+
 
 

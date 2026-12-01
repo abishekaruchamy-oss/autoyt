@@ -196,6 +196,7 @@ export interface DiscoveredReelCandidate {
 export interface BackfillProfileSubmissionPayload {
   profileUrl: string;
   confirmedRights: boolean;
+  rightsEvidence?: string;
   authorizationText?: string;
   operatorIdentity?: string;
   maxUploadsPerDay?: number;

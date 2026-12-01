@@ -210,7 +210,7 @@ export async function runPausedModeTests() {
       caption: 'Retry test while paused',
       status: 'MEDIA_AVAILABLE',
       media_source_type: 'USER_DIRECT_STREAM',
-      rights_confirmed: true,
+      rights_confirmed: true, rights_status: 'RIGHTS_CONFIRMED', rights_evidence: 'Test fixture explicit rights confirmation',
     });
 
     let retryThrew = false;
@@ -241,7 +241,7 @@ export async function runPausedModeTests() {
       caption: 'Reconciliation test while paused',
       status: 'RECONCILIATION_REQUIRED',
       media_source_type: 'USER_DIRECT_STREAM',
-      rights_confirmed: true,
+      rights_confirmed: true, rights_status: 'RIGHTS_CONFIRMED', rights_evidence: 'Test fixture explicit rights confirmation',
     });
 
     // Calling retry on reconciliation job while paused must defer without upload

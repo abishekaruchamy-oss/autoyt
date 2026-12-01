@@ -24,6 +24,8 @@ export async function POST(request: NextRequest) {
       captionOverride,
       visibility,
       confirmedRights,
+      rightsEvidence,
+      rightsOperatorIdentity,
       sandbox,
     } = body;
 
@@ -55,14 +57,13 @@ export async function POST(request: NextRequest) {
       );
     }
 
-    // 2. Mandatory Copyright / Distribution Rights Policy Check (Standing Declaration OR explicit per-request confirmation)
-    const standingRightsActive = await Repository.hasActiveRightsDeclaration();
-    if (!confirmedRights && !standingRightsActive) {
+    // 2. Mandatory Explicit Per-Reel Rights Confirmation Check (standing policy does NOT bypass)
+    if (!confirmedRights) {
       return NextResponse.json(
         {
           success: false,
           error:
-            'Compliance requirement: Activate your standing content-rights declaration in Settings or confirm rights before processing.',
+            'Compliance requirement: Explicit per-Reel copyright or distribution rights confirmation is required before processing (standing declaration alone does not authorize third-party Reels).',
         },
         { status: 400, headers: NO_STORE_HEADERS }
       );
@@ -76,7 +77,9 @@ export async function POST(request: NextRequest) {
       idempotencyKey: idempotencyKey || undefined,
       captionOverride: captionOverride || undefined,
       visibility: visibility || undefined,
-      confirmedRights: Boolean(confirmedRights || standingRightsActive),
+      confirmedRights: true,
+      rightsEvidence: rightsEvidence || undefined,
+      rightsOperatorIdentity: rightsOperatorIdentity || undefined,
     };
 
     const [preDup, existingPreJob] = await Promise.all([

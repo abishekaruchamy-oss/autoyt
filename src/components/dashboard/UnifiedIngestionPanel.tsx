@@ -27,6 +27,7 @@ import {
   UnifiedIngestionJob,
 } from '@/types';
 import { formatRelativeTime } from '@/lib/utils';
+import { authFetch } from '@/lib/clientAuthFetch';
 import {
   MetadataPreviewTarget,
   MetadataPublishModal,
@@ -87,10 +88,40 @@ export function UnifiedIngestionPanel({
   onNotice,
 }: UnifiedIngestionPanelProps) {
   const [sourceFilter, setSourceFilter] = useState<SourceFilter>('ALL');
+  const [recoveringProfileId, setRecoveringProfileId] = useState<string | null>(null);
   const [modalState, setModalState] = useState<{
     target: MetadataPreviewTarget;
     initialMode: 'preview' | 'confirm_publish';
   } | null>(null);
+
+  const handleRecoverProfile = async (
+    profileId: string,
+    action: 'LINK_APIFY_SOURCE' | 'MARK_PUBLIC'
+  ) => {
+    try {
+      setRecoveringProfileId(profileId);
+      const res = await authFetch(`/api/profiles/${encodeURIComponent(profileId)}/recover`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ action, confirmedPublicPrivacy: action === 'MARK_PUBLIC' }),
+      });
+      const data = (await res.json().catch(() => ({}))) as any;
+      if (res.ok && data.success) {
+        onNotice?.({
+          type: 'success',
+          message: data.message || 'Profile ingestion recovery updated.',
+        });
+        onRefresh?.();
+      } else {
+        onNotice?.({
+          type: 'error',
+          message: data.error || 'Failed to update profile ingestion recovery.',
+        });
+      }
+    } finally {
+      setRecoveringProfileId(null);
+    }
+  };
 
   const manualPublishEnabled = Boolean(
     ingestion?.manualPublishing?.isEnabled ?? automation?.manual_publish_enabled
@@ -107,6 +138,12 @@ export function UnifiedIngestionPanel({
     youtubeVideoId: job.youtubeVideoId,
     youtubeVideoUrl: job.youtubeVideoUrl,
     rightsConfirmed: job.rightsConfirmedExplicit ?? job.rightsConfirmed,
+    rightsStatus: job.rightsStatus,
+    rightsDecidedAt: job.rightsDecidedAt ?? null,
+    rightsOperatorIdentity: job.rightsOperatorIdentity ?? null,
+    rightsEvidence: job.rightsEvidence ?? null,
+    publishingEligible: job.publishingEligible,
+    publishingBlockers: job.publishingBlockers,
     originalCaption: job.originalCaption ?? job.titleOrCaption ?? null,
     aiYoutubeTitle: job.aiYoutubeTitle ?? null,
     aiYoutubeDescription: job.aiYoutubeDescription ?? null,
@@ -380,11 +417,88 @@ export function UnifiedIngestionPanel({
           <div className="flex items-center justify-between text-[11px] text-zinc-400 pt-1">
             <span>
               Sources: {sources.profileMonitoring.enabledSources}/{sources.profileMonitoring.configuredSources} on
+              {sources.profileMonitoring.restrictedOrErrorProfiles > 0
+                ? ` · Restricted/Gated: ${sources.profileMonitoring.restrictedOrErrorProfiles}`
+                : ''}
             </span>
             <span>
               {sources.profileMonitoring.apifyConnected ? 'Apify Configured' : 'Apify Idle'}
             </span>
           </div>
+          {sources.profileMonitoring.profiles && sources.profileMonitoring.profiles.length > 0 && (
+            <div className="mt-2 pt-2 border-t border-zinc-800/70 space-y-2">
+              {sources.profileMonitoring.profiles.slice(0, 4).map((prof) => (
+                <div
+                  key={prof.id}
+                  className="p-2 rounded-lg bg-zinc-950/70 border border-zinc-800/80 text-[10px] space-y-1"
+                >
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="font-semibold text-zinc-200">@{prof.username}</span>
+                    <span className="font-mono text-amber-300">{prof.providerAccessStatus}</span>
+                  </div>
+                  <div className="text-zinc-400 flex flex-wrap gap-x-2 gap-y-0.5">
+                    <span>
+                      Account:{' '}
+                      <strong className="text-zinc-200">
+                        {prof.accountPrivacy === 'PUBLIC'
+                          ? `Public${prof.privacySource === 'OPERATOR_CONFIRMED' ? ' (Operator Confirmed)' : ''}`
+                          : prof.accountPrivacy}
+                      </strong>
+                    </span>
+                    <span>
+                      Provider: <strong className="text-zinc-200">{prof.currentProvider || 'public_html'}</strong>
+                    </span>
+                    <span>
+                      Fallback:{' '}
+                      <strong className="text-cyan-300">
+                        {prof.linkedInstagramSourceId ? 'Apify linked' : 'Apify eligible, budget-capped'}
+                      </strong>
+                    </span>
+                  </div>
+                  <div className="text-zinc-500 flex flex-wrap gap-x-2 gap-y-0.5">
+                    <span>
+                      Attempted: {prof.lastAttemptedCheckAt ? formatRelativeTime(prof.lastAttemptedCheckAt) : 'Never'}
+                    </span>
+                    <span>
+                      Succeeded: {prof.lastSuccessfulCheckAt ? formatRelativeTime(prof.lastSuccessfulCheckAt) : 'Never'}
+                    </span>
+                    {prof.nextRetryAt && (
+                      <span className="text-amber-300">
+                        Next retry: {formatRelativeTime(prof.nextRetryAt)}
+                      </span>
+                    )}
+                  </div>
+                  {prof.lastProviderError && (
+                    <div className="text-amber-300/90 break-words">
+                      Error: {prof.lastProviderError}
+                    </div>
+                  )}
+                  <div className="flex items-center gap-1.5 pt-0.5">
+                    {prof.accountPrivacy !== 'PUBLIC' && (
+                      <button
+                        type="button"
+                        disabled={recoveringProfileId === prof.id}
+                        onClick={() => handleRecoverProfile(prof.id, 'MARK_PUBLIC')}
+                        className="px-2 py-0.5 rounded bg-zinc-900 border border-zinc-700 text-emerald-300 hover:bg-zinc-800 disabled:opacity-50"
+                      >
+                        Mark Public
+                      </button>
+                    )}
+                    {!prof.linkedInstagramSourceId && (
+                      <button
+                        type="button"
+                        disabled={recoveringProfileId === prof.id}
+                        onClick={() => handleRecoverProfile(prof.id, 'LINK_APIFY_SOURCE')}
+                        className="px-2 py-0.5 rounded bg-zinc-900 border border-zinc-700 text-cyan-300 hover:bg-zinc-800 disabled:opacity-50"
+                      >
+                        Link Apify Source (Paused)
+                      </button>
+                    )}
+                  </div>
+                </div>
+              ))}
+            </div>
+          )}
         </div>
       </div>
 
@@ -535,14 +649,42 @@ export function UnifiedIngestionPanel({
                       <span className="font-mono text-[11px] text-white truncate max-w-[180px]">
                         {job.contentIdentifier}
                       </span>
-                      {job.rightsConfirmed && (
-                        <span className="text-[10px] text-emerald-400 font-medium">✓ Rights</span>
+                      {job.resolvedProvider && (
+                        <span className="px-1.5 py-0.5 rounded bg-zinc-900 border border-zinc-700 text-zinc-300 text-[10px]">
+                          {job.resolvedProvider}
+                        </span>
                       )}
-                      {job.aiOriginalityStatus === 'PASSED' && (
+                      {job.rightsStatus === 'RIGHTS_CONFIRMED' ||
+                      (job.rightsConfirmed && job.rightsStatus !== 'RIGHTS_REJECTED') ? (
+                        <span className="text-[10px] text-emerald-400 font-medium">
+                          ✓ Rights Confirmed
+                        </span>
+                      ) : job.rightsStatus === 'RIGHTS_REJECTED' ? (
+                        <span className="text-[10px] text-rose-400 font-medium">
+                          ✕ Rights Rejected
+                        </span>
+                      ) : (
+                        <span className="text-[10px] text-amber-300 font-medium">
+                          ⏳ Pending Rights Review
+                        </span>
+                      )}
+                      {job.aiOriginalityStatus === 'PASSED' ? (
                         <span className="px-1.5 py-0.5 rounded bg-cyan-500/10 border border-cyan-500/20 text-cyan-300 text-[10px] font-semibold">
                           AI Verified
                         </span>
+                      ) : (
+                        <span className="px-1.5 py-0.5 rounded bg-zinc-900 border border-zinc-700 text-zinc-400 text-[10px]">
+                          AI: {job.aiGenerationStatus || 'PENDING'} / {job.aiOriginalityStatus || 'PENDING'}
+                        </span>
                       )}
+                      {job.publishingEligible === false &&
+                        job.stage !== 'PUBLISHED' &&
+                        job.publishingBlockers &&
+                        job.publishingBlockers.length > 0 && (
+                          <span className="text-[10px] text-amber-300">
+                            Blocked: {job.publishingBlockers[0]}
+                          </span>
+                        )}
                       {job.aiOriginalityStatus === 'FAILED' && (
                         <span className="px-1.5 py-0.5 rounded bg-rose-500/10 border border-rose-500/20 text-rose-300 text-[10px] font-semibold">
                           Metadata Held
@@ -594,11 +736,13 @@ export function UnifiedIngestionPanel({
                       !job.youtubeVideoId && (
                         <button
                           type="button"
-                          disabled={!manualPublishEnabled}
+                          disabled={!manualPublishEnabled || job.publishingEligible === false}
                           title={
-                            manualPublishEnabled
-                              ? 'Manual Immediate Publishing without modifying schedule'
-                              : 'Manual Publishing Authorization is LOCKED (OFF) on the server'
+                            job.publishingEligible === false
+                              ? `Blocked: ${(job.publishingBlockers || ['Per-Reel rights or AI check required']).join('; ')}`
+                              : !manualPublishEnabled
+                              ? 'Manual Publishing Authorization is LOCKED (OFF) on the server'
+                              : 'Manual Immediate Publishing without modifying schedule'
                           }
                           onClick={() =>
                             setModalState({

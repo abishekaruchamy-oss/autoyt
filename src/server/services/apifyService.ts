@@ -35,6 +35,9 @@ export interface ApifyRunResult {
   startedAt: string;
   finishedAt?: string;
   usageTotalUsd?: number;
+  stats?: {
+    runTimeSecs?: number | null;
+  };
 }
 
 export interface ApifyScraperInput {
@@ -262,6 +265,7 @@ export class ApifyService {
       startedAt: runData.startedAt,
       finishedAt: runData.finishedAt,
       usageTotalUsd: runData.usageTotalUsd || 0,
+      stats: runData.stats,
     };
   }
 

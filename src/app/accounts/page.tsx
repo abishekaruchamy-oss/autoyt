@@ -122,6 +122,32 @@ function ProfilesContent() {
     }
   };
 
+  const handleRecoverProfile = async (
+    id: string,
+    action: 'LINK_APIFY_SOURCE' | 'MARK_PUBLIC'
+  ) => {
+    const res = await fetchJsonWithTimeout<{ success: boolean; message?: string; error?: string }>(
+      `/api/profiles/${id}/recover`,
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ action, confirmedPublicPrivacy: action === 'MARK_PUBLIC' }),
+      }
+    );
+    if (res.ok && res.data?.success) {
+      setBannerNotice({
+        type: 'success',
+        message: res.data.message || 'Ingestion recovery updated (publishing controls untouched).',
+      });
+      await fetchProfiles();
+    } else {
+      setBannerNotice({
+        type: 'error',
+        message: res.error || res.data?.error || 'Ingestion recovery action failed.',
+      });
+    }
+  };
+
   if (loading) {
     return <PageLoadingSkeleton label="Loading Public Profile Manager..." />;
   }
@@ -208,14 +234,35 @@ function ProfilesContent() {
       ) : (
         <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-5">
           {profiles.map((p) => (
-            <ProfileCard
-              key={p.id}
-              profile={p}
-              onActivate={handleActivate}
-              onTogglePause={handleTogglePause}
-              onCheckNow={handleCheckNow}
-              onRemove={handleRemove}
-            />
+            <div key={p.id} className="space-y-2">
+              <ProfileCard
+                profile={p}
+                onActivate={handleActivate}
+                onTogglePause={handleTogglePause}
+                onCheckNow={handleCheckNow}
+                onRemove={handleRemove}
+              />
+              <div className="flex flex-wrap items-center gap-2 px-1">
+                {p.account_privacy !== 'PUBLIC' && (
+                  <button
+                    type="button"
+                    onClick={() => handleRecoverProfile(p.id, 'MARK_PUBLIC')}
+                    className="px-2.5 py-1 rounded-lg bg-zinc-900 hover:bg-zinc-800 border border-zinc-700 text-[11px] font-medium text-emerald-300"
+                  >
+                    Mark Account Public
+                  </button>
+                )}
+                {!p.linked_instagram_source_id && (
+                  <button
+                    type="button"
+                    onClick={() => handleRecoverProfile(p.id, 'LINK_APIFY_SOURCE')}
+                    className="px-2.5 py-1 rounded-lg bg-zinc-900 hover:bg-zinc-800 border border-zinc-700 text-[11px] font-medium text-cyan-300"
+                  >
+                    Link Apify Source (Paused)
+                  </button>
+                )}
+              </div>
+            </div>
           ))}
         </div>
       )}

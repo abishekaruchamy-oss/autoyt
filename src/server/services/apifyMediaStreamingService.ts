@@ -29,6 +29,26 @@ export interface ArchiveReelResult {
   error?: string;
 }
 
+export interface RecoverCdnOptions {
+  idempotencyKey?: string;
+  estimatedChargeUsd?: number;
+  pollIntervalMs?: number;
+  maxPollAttempts?: number;
+}
+
+const inFlightCdnRecoveries = new Map<
+  string,
+  Promise<{
+    success: boolean;
+    freshUrl?: string;
+    reservationId?: string;
+    runId?: string;
+    code?: string;
+    timedOut?: boolean;
+    error?: string;
+  }>
+>();
+
 export class ApifyMediaStreamingService {
   /**
    * Tests whether a signed Meta CDN URL is currently active and reachable.
@@ -58,66 +78,242 @@ export class ApifyMediaStreamingService {
 
   /**
    * Recovers a fresh signed CDN video URL for an expired Reel via a single targeted Apify scrape.
+   * Uses atomic D1 budget reservation, unique idempotency keys, and deterministic settlement
+   * across success, failure, timeout, and interrupted polling.
    */
   static async recoverFreshCdnUrl(
     shortcode: string,
     source: InstagramSource,
     account: ApifyAccount,
-    fetchFn: typeof fetch = fetch
-  ): Promise<{ success: boolean; freshUrl?: string; error?: string }> {
-    const budgetSummary = await Repository.getApifyMonthlyBudgetSummary(account.id);
-    const effectiveLimit = Math.min(account.monthly_budget_usd || 5.0, 5.0);
-    if (budgetSummary.accountSpentUsd >= effectiveLimit || budgetSummary.monthlyRemainingUsd <= 0) {
-      return {
-        success: false,
-        error: `Monthly Apify budget limit reached ($${budgetSummary.monthlySpentUsd.toFixed(2)} / $${budgetSummary.hardMonthlyCeilingUsd.toFixed(2)}). URL recovery skipped.`,
-      };
+    fetchFn: typeof fetch = fetch,
+    options: RecoverCdnOptions = {}
+  ): Promise<{
+    success: boolean;
+    freshUrl?: string;
+    reservationId?: string;
+    runId?: string;
+    code?: string;
+    timedOut?: boolean;
+    error?: string;
+  }> {
+    const cleanShortcode = shortcode.trim();
+    const idempotencyKey =
+      options.idempotencyKey?.trim() || `cdn_rec_${cleanShortcode}_${randomUUID()}`;
+    const flightKey = `${account.id}:${cleanShortcode}:${idempotencyKey}`;
+
+    const existingFlight = inFlightCdnRecoveries.get(flightKey);
+    if (existingFlight) {
+      return existingFlight;
     }
 
-    const plainToken = decryptToken(account.encrypted_api_token);
-    const actorId = source.scraper_actor_id || 'apify/instagram-scraper';
+    const work = (async () => {
+      const estimatedChargeUsd = Math.max(
+        0.005,
+        Math.min(0.1, Number(options.estimatedChargeUsd ?? 0.02))
+      );
+      const actorId = source.scraper_actor_id || 'apify/instagram-scraper';
+      const pollIntervalMs = Math.max(0, Math.min(5000, Number(options.pollIntervalMs ?? 2000)));
+      const maxPollAttempts = Math.max(1, Math.min(20, Number(options.maxPollAttempts ?? 15)));
 
-    const input = {
-      directUrls: [`https://www.instagram.com/reel/${shortcode}/`],
-      resultsType: 'reels' as const,
-      resultsLimit: 1,
-    };
+      let reservationId: string;
+      let reservedChargeUsd: number;
+      try {
+        const reservation = await Repository.reserveApifyBudgetAtomic({
+          accountId: account.id,
+          actorId,
+          shortcode: cleanShortcode,
+          estimatedChargeUsd,
+          idempotencyKey,
+        });
 
+        if (!reservation.reserved) {
+          return {
+            success: false,
+            code: reservation.code,
+            error: reservation.reason,
+          };
+        }
+
+        if (reservation.alreadyReserved) {
+          return {
+            success: false,
+            reservationId: reservation.reservationId,
+            code: 'DUPLICATE_RECOVERY_REQUEST',
+            error: `Recovery request with idempotency key '${idempotencyKey}' already reserved budget; skipped duplicate run.`,
+          };
+        }
+
+        reservationId = reservation.reservationId;
+        reservedChargeUsd = reservation.reservedChargeUsd;
+      } catch (budgetErr: any) {
+        // Fail closed when budget cannot be confirmed
+        return {
+          success: false,
+          code: 'APIFY_BUDGET_UNCONFIRMED',
+          error: `Fail-closed: Unable to confirm/reserve Apify budget (${budgetErr?.message || String(budgetErr)}).`,
+        };
+      }
+
+      let startedRunId: string | null = null;
+      let datasetId: string | null = null;
+      let settled = false;
+
+      const settleReservation = async (
+        runId: string,
+        actualUsd: number,
+        datasetItemsCount: number,
+        durationSeconds?: number | null
+      ) => {
+        if (settled) return;
+        settled = true;
+        await Repository.finalizeApifyBudgetReservation({
+          reservationId,
+          accountId: account.id,
+          runId,
+          reservedChargeUsd,
+          actualChargeUsd: actualUsd,
+          datasetItemsCount,
+          durationSeconds,
+        });
+      };
+
+      const input = {
+        directUrls: [`https://www.instagram.com/reel/${cleanShortcode}/`],
+        resultsType: 'reels' as const,
+        resultsLimit: 1,
+      };
+
+      try {
+        const plainToken = decryptToken(account.encrypted_api_token);
+        const run = await ApifyService.startActorRun(plainToken, actorId, input, { fetchFn });
+        startedRunId = run.runId;
+        datasetId = run.defaultDatasetId;
+
+        let runStatus = await ApifyService.getRunStatus(plainToken, startedRunId, fetchFn);
+        let attempts = 0;
+        while (
+          (runStatus.status === 'RUNNING' || runStatus.status === 'READY') &&
+          attempts < maxPollAttempts
+        ) {
+          if (pollIntervalMs > 0) {
+            await new Promise((r) => setTimeout(r, pollIntervalMs));
+          }
+          runStatus = await ApifyService.getRunStatus(plainToken, startedRunId, fetchFn);
+          attempts++;
+        }
+
+        const billedUsd =
+          typeof runStatus.usageTotalUsd === 'number' && runStatus.usageTotalUsd > 0
+            ? runStatus.usageTotalUsd
+            : reservedChargeUsd;
+
+        if (runStatus.status === 'TIMED_OUT' || runStatus.status === 'RUNNING' || runStatus.status === 'READY') {
+          await settleReservation(
+            startedRunId,
+            billedUsd,
+            0,
+            runStatus.stats?.runTimeSecs ?? null
+          );
+          return {
+            success: false,
+            reservationId,
+            runId: startedRunId,
+            timedOut: true,
+            code: 'APIFY_RUN_TIMEOUT',
+            error: `Apify recovery run ${startedRunId} ended in ${runStatus.status}; budget reservation reconciled ($${billedUsd.toFixed(4)}).`,
+          };
+        }
+
+        if (runStatus.status !== 'SUCCEEDED') {
+          const failureUsd =
+            typeof runStatus.usageTotalUsd === 'number' && runStatus.usageTotalUsd > 0
+              ? runStatus.usageTotalUsd
+              : 0;
+          await settleReservation(
+            startedRunId,
+            failureUsd,
+            0,
+            runStatus.stats?.runTimeSecs ?? null
+          );
+          return {
+            success: false,
+            reservationId,
+            runId: startedRunId,
+            code: 'APIFY_RUN_FAILED',
+            error: `Apify recovery run ${startedRunId} finished with status ${runStatus.status}.`,
+          };
+        }
+
+        const resolvedDatasetId = runStatus.defaultDatasetId || datasetId;
+        const items = await ApifyService.getDatasetItems(plainToken, resolvedDatasetId, {
+          limit: 1,
+          fetchFn,
+        });
+
+        await settleReservation(
+          startedRunId,
+          billedUsd,
+          items.length,
+          runStatus.stats?.runTimeSecs ?? null
+        );
+
+        if (!items || items.length === 0 || !items[0].videoUrl) {
+          return {
+            success: false,
+            reservationId,
+            runId: startedRunId,
+            error: 'Apify did not return a valid videoUrl for shortcode.',
+          };
+        }
+
+        const freshUrl = items[0].videoUrl;
+        if (!NewReelMonitorService.isPermittedMetaCdnUrl(freshUrl)) {
+          return {
+            success: false,
+            reservationId,
+            runId: startedRunId,
+            error: 'Returned fresh URL failed SSRF hostname validation.',
+          };
+        }
+
+        // Preserve existing per-Reel rights_status/rights_confirmed — never reconstruct rights
+        await Repository.updateMasterReelStatus(cleanShortcode, {
+          video_url: freshUrl,
+          acquisition_status: 'PENDING',
+          apify_account_id: account.id,
+          apify_run_id: startedRunId,
+          apify_dataset_id: resolvedDatasetId,
+        });
+
+        return {
+          success: true,
+          freshUrl,
+          reservationId,
+          runId: startedRunId,
+        };
+      } catch (err: any) {
+        if (!settled) {
+          // Interrupted polling or network error after run started retains conservative reserve,
+          // while pre-start failure releases reservation back to $0.00.
+          const fallbackUsd = startedRunId ? reservedChargeUsd : 0;
+          await settleReservation(startedRunId || `failed_${idempotencyKey}`, fallbackUsd, 0).catch(
+            () => {}
+          );
+        }
+        return {
+          success: false,
+          reservationId,
+          runId: startedRunId || undefined,
+          error: `Failed to refresh expired URL: ${err.message}`,
+        };
+      }
+    })();
+
+    inFlightCdnRecoveries.set(flightKey, work);
     try {
-      const run = await ApifyService.startActorRun(plainToken, actorId, input, { fetchFn });
-
-      // Poll until finished (max 30s)
-      let runStatus = await ApifyService.getRunStatus(plainToken, run.runId, fetchFn);
-      let attempts = 0;
-      while (runStatus.status === 'RUNNING' && attempts < 15) {
-        await new Promise((r) => setTimeout(r, 2000));
-        runStatus = await ApifyService.getRunStatus(plainToken, run.runId, fetchFn);
-        attempts++;
-      }
-
-      const items = await ApifyService.getDatasetItems(plainToken, run.defaultDatasetId, {
-        limit: 1,
-        fetchFn,
-      });
-
-      if (!items || items.length === 0 || !items[0].videoUrl) {
-        return { success: false, error: 'Apify did not return a valid videoUrl for shortcode.' };
-      }
-
-      const freshUrl = items[0].videoUrl;
-      if (!NewReelMonitorService.isPermittedMetaCdnUrl(freshUrl)) {
-        return { success: false, error: 'Returned fresh URL failed SSRF hostname validation.' };
-      }
-
-      // Update short-lived URL in database
-      await Repository.updateMasterReelStatus(shortcode, {
-        video_url: freshUrl,
-        acquisition_status: 'PENDING',
-      });
-
-      return { success: true, freshUrl };
-    } catch (err: any) {
-      return { success: false, error: `Failed to refresh expired URL: ${err.message}` };
+      return await work;
+    } finally {
+      inFlightCdnRecoveries.delete(flightKey);
     }
   }
 

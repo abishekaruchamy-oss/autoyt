@@ -218,6 +218,62 @@ export const publicResolverCircuitBreaker = new ProviderCircuitBreaker(
   60000
 );
 
+/**
+ * Computes bounded exponential backoff with jitter: 15m -> 1h -> 6h -> 24h max (+/-15% jitter).
+ */
+export function computeBoundedRetryBackoffMs(
+  consecutiveFailures: number,
+  retryAfterSeconds?: number,
+  jitterSeed: number = Math.random()
+): number {
+  if (typeof retryAfterSeconds === 'number' && retryAfterSeconds > 0) {
+    return Math.min(24 * 60 * 60 * 1000, Math.max(1000, retryAfterSeconds * 1000));
+  }
+  const scheduleMinutes = [15, 60, 360, 1440];
+  const idx = Math.min(scheduleMinutes.length - 1, Math.max(0, consecutiveFailures - 1));
+  const baseMs = scheduleMinutes[idx] * 60 * 1000;
+  const clampedSeed = Math.max(0, Math.min(1, jitterSeed));
+  return Math.round(baseMs * (0.85 + clampedSeed * 0.3));
+}
+
+export async function canExecutePublicCircuitD1(
+  nowMs: number = Date.now()
+): Promise<{ allowed: boolean; retryAfterSeconds?: number; reason?: string }> {
+  const mem = publicResolverCircuitBreaker.canExecute();
+  if (!mem.allowed) return mem;
+
+  const d1Check = await Repository.canExecuteProviderCircuit('PUBLIC_IG_NATIVE', nowMs);
+  if (!d1Check.allowed) {
+    return {
+      allowed: false,
+      retryAfterSeconds: d1Check.retryAfterSeconds,
+      reason: d1Check.reason,
+    };
+  }
+  return { allowed: true };
+}
+
+export async function recordPublicCircuitSuccessD1(nowMs: number = Date.now()): Promise<void> {
+  publicResolverCircuitBreaker.recordSuccess();
+  await Repository.recordProviderCircuitSuccess('PUBLIC_IG_NATIVE', nowMs);
+}
+
+export async function recordPublicCircuitFailureD1(
+  failureType: 'RATE_LIMITED' | 'LOGIN_GATED' | 'ACCESS_RESTRICTED' | 'ERROR',
+  retryAfterSeconds?: number,
+  reason?: string,
+  nowMs: number = Date.now()
+): Promise<void> {
+  publicResolverCircuitBreaker.recordFailure(failureType, retryAfterSeconds, reason);
+  await Repository.recordProviderCircuitFailure('PUBLIC_IG_NATIVE', {
+    failureType,
+    reason: reason || failureType,
+    retryAfterSeconds,
+    failureThreshold: 3,
+    nowMs,
+  });
+}
+
 
 export interface QueueHeartbeatContext {
   itemId: string;

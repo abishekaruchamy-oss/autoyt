@@ -15,6 +15,7 @@ import crypto from 'node:crypto';
 import { Repository } from '../db/repository';
 import { PipelineService } from '../services/pipelineService';
 import { GlobalPublishingGateService } from '../services/globalPublishingGateService';
+import { evaluatePerReelRights } from '../services/rightsPolicyService';
 import {
   AutomationBatch,
   AutomationBatchItem,
@@ -406,7 +407,26 @@ export class SequentialSchedulerService {
         error?: string;
       };
 
-      if (options?.mock) {
+      // Enforce explicit per-Reel rights check before either mock/live execution
+      const [existingMasterReel, existingUploadJob] = await Promise.all([
+        Repository.getMasterReelByShortcode(pendingItem.shortcode),
+        pendingItem.job_id
+          ? Repository.getUploadJobById(pendingItem.job_id)
+          : Repository.getUploadJobByShortcode(pendingItem.shortcode),
+      ]);
+      const itemRightsSource =
+        pendingItem.rights_status === 'RIGHTS_REJECTED' ||
+        pendingItem.rights_status === 'RIGHTS_CONFIRMED'
+          ? pendingItem
+          : existingUploadJob || existingMasterReel || pendingItem;
+      const schedRightsEval = evaluatePerReelRights(itemRightsSource);
+
+      if (options?.mock && itemRightsSource.rights_status === 'RIGHTS_REJECTED') {
+        uploadResult = {
+          success: false,
+          error: schedRightsEval.reason,
+        };
+      } else if (options?.mock) {
         // Mock execution mode (strictly in-memory, zero network / zero SSD)
         if (options.mockFailOnShortcode === pendingItem.shortcode) {
           if (options.mockFailStage === 'DRIVE') {
@@ -435,6 +455,11 @@ export class SequentialSchedulerService {
             jobId: undefined,
           };
         }
+      } else if (!schedRightsEval.allowed) {
+        uploadResult = {
+          success: false,
+          error: schedRightsEval.reason,
+        };
       } else {
         // Live production / staging execution via PipelineService
         try {
@@ -443,6 +468,8 @@ export class SequentialSchedulerService {
             {
               reelUrl: pendingItem.original_url,
               confirmedRights: true,
+              rightsEvidence: itemRightsSource.rights_evidence || undefined,
+              rightsOperatorIdentity: itemRightsSource.rights_operator_identity || undefined,
             },
             {
               mockStream: false,

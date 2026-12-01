@@ -7,6 +7,7 @@ import {
   ProfileMonitoringStatus,
 } from '@/types';
 import { stripCreatorAttribution, cleanYouTubeTitle } from '../metadata/TopicMetadataService';
+import { readBoundedText } from '../media/streamValidation';
 
 /**
  * Validates that an outbound destination URL is a permitted, secure Instagram HTTPS URL.
@@ -140,32 +141,6 @@ export function formatCaptionForYouTube(caption: string, _username?: string): {
 }
 
 /**
- * Helper to stream response text safely with bounded memory limit (default 2MB)
- */
-async function readBoundedText(response: Response, maxBytes: number = 2 * 1024 * 1024): Promise<string> {
-  if (!response.body) {
-    return '';
-  }
-  const reader = response.body.getReader();
-  const decoder = new TextDecoder();
-  let received = 0;
-  let text = '';
-
-  while (true) {
-    const { done, value } = await reader.read();
-    if (done) break;
-    received += value.byteLength;
-    if (received > maxBytes) {
-      await reader.cancel();
-      text += decoder.decode(value.subarray(0, maxBytes - (received - value.byteLength)), { stream: false });
-      break;
-    }
-    text += decoder.decode(value, { stream: true });
-  }
-  return text;
-}
-
-/**
  * Standard Permitted Public Web Adapter
  * Probes public profile URLs with Cloudflare Worker native fetch.
  * Complies strictly with anti-bypass, SSRF protection, and terms-of-service rules.
@@ -234,6 +209,9 @@ export class StandardPublicWebAdapter implements IMonitoringAdapter {
                 username,
                 profile_url: cleanUrl,
                 status: 'ERROR',
+                account_privacy: 'UNKNOWN',
+                provider_access_status: 'TRANSIENT_ERROR',
+                privacy_source: 'UNVERIFIED',
                 status_reason: `Unsafe redirect rejected: ${redirectValidation.error}`,
                 status_code: statusCode,
                 checked_at: checkedAt,
@@ -245,6 +223,9 @@ export class StandardPublicWebAdapter implements IMonitoringAdapter {
               username,
               profile_url: cleanUrl,
               status: 'ERROR',
+              account_privacy: 'UNKNOWN',
+              provider_access_status: 'TRANSIENT_ERROR',
+              privacy_source: 'UNVERIFIED',
               status_reason: 'Invalid redirect location header received from server.',
               status_code: statusCode,
               checked_at: checkedAt,
@@ -262,6 +243,9 @@ export class StandardPublicWebAdapter implements IMonitoringAdapter {
           username,
           profile_url: cleanUrl,
           status: 'RESTRICTED',
+          account_privacy: 'UNKNOWN',
+          provider_access_status: 'LOGIN_GATED',
+          privacy_source: 'UNVERIFIED',
           status_reason: isLoginRedirect
             ? 'Instagram redirected to login wall. Public unauthenticated access is gated by the platform.'
             : `Instagram redirected to ${location || 'another page'} (HTTP ${statusCode}).`,
@@ -276,6 +260,9 @@ export class StandardPublicWebAdapter implements IMonitoringAdapter {
           username,
           profile_url: cleanUrl,
           status: 'NOT_FOUND',
+          account_privacy: 'UNKNOWN',
+          provider_access_status: 'NOT_FOUND',
+          privacy_source: 'UNVERIFIED',
           status_reason: 'Profile not found (HTTP 404). Check spelling.',
           status_code: statusCode,
           checked_at: checkedAt,
@@ -288,6 +275,9 @@ export class StandardPublicWebAdapter implements IMonitoringAdapter {
           username,
           profile_url: cleanUrl,
           status: 'RESTRICTED',
+          account_privacy: 'UNKNOWN',
+          provider_access_status: 'RATE_LIMITED',
+          privacy_source: 'UNVERIFIED',
           status_reason: 'Rate limit encountered from Instagram public gateway.',
           status_code: statusCode,
           checked_at: checkedAt,
@@ -300,7 +290,10 @@ export class StandardPublicWebAdapter implements IMonitoringAdapter {
           username,
           profile_url: cleanUrl,
           status: 'RESTRICTED',
-          status_reason: 'Access forbidden (HTTP 403). Public access may be restricted or blocked.',
+          account_privacy: 'UNKNOWN',
+          provider_access_status: 'LOGIN_GATED',
+          privacy_source: 'UNVERIFIED',
+          status_reason: 'Access forbidden (HTTP 403). Unauthenticated gateway access is restricted; account privacy unverified.',
           status_code: statusCode,
           checked_at: checkedAt,
         };
@@ -312,6 +305,9 @@ export class StandardPublicWebAdapter implements IMonitoringAdapter {
           username,
           profile_url: cleanUrl,
           status: 'ERROR',
+          account_privacy: 'UNKNOWN',
+          provider_access_status: 'TRANSIENT_ERROR',
+          privacy_source: 'UNVERIFIED',
           status_reason: `Instagram server error (HTTP ${statusCode}).`,
           status_code: statusCode,
           checked_at: checkedAt,
@@ -324,13 +320,16 @@ export class StandardPublicWebAdapter implements IMonitoringAdapter {
           username,
           profile_url: cleanUrl,
           status: 'ERROR',
+          account_privacy: 'UNKNOWN',
+          provider_access_status: 'TRANSIENT_ERROR',
+          privacy_source: 'UNVERIFIED',
           status_reason: `HTTP ${statusCode} response received from Instagram.`,
           status_code: statusCode,
           checked_at: checkedAt,
         };
       }
 
-      const body = await readBoundedText(res, 2 * 1024 * 1024);
+      const { text: body } = await readBoundedText(res, 2 * 1024 * 1024);
 
       const isLoginWallShell =
         body.includes('/accounts/login/') ||
@@ -378,7 +377,32 @@ export class StandardPublicWebAdapter implements IMonitoringAdapter {
           username,
           profile_url: cleanUrl,
           status: 'RESTRICTED',
+          account_privacy: 'UNKNOWN',
+          provider_access_status: 'LOGIN_GATED',
+          privacy_source: 'UNVERIFIED',
           status_reason: 'Instagram returned a login-gated page shell. Unauthenticated access is restricted.',
+          status_code: 200,
+          avatar_url: avatarUrl,
+          display_name: displayName,
+          checked_at: checkedAt,
+        };
+      }
+
+      const hasVerifiedPrivateEvidence =
+        !isLoginWallShell &&
+        (/"is_private"\s*:\s*true/i.test(body) ||
+          /This [Aa]ccount is [Pp]rivate/i.test(body));
+
+      if (hasVerifiedPrivateEvidence) {
+        return {
+          accessible: false,
+          username,
+          profile_url: cleanUrl,
+          status: 'RESTRICTED',
+          account_privacy: 'PRIVATE',
+          provider_access_status: 'PRIVATE',
+          privacy_source: 'PRIVACY_VERIFIED',
+          status_reason: 'Profile page confirmed account privacy is set to Private.',
           status_code: 200,
           avatar_url: avatarUrl,
           display_name: displayName,
@@ -391,6 +415,9 @@ export class StandardPublicWebAdapter implements IMonitoringAdapter {
         username,
         profile_url: cleanUrl,
         status: 'ACTIVE',
+        account_privacy: 'PUBLIC',
+        provider_access_status: 'ACCESSIBLE',
+        privacy_source: 'PUBLIC_META',
         status_reason: hasMeta
           ? 'Public profile accessible with metadata.'
           : 'Profile page connected (HTTP 200). Ready for authorized media updates.',
@@ -410,6 +437,9 @@ export class StandardPublicWebAdapter implements IMonitoringAdapter {
         username,
         profile_url: cleanUrl,
         status: 'ERROR',
+        account_privacy: 'UNKNOWN',
+        provider_access_status: 'TRANSIENT_ERROR',
+        privacy_source: 'UNVERIFIED',
         status_reason: isTimeout
           ? 'Connection timed out after 8 seconds.'
           : `Network error: ${err instanceof Error ? err.message : String(err)}`,

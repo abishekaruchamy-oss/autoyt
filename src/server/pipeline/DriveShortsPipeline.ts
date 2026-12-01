@@ -30,6 +30,7 @@ import {
 import { TopicMetadataService } from '../metadata/TopicMetadataService';
 import { DriveFifoQueueService } from '../queue/DriveFifoQueueService';
 import { GlobalDuplicatePreventionService } from '../services/globalDuplicatePreventionService';
+import { evaluatePerReelRights } from '../services/rightsPolicyService';
 import { signUploadReceipt } from '../backfill/uploadProvenance';
 
 export interface PublishVideoOptions {
@@ -118,6 +119,31 @@ export class DriveShortsPipeline {
         queueItem.drive_filename,
         queueItem.drive_file_id
       );
+
+    // Scheduled publishing independently checks per-Reel rights when linked to an Instagram shortcode record
+    if (!mock && derivedShortcode && !derivedShortcode.startsWith('drv_')) {
+      const [masterReel, uploadJob] = await Promise.all([
+        Repository.getMasterReelByShortcode(derivedShortcode),
+        Repository.getUploadJobByShortcode(derivedShortcode),
+      ]);
+      const rightsRecord = uploadJob || masterReel;
+      if (rightsRecord) {
+        const rightsEval = evaluatePerReelRights(rightsRecord);
+        if (!rightsEval.allowed) {
+          await DriveFifoQueueService.releaseVideoLease(
+            queueItem.drive_file_id,
+            options.leaseToken || queueItem.lease_token || '',
+            false,
+            rightsEval.reason
+          ).catch(() => {});
+          return {
+            success: false,
+            driveFileId: queueItem.drive_file_id,
+            error: rightsEval.reason,
+          };
+        }
+      }
+    }
     const dupCheck = await GlobalDuplicatePreventionService.checkGlobalDuplicate(derivedShortcode);
     if (dupCheck.isDuplicate) {
       if (dupCheck.status === 'RECONCILIATION_REQUIRED') {

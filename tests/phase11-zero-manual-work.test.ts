@@ -341,6 +341,8 @@ async function runTests() {
         reelUrl: 'https://www.instagram.com/reel/Df22NkrBxal/',
         directVideoUrl: sampleMp4,
         captionOverride: 'He Skydived Without A Parachute 😱 | Credit: @zackdfilms',
+        confirmedRights: true,
+        rightsEvidence: 'Phase 11.0 automated pipeline test confirmation',
       },
       { nowMs: Date.UTC(2027, 0, 15, 6, 35, 0) } // 2027-01-15 12:05 IST (isolated from mockData dates)
     );
@@ -356,6 +358,8 @@ async function runTests() {
     // Duplicate submission must return the same completed job without re-uploading
     const duplicate = await PipelineService.processSubmission({
       reelUrl: 'https://www.instagram.com/reels/Df22NkrBxal/?utm_source=ig_web_copy_link',
+      confirmedRights: true,
+      rightsEvidence: 'Phase 11.0 duplicate check confirmation',
     });
     assert.strictEqual(duplicate.id, completed.id, 'Duplicate submission must return existing job ID');
     assert.strictEqual(ytUploadsCount, 1, 'Duplicate submission must NOT trigger a second YouTube upload');

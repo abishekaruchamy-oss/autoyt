@@ -28,6 +28,7 @@ import {
 import { Repository } from '../db/repository';
 import { GlobalDuplicatePreventionService } from '../services/globalDuplicatePreventionService';
 import { MAX_APIFY_MONTHLY_BUDGET_USD } from '../services/apifyService';
+import { evaluatePerReelRights } from '../services/rightsPolicyService';
 
 export interface SubmissionStageSummary {
   urlAccepted: boolean;
@@ -313,7 +314,15 @@ export function normalizeUploadJob(
   const sourceType: UnifiedIngestionSourceType = isProfileSource
     ? 'PROFILE_MONITOR'
     : 'DIRECT_REEL_URL';
-  const rightsConfirmed = Boolean(job.rights_confirmed || options.rightsDeclaration?.status === 'ACTIVE');
+  const rightsEval = evaluatePerReelRights(job);
+  const rightsConfirmed = rightsEval.allowed;
+  const aiVerified =
+    job.ai_generation_status === 'COMPLETED' && job.ai_originality_status === 'PASSED';
+  const publishingBlockers: string[] = [];
+  if (!job.drive_file_id) publishingBlockers.push('Drive archive missing');
+  if (!rightsConfirmed) publishingBlockers.push(rightsEval.code);
+  if (!aiVerified) publishingBlockers.push(`AI originality ${job.ai_originality_status || 'PENDING'}`);
+  if (job.youtube_video_id) publishingBlockers.push('Already published');
 
   return {
     id: job.id,
@@ -328,11 +337,12 @@ export function normalizeUploadJob(
     acquisitionStatus: mapped.acquisitionStatus,
     stage: mapped.stage,
     rightsConfirmed,
-    rightsProvenance: job.rights_confirmed
-      ? 'Job rights confirmed (per-submission / standing policy)'
-      : options.rightsDeclaration?.status === 'ACTIVE'
-      ? `Standing declaration v${options.rightsDeclaration.policy_version}`
-      : 'Unconfirmed',
+    rightsProvenance:
+      rightsEval.code === 'RIGHTS_CONFIRMED'
+        ? job.rights_evidence || 'Explicit per-Reel rights confirmed'
+        : rightsEval.code === 'RIGHTS_REJECTED'
+        ? 'Per-Reel rights rejected'
+        : 'Pending explicit per-Reel rights review',
     duplicateFingerprint: buildDuplicateFingerprint({
       shortcode,
       driveFileId: job.drive_file_id,
@@ -373,7 +383,13 @@ export function normalizeUploadJob(
     aiOriginalityStatus: job.ai_originality_status ?? null,
     aiOriginalityReason: job.ai_originality_reason ?? null,
     publishingMode: job.publishing_mode ?? null,
-    rightsConfirmedExplicit: Boolean(job.rights_confirmed),
+    rightsConfirmedExplicit: rightsConfirmed,
+    rightsStatus: rightsEval.effectiveStatus,
+    rightsDecidedAt: job.rights_decided_at ?? null,
+    rightsOperatorIdentity: job.rights_operator_identity ?? null,
+    rightsEvidence: job.rights_evidence ?? null,
+    publishingEligible: Boolean(job.drive_file_id && !job.youtube_video_id && rightsConfirmed && aiVerified),
+    publishingBlockers,
   };
 }
 
@@ -411,6 +427,16 @@ export function normalizeMasterReel(
     processingStatus = 'FAILED';
   }
 
+  const masterRightsEval = evaluatePerReelRights(reel);
+  const masterRightsConfirmed = masterRightsEval.allowed;
+  const masterAiVerified =
+    reel.ai_generation_status === 'COMPLETED' && reel.ai_originality_status === 'PASSED';
+  const masterBlockers: string[] = [];
+  if (!reel.drive_file_id) masterBlockers.push('Drive archive missing');
+  if (!masterRightsConfirmed) masterBlockers.push(masterRightsEval.code);
+  if (!masterAiVerified) masterBlockers.push(`AI originality ${reel.ai_originality_status || 'PENDING'}`);
+  if (reel.youtube_video_id) masterBlockers.push('Already published');
+
   return {
     id: reel.id,
     sourceType: 'PROFILE_MONITOR',
@@ -420,12 +446,13 @@ export function normalizeMasterReel(
     updatedAt: reel.updated_at,
     acquisitionStatus: `${reel.discovery_workflow}:${reel.acquisition_status}`,
     stage,
-    rightsConfirmed: Boolean(reel.rights_confirmed || options.rightsDeclaration?.status === 'ACTIVE'),
-    rightsProvenance: reel.rights_confirmed
-      ? 'Monitored public source declaration confirmed'
-      : options.rightsDeclaration?.status === 'ACTIVE'
-      ? `Standing declaration v${options.rightsDeclaration.policy_version}`
-      : 'Pending rights verification',
+    rightsConfirmed: masterRightsConfirmed,
+    rightsProvenance:
+      masterRightsEval.code === 'RIGHTS_CONFIRMED'
+        ? reel.rights_evidence || 'Explicit per-Reel rights confirmed'
+        : masterRightsEval.code === 'RIGHTS_REJECTED'
+        ? 'Per-Reel rights rejected'
+        : 'Pending explicit per-Reel rights review',
     duplicateFingerprint: buildDuplicateFingerprint({
       shortcode: reel.shortcode,
       driveFileId: reel.drive_file_id,
@@ -440,7 +467,20 @@ export function normalizeMasterReel(
     youtubeVideoId: reel.youtube_video_id || null,
     youtubeVideoUrl: reel.youtube_video_url || null,
     canonicalUrl: reel.canonical_url,
-    titleOrCaption: reel.caption || `Reel #${reel.shortcode}`,
+    titleOrCaption: reel.ai_youtube_title || reel.caption || `Reel #${reel.shortcode}`,
+    aiYoutubeTitle: reel.ai_youtube_title ?? null,
+    aiGenerationStatus: reel.ai_generation_status ?? null,
+    aiOriginalityStatus: reel.ai_originality_status ?? null,
+    publishingMode: reel.publishing_mode ?? null,
+    rightsConfirmedExplicit: masterRightsConfirmed,
+    rightsStatus: masterRightsEval.effectiveStatus,
+    rightsDecidedAt: reel.rights_decided_at ?? null,
+    rightsOperatorIdentity: reel.rights_operator_identity ?? null,
+    rightsEvidence: reel.rights_evidence ?? null,
+    publishingEligible: Boolean(
+      reel.drive_file_id && !reel.youtube_video_id && masterRightsConfirmed && masterAiVerified
+    ),
+    publishingBlockers: masterBlockers,
   };
 }
 
@@ -714,6 +754,24 @@ export class UnifiedIngestionService {
           totalReelsDiscovered: sources.reduce((sum, s) => sum + (s.total_reels_discovered || 0), 0) +
             profiles.reduce((sum, p) => sum + (p.reels_detected_count || 0), 0),
           apifyConnected: activeApifyAccounts.length > 0,
+          profiles: profiles.map((p) => ({
+            id: p.id,
+            username: p.username,
+            status: p.status,
+            accountPrivacy: p.account_privacy || 'UNKNOWN',
+            providerAccessStatus:
+              p.provider_access_status ||
+              (p.status === 'ACTIVE' ? 'ACCESSIBLE' : p.status === 'ERROR' ? 'TRANSIENT_ERROR' : 'LOGIN_GATED'),
+            privacySource: p.privacy_source ?? null,
+            currentProvider: p.current_provider ?? null,
+            lastProviderError: p.last_provider_error ?? (p.status !== 'ACTIVE' && p.status !== 'PAUSED' ? p.status_reason : null),
+            lastAttemptedCheckAt: p.last_attempted_check_at ?? p.last_checked_at ?? null,
+            lastSuccessfulCheckAt: p.last_successful_check_at ?? null,
+            nextRetryAt: p.next_retry_at ?? null,
+            consecutiveFailures: p.consecutive_failures ?? 0,
+            linkedInstagramSourceId: p.linked_instagram_source_id ?? null,
+            reelsDetectedCount: p.reels_detected_count || 0,
+          })),
         },
       },
       stages: {
@@ -746,6 +804,10 @@ export class UnifiedIngestionService {
         declaredAt: rightsDecl?.declared_at || null,
         confirmedJobsCount: allJobs.filter((j) => j.rightsConfirmed).length,
         unconfirmedJobsCount: allJobs.filter((j) => !j.rightsConfirmed).length,
+        pendingReviewCount: allJobs.filter(
+          (j) => (j.rightsStatus || 'PENDING_RIGHTS_REVIEW') === 'PENDING_RIGHTS_REVIEW'
+        ).length,
+        rejectedRightsCount: allJobs.filter((j) => j.rightsStatus === 'RIGHTS_REJECTED').length,
       },
       apifyBudget: {
         hardMonthlyCeilingUsd: hardLimit,

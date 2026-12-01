@@ -353,9 +353,17 @@ export function ApifyAccountsSection() {
                       <strong className="text-zinc-200">
                         ${acc.current_month_usage_usd.toFixed(3)}
                       </strong>{' '}
-                      / ${acc.monthly_budget_usd.toFixed(2)}
+                      / ${acc.monthly_budget_usd.toFixed(2)}{' '}
+                      <span className="text-zinc-500">
+                        (Remaining: ${Math.max(0, acc.monthly_budget_usd - acc.current_month_usage_usd).toFixed(3)})
+                      </span>
                     </span>
                   </div>
+                  {acc.last_error && (
+                    <div className="mt-1.5 text-[11px] text-amber-300 bg-amber-500/10 border border-amber-500/20 rounded-lg px-2 py-1 break-words">
+                      Last Apify Error: {acc.last_error}
+                    </div>
+                  )}
                 </div>
 
                 <div className="flex items-center gap-2 self-end sm:self-auto">

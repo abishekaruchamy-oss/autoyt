@@ -325,6 +325,8 @@ async function runPhase9Tests() {
       drive_file_url: 'https://drive.google.com/file/d/drv_ai_001/view',
       status: 'STORED_IN_DRIVE',
       rights_confirmed: true,
+      rights_status: 'RIGHTS_CONFIRMED',
+      rights_evidence: 'Phase 9 test fixture explicit rights confirmation',
     });
 
     const regenRes1 = await regenerateRoute.POST(
@@ -377,6 +379,8 @@ async function runPhase9Tests() {
       drive_file_url: 'https://drive.google.com/file/d/drv_ai_001/view',
       status: 'STORED_IN_DRIVE',
       rights_confirmed: true,
+      rights_status: 'RIGHTS_CONFIRMED',
+      rights_evidence: 'Phase 9 test fixture explicit rights confirmation',
     });
 
     globalThis.fetch = (async (url: any, init?: RequestInit) => {
@@ -530,6 +534,8 @@ async function runPhase9Tests() {
       drive_file_id: 'drv_other_002',
       status: 'STORED_IN_DRIVE',
       rights_confirmed: true,
+      rights_status: 'RIGHTS_CONFIRMED',
+      rights_evidence: 'Phase 9 test fixture explicit rights confirmation',
     });
 
     let sentYouTubePayloads: any[] = [];

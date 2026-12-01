@@ -21,7 +21,7 @@ import {
   safeFetchWithValidatedRedirects,
 } from './streamValidation';
 
-export const MAX_RAM_MUX_BYTES = 48 * 1024 * 1024; // 48 MiB ceiling for Cloudflare Worker in-RAM muxing
+export const MAX_RAM_MUX_BYTES = 20 * 1024 * 1024; // Conservative 20 MiB combined ceiling for Cloudflare Worker 128 MiB isolate RAM safety
 
 export interface MetaUrlCodecHint {
   vencodeTag: string | null;

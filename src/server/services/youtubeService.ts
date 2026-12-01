@@ -5,6 +5,8 @@ import {
   redactMediaUrl,
 } from '../media/streamValidation';
 import { inspectMp4TracksFromUrl } from '../media/mp4Inspector';
+import { evaluatePerReelRights } from './rightsPolicyService';
+import { PerReelRightsStatus } from '@/types';
 
 export interface YouTubeUploadMetadata {
   caption?: string;
@@ -15,6 +17,10 @@ export interface YouTubeUploadMetadata {
   tags?: string[];
   categoryId?: string;
   requireValidatedMetadata?: boolean;
+  requireValidatedRights?: boolean;
+  rightsConfirmed?: boolean;
+  rightsStatus?: PerReelRightsStatus;
+  rightsEvidence?: string;
   sizeBytes: number;
 }
 
@@ -122,6 +128,22 @@ export class YouTubeService {
     metadata: YouTubeUploadMetadata,
     accessToken: string
   ): Promise<{ sessionUri: string; title: string; description: string }> {
+    const strictRightsRequired =
+      Boolean(metadata.requireValidatedRights) ||
+      metadata.rightsConfirmed !== undefined ||
+      metadata.rightsStatus !== undefined;
+
+    if (strictRightsRequired) {
+      const rightsEval = evaluatePerReelRights({
+        rights_confirmed: metadata.rightsConfirmed,
+        rights_status: metadata.rightsStatus,
+        rights_evidence: metadata.rightsEvidence,
+      });
+      if (!rightsEval.allowed) {
+        throw new Error(`[RIGHTS_CONFIRMATION_REQUIRED] ${rightsEval.reason}`);
+      }
+    }
+
     const strictMetadataRequired =
       Boolean(metadata.requireValidatedMetadata) ||
       process.env.PHASE9_STRICT_AI_METADATA === 'true' ||
@@ -272,6 +294,10 @@ export class YouTubeService {
       tags?: string[];
       categoryId?: string;
       requireValidatedMetadata?: boolean;
+      requireValidatedRights?: boolean;
+      rightsConfirmed?: boolean;
+      rightsStatus?: PerReelRightsStatus;
+      rightsEvidence?: string;
       privacyStatus?: 'public' | 'unlisted' | 'private';
     },
     accessToken: string,
@@ -307,6 +333,10 @@ export class YouTubeService {
           tags: metadata.tags,
           categoryId: metadata.categoryId,
           requireValidatedMetadata: metadata.requireValidatedMetadata,
+          requireValidatedRights: metadata.requireValidatedRights,
+          rightsConfirmed: metadata.rightsConfirmed,
+          rightsStatus: metadata.rightsStatus,
+          rightsEvidence: metadata.rightsEvidence,
           privacyStatus: metadata.privacyStatus,
           sizeBytes: totalBytes,
         },

@@ -43,6 +43,7 @@ import {
   stripCreatorAttribution,
   validateAndSanitizeYouTubeMetadata,
 } from '../metadata/TopicMetadataService';
+import { evaluatePerReelRights } from './rightsPolicyService';
 import {
   AiMetadataCoordinator,
   resolveGeminiApiKey,
@@ -283,10 +284,10 @@ export class PipelineService {
         throw new Error(preDup.message || `Reel #${shortcode} is locked pending YouTube reconciliation.`);
       }
 
-      // 2. Rights confirmation check (never silently bypassed)
-      const standingRightsActive = await Repository.hasActiveRightsDeclaration();
-      if (!job.rights_confirmed && !standingRightsActive) {
-        throw new Error('Compliance block: Publishing rights must be confirmed before Publish Now.');
+      // 2. Per-Reel Rights confirmation check (standing declaration NEVER bypasses per-Reel review)
+      const rightsEval = evaluatePerReelRights(job);
+      if (!rightsEval.allowed) {
+        throw new Error(rightsEval.reason);
       }
 
       // 3. Google Drive archive presence check
@@ -452,6 +453,10 @@ export class PipelineService {
             tags: validatedMeta.tags,
             categoryId: validatedMeta.categoryId,
             requireValidatedMetadata: true,
+            requireValidatedRights: true,
+            rightsConfirmed: Boolean(job.rights_confirmed),
+            rightsStatus: job.rights_status || 'RIGHTS_CONFIRMED',
+            rightsEvidence: job.rights_evidence || undefined,
             username: authorUsername,
             privacyStatus: targetVisibility,
           },
@@ -780,10 +785,31 @@ export class PipelineService {
         result.details.push(`Checking profile @${profile.username}...`);
 
         const checkRes = await adapter.checkProfile(profile.profile_url);
+        const isSuccess = checkRes.status === 'ACTIVE';
+        const nextFailures = isSuccess ? 0 : (profile.consecutive_failures || 0) + 1;
         await Repository.updateMonitoredProfile(profile.id, {
           status: checkRes.status,
           status_reason: checkRes.status_reason,
+          account_privacy: checkRes.account_privacy,
+          provider_access_status:
+            checkRes.provider_access_status ||
+            (isSuccess
+              ? 'ACCESSIBLE'
+              : checkRes.status === 'NOT_FOUND'
+              ? 'NOT_FOUND'
+              : checkRes.status === 'ERROR'
+              ? 'TRANSIENT_ERROR'
+              : 'LOGIN_GATED'),
+          privacy_source: checkRes.privacy_source,
           last_checked_at: checkRes.checked_at,
+          last_attempted_check_at: checkRes.checked_at,
+          last_successful_check_at: isSuccess
+            ? checkRes.checked_at
+            : profile.last_successful_check_at ?? null,
+          current_provider: adapter.name,
+          last_provider_error: isSuccess ? null : checkRes.status_reason,
+          consecutive_failures: nextFailures,
+          next_retry_at: isSuccess ? null : Repository.computeRetryBackoffIso(nextFailures),
         });
 
         // Discover new Reels
@@ -817,6 +843,23 @@ export class PipelineService {
           const isProductionEnv =
             process.env.ENVIRONMENT === 'production' ||
             process.env.AUTOSHORTS_PRODUCTION_MODE === 'true';
+          const effectiveSandbox = Boolean(options?.sandbox && !isProductionEnv);
+
+          if (!effectiveSandbox) {
+            const discoveredRightsEval = evaluatePerReelRights(job);
+            if (!discoveredRightsEval.allowed) {
+              await Repository.updateUploadJob(job.id, {
+                status: 'DETECTED',
+                rights_confirmed: false,
+                rights_status: discoveredRightsEval.effectiveStatus,
+                error_details: discoveredRightsEval.reason,
+              });
+              result.details.push(
+                `Job ${job.id} held (${discoveredRightsEval.code}): ${discoveredRightsEval.reason}`
+              );
+              continue;
+            }
+          }
 
           let syncReservationId: string | undefined;
           if (
@@ -941,6 +984,15 @@ export class PipelineService {
       throw new Error('[PRODUCTION_GUARD] Sandbox execution bypass is strictly forbidden in production.');
     }
 
+    if (!sandbox) {
+      const existingSyncJob = await Repository.getUploadJobById(jobId);
+      const syncRightsEval = evaluatePerReelRights(existingSyncJob);
+      if (!syncRightsEval.allowed) {
+        await GlobalPublishingGateService.releasePublishReservation(reservationId);
+        throw new Error(syncRightsEval.reason);
+      }
+    }
+
     if (!reel.video_source_url) {
       await GlobalPublishingGateService.releasePublishReservation(reservationId);
       throw new Error('Video source URL is required for upload.');
@@ -1037,6 +1089,10 @@ export class PipelineService {
             tags: preparedMeta.tags,
             categoryId: preparedMeta.categoryId,
             requireValidatedMetadata: preparedMeta.strictAiUsed,
+            requireValidatedRights: !sandbox,
+            rightsConfirmed: sandbox ? true : Boolean((await Repository.getUploadJobById(jobId))?.rights_confirmed),
+            rightsStatus: sandbox ? 'RIGHTS_CONFIRMED' : (await Repository.getUploadJobById(jobId))?.rights_status || 'PENDING_RIGHTS_REVIEW',
+            rightsEvidence: (await Repository.getUploadJobById(jobId))?.rights_evidence || undefined,
             username,
             privacyStatus: effectiveVisibility,
           },
@@ -1280,12 +1336,10 @@ export class PipelineService {
       }
     } catch {}
 
-    // Verify rights confirmation or active standing rights declaration before resuming upload
-    const standingRightsActive = await Repository.hasActiveRightsDeclaration();
-    if (!job.rights_confirmed && !standingRightsActive) {
-      throw new Error(
-        'Compliance requirement: Activate your standing content-rights declaration in Settings before resuming this upload.'
-      );
+    // Verify explicit per-Reel rights confirmation before resuming upload (never bypass via standing policy)
+    const retryRightsEval = evaluatePerReelRights(job);
+    if (!retryRightsEval.allowed) {
+      throw new Error(retryRightsEval.reason);
     }
 
     // Server-Side Strict Publishing Schedule Pause Enforcement on Retry
@@ -1743,7 +1797,6 @@ export class PipelineService {
           thumbnail_url: mediaThumbnail,
           resolved_provider: usedProvider,
           media_duration_seconds: mediaDuration,
-          rights_confirmed: true,
         });
 
         await Repository.updateUploadJob(jobId, {
@@ -1807,6 +1860,10 @@ export class PipelineService {
           tags: validatedMeta.tags,
           categoryId: preparedMeta.categoryId,
           requireValidatedMetadata: preparedMeta.strictAiUsed,
+          requireValidatedRights: true,
+          rightsConfirmed: Boolean(job.rights_confirmed),
+          rightsStatus: job.rights_status || 'PENDING_RIGHTS_REVIEW',
+          rightsEvidence: job.rights_evidence || undefined,
           username: resolvedUsername,
           privacyStatus: targetVisibility,
         },
@@ -2000,13 +2057,22 @@ export class PipelineService {
       throw new Error('[PRODUCTION_GUARD] Sandbox execution bypass is strictly forbidden in production.');
     }
 
-    // 1. Mandatory Rights Confirmation Check (standing account-level declaration OR per-request confirmation)
-    const standingRightsActive = await Repository.hasActiveRightsDeclaration();
-    if (!payload.confirmedRights && !standingRightsActive) {
+    // 1. Mandatory Explicit Per-Reel Rights Confirmation Check (standing policy does NOT bypass)
+    if (!payload.confirmedRights) {
       throw new Error(
-        'Compliance requirement: Creator copyright or distribution rights confirmation is required before processing (activate standing declaration in Settings or confirm rights).'
+        'Compliance requirement: Explicit per-Reel copyright or distribution rights confirmation is required before processing (standing declaration alone does not authorize third-party Reels).'
       );
     }
+    if (payload.rightsEvidence !== undefined && !payload.rightsEvidence.trim()) {
+      throw new Error(
+        'Compliance requirement: rights_evidence cannot be empty when confirming rights for a specific Reel.'
+      );
+    }
+    const submissionRightsDecidedAt = new Date().toISOString();
+    const submissionRightsOperator =
+      payload.rightsOperatorIdentity?.trim() || 'operator-admin';
+    const submissionRightsEvidence =
+      payload.rightsEvidence?.trim() || 'Operator explicit per-Reel submission confirmation';
 
     // 2. Validate URL and extract shortcode
     const extraction = extractReelShortcode(payload.reelUrl);
@@ -2150,11 +2216,20 @@ export class PipelineService {
 
     let job: UploadJob;
     if (existing) {
+      if (existing.rights_status === 'RIGHTS_REJECTED') {
+        throw new Error(
+          'Publishing blocked: per-Reel content rights were previously rejected (RIGHTS_REJECTED) and cannot be overwritten by re-submission.'
+        );
+      }
       job = (await Repository.updateUploadJob(existing.id, {
         status: 'RECEIVED',
         caption: payload.captionOverride || existing.caption,
         account_username: initialUsername,
         rights_confirmed: true,
+        rights_status: 'RIGHTS_CONFIRMED',
+        rights_decided_at: existing.rights_decided_at || submissionRightsDecidedAt,
+        rights_operator_identity: existing.rights_operator_identity || submissionRightsOperator,
+        rights_evidence: existing.rights_evidence || submissionRightsEvidence,
         media_source_type: requestedMediaSourceType,
         stage_retries_json: JSON.stringify(idempotencyMeta),
         error_details: null,
@@ -2168,6 +2243,10 @@ export class PipelineService {
         account_username: initialUsername,
         status: 'RECEIVED',
         rights_confirmed: true,
+        rights_status: 'RIGHTS_CONFIRMED',
+        rights_decided_at: submissionRightsDecidedAt,
+        rights_operator_identity: submissionRightsOperator,
+        rights_evidence: submissionRightsEvidence,
         media_source_type: requestedMediaSourceType,
         stage_retries_json: JSON.stringify(idempotencyMeta),
       });
@@ -2582,6 +2661,10 @@ export class PipelineService {
             tags: preparedMeta.tags,
             categoryId: preparedMeta.categoryId,
             requireValidatedMetadata: preparedMeta.strictAiUsed,
+            requireValidatedRights: !options?.sandbox,
+            rightsConfirmed: Boolean(job.rights_confirmed),
+            rightsStatus: job.rights_status || 'PENDING_RIGHTS_REVIEW',
+            rightsEvidence: job.rights_evidence || undefined,
             username: resolvedUsername,
             privacyStatus: visibility,
           },
@@ -2854,14 +2937,13 @@ export class PipelineService {
     }
 
     const shortcode = job.shortcode || job.reel_id.replace(/^reel_/, '');
-    const standingRightsActive = await Repository.hasActiveRightsDeclaration();
-    const rightsOk = Boolean(job.rights_confirmed || standingRightsActive);
+    const rightsEval = evaluatePerReelRights(job);
+    const rightsOk = rightsEval.allowed;
 
     if (!rightsOk) {
       const blocked = await Repository.updateUploadJob(jobId, {
         status: 'FAILED',
-        error_details:
-          'Compliance block: creator rights confirmation or an active standing rights declaration in Settings is required before recovering this job.',
+        error_details: `Compliance block: ${rightsEval.reason}`,
       });
       return {
         jobId,

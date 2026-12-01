@@ -35,6 +35,7 @@ export async function POST(request: NextRequest) {
     const result = await InstagramBackfillService.submitProfile({
       profileUrl,
       confirmedRights: Boolean(confirmedRights),
+      rightsEvidence: typeof body.rightsEvidence === 'string' ? body.rightsEvidence : undefined,
       authorizationText,
       operatorIdentity,
       manifestJson,

@@ -2,6 +2,7 @@ import {
   isPermittedVideoContentType,
   probeUpstreamAudioStream,
   probeUpstreamVideoStream,
+  readBoundedResponseBytes,
   redactMediaUrl,
   safeFetchWithValidatedRedirects,
 } from '../media/streamValidation';
@@ -486,22 +487,30 @@ export class GoogleDriveService {
       );
     }
 
-    const [vRes, aRes] = await Promise.all([
-      safeFetchWithValidatedRedirects(videoUrl, { signal: AbortSignal.timeout(25000) }),
-      safeFetchWithValidatedRedirects(audioUrl, { signal: AbortSignal.timeout(20000) }),
-    ]);
-
+    // Stream video first, then audio sequentially with bounded readers so we never hold
+    // two unbounded .arrayBuffer() allocations simultaneously on Cloudflare Workers.
+    const vRes = await safeFetchWithValidatedRedirects(videoUrl, {
+      signal: AbortSignal.timeout(25000),
+    });
     if (!vRes.ok) {
       throw new Error(`Failed to fetch DASH video stream (HTTP ${vRes.status}) for ${redactMediaUrl(videoUrl)}`);
     }
+    const vBytes = await readBoundedResponseBytes(vRes, MAX_RAM_MUX_BYTES, 'DASH video stream');
+
+    const remainingRamBudget = MAX_RAM_MUX_BYTES - vBytes.byteLength;
+    if (remainingRamBudget <= 0) {
+      throw new Error(
+        `Combined DASH stream exceeded safe in-RAM mux ceiling (${MAX_RAM_MUX_BYTES} bytes) before audio download.`
+      );
+    }
+
+    const aRes = await safeFetchWithValidatedRedirects(audioUrl, {
+      signal: AbortSignal.timeout(20000),
+    });
     if (!aRes.ok) {
       throw new Error(`Failed to fetch DASH audio stream (HTTP ${aRes.status}) for ${redactMediaUrl(audioUrl)}`);
     }
-
-    const [vBytes, aBytes] = await Promise.all([
-      vRes.arrayBuffer().then((b) => new Uint8Array(b)),
-      aRes.arrayBuffer().then((b) => new Uint8Array(b)),
-    ]);
+    const aBytes = await readBoundedResponseBytes(aRes, remainingRamBudget, 'DASH audio stream');
 
     const muxedBytes = muxDashVideoAndAudioMp4(vBytes, aBytes);
     const totalBytes = muxedBytes.byteLength;

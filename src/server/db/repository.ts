@@ -86,7 +86,11 @@ import {
   MasterReelPublishingStatus,
   PublishingScheduleSettings,
   UploadRegistryRecord,
+  AccountPrivacyStatus,
+  ProviderAccessStatus,
+  PerReelRightsStatus,
 } from '@/types';
+import { buildPerReelRightsDecisionUpdate } from '../services/rightsPolicyService';
 import {
   createInitialMonitoredProfiles,
   createInitialMockAccounts,
@@ -201,6 +205,19 @@ class DataStore {
     lastActualMs: number;
     nextAllowedMs: number;
   } | null = null;
+  providerCircuitBreakers: Map<
+    string,
+    {
+      provider_name: string;
+      state: 'CLOSED' | 'HALF_OPEN' | 'OPEN';
+      consecutive_failures: number;
+      open_until_at: string | null;
+      last_failure_type: string | null;
+      last_reason: string | null;
+      half_open_probe_token: string | null;
+      updated_at: string;
+    }
+  > = new Map();
 
   reset() {
     this.profiles = createInitialMonitoredProfiles();
@@ -257,6 +274,7 @@ class DataStore {
     this.globalSlotReservations.clear();
     this.memoryGlobalSlotMs = 0;
     this.memoryDispatchGate = null;
+    this.providerCircuitBreakers.clear();
   }
 }
 
@@ -322,6 +340,62 @@ export class Repository {
   // Public Monitored Profiles
   // ==========================================
 
+  private static mapRowToMonitoredProfile(r: any, forceActive?: boolean): MonitoredProfile {
+    const rawStatus = r.status;
+    const rawReason = r.status_reason || '';
+    const inferredAccess: ProviderAccessStatus =
+      r.provider_access_status ||
+      (rawStatus === 'ACTIVE'
+        ? 'ACCESSIBLE'
+        : rawStatus === 'NOT_FOUND'
+        ? 'NOT_FOUND'
+        : rawStatus === 'ERROR'
+        ? 'TRANSIENT_ERROR'
+        : rawStatus === 'RESTRICTED' && /429|rate limit/i.test(rawReason)
+        ? 'RATE_LIMITED'
+        : rawStatus === 'RESTRICTED'
+        ? 'LOGIN_GATED'
+        : 'ACCESSIBLE');
+
+    return {
+      id: r.id,
+      profile_url: r.profile_url,
+      username: r.username,
+      display_name: r.display_name,
+      avatar_url: r.avatar_url,
+      status: r.status,
+      status_reason: r.status_reason,
+      account_privacy: (r.account_privacy as AccountPrivacyStatus) || 'UNKNOWN',
+      provider_access_status: inferredAccess,
+      privacy_source: r.privacy_source ?? null,
+      last_attempted_check_at: r.last_attempted_check_at ?? r.last_checked_at ?? null,
+      last_successful_check_at: r.last_successful_check_at ?? (r.status === 'ACTIVE' ? r.last_checked_at : null),
+      current_provider: r.current_provider ?? null,
+      last_provider_error: r.last_provider_error ?? (r.status !== 'ACTIVE' && r.status !== 'PAUSED' ? r.status_reason : null),
+      consecutive_failures: Number(r.consecutive_failures || 0),
+      next_retry_at: r.next_retry_at ?? null,
+      linked_instagram_source_id: r.linked_instagram_source_id ?? null,
+      is_active_source: forceActive ?? Boolean(r.is_active_source),
+      last_checked_at: r.last_checked_at,
+      reels_detected_count: Number(r.reels_detected_count || 0),
+      created_at: r.created_at,
+      updated_at: r.updated_at,
+    };
+  }
+
+  static computeRetryBackoffIso(
+    consecutiveFailures: number,
+    nowMs: number = Date.now(),
+    jitterSeed: number = Math.random()
+  ): string {
+    const scheduleMinutes = [15, 60, 360, 1440];
+    const idx = Math.min(scheduleMinutes.length - 1, Math.max(0, consecutiveFailures - 1));
+    const baseMs = scheduleMinutes[idx] * 60 * 1000;
+    const clampedSeed = Math.max(0, Math.min(1, jitterSeed));
+    const jitterMultiplier = 0.85 + clampedSeed * 0.3; // +/-15% jitter
+    return new Date(nowMs + Math.round(baseMs * jitterMultiplier)).toISOString();
+  }
+
   static async getMonitoredProfiles(): Promise<MonitoredProfile[]> {
     const d1 = getD1Database();
     if (d1) {
@@ -330,20 +404,7 @@ export class Repository {
           'SELECT * FROM monitored_profiles ORDER BY is_active_source DESC, created_at DESC'
         )
         .all<any>();
-      return res.results.map((r) => ({
-        id: r.id,
-        profile_url: r.profile_url,
-        username: r.username,
-        display_name: r.display_name,
-        avatar_url: r.avatar_url,
-        status: r.status,
-        status_reason: r.status_reason,
-        is_active_source: Boolean(r.is_active_source),
-        last_checked_at: r.last_checked_at,
-        reels_detected_count: Number(r.reels_detected_count || 0),
-        created_at: r.created_at,
-        updated_at: r.updated_at,
-      }));
+      return res.results.map((r) => this.mapRowToMonitoredProfile(r));
     }
 
     return [...store.profiles].sort((a, b) => {
@@ -361,20 +422,7 @@ export class Repository {
         .bind(id)
         .first<any>();
       if (!r) return null;
-      return {
-        id: r.id,
-        profile_url: r.profile_url,
-        username: r.username,
-        display_name: r.display_name,
-        avatar_url: r.avatar_url,
-        status: r.status,
-        status_reason: r.status_reason,
-        is_active_source: Boolean(r.is_active_source),
-        last_checked_at: r.last_checked_at,
-        reels_detected_count: Number(r.reels_detected_count || 0),
-        created_at: r.created_at,
-        updated_at: r.updated_at,
-      };
+      return this.mapRowToMonitoredProfile(r);
     }
 
     return store.profiles.find((p) => p.id === id) || null;
@@ -387,39 +435,13 @@ export class Repository {
         .prepare('SELECT * FROM monitored_profiles WHERE is_active_source = 1 LIMIT 1')
         .first<any>();
       if (r) {
-        return {
-          id: r.id,
-          profile_url: r.profile_url,
-          username: r.username,
-          display_name: r.display_name,
-          avatar_url: r.avatar_url,
-          status: r.status,
-          status_reason: r.status_reason,
-          is_active_source: true,
-          last_checked_at: r.last_checked_at,
-          reels_detected_count: Number(r.reels_detected_count || 0),
-          created_at: r.created_at,
-          updated_at: r.updated_at,
-        };
+        return this.mapRowToMonitoredProfile(r, true);
       }
       const first = await d1
         .prepare('SELECT * FROM monitored_profiles ORDER BY created_at ASC LIMIT 1')
         .first<any>();
       if (!first) return null;
-      return {
-        id: first.id,
-        profile_url: first.profile_url,
-        username: first.username,
-        display_name: first.display_name,
-        avatar_url: first.avatar_url,
-        status: first.status,
-        status_reason: first.status_reason,
-        is_active_source: Boolean(first.is_active_source),
-        last_checked_at: first.last_checked_at,
-        reels_detected_count: Number(first.reels_detected_count || 0),
-        created_at: first.created_at,
-        updated_at: first.updated_at,
-      };
+      return this.mapRowToMonitoredProfile(first);
     }
 
     return store.profiles.find((p) => p.is_active_source) || store.profiles[0] || null;
@@ -509,6 +531,21 @@ export class Repository {
 
       const now = new Date().toISOString();
       const resolvedDisplayName = displayName || checkResult.display_name || `@${username}`;
+      const accountPrivacy: AccountPrivacyStatus = checkResult.account_privacy || 'UNKNOWN';
+      const rawCheckStatus: string = checkResult.status;
+      const providerAccessStatus: ProviderAccessStatus =
+        checkResult.provider_access_status ||
+        (rawCheckStatus === 'ACTIVE'
+          ? 'ACCESSIBLE'
+          : rawCheckStatus === 'NOT_FOUND'
+          ? 'NOT_FOUND'
+          : rawCheckStatus === 'ERROR'
+          ? 'TRANSIENT_ERROR'
+          : 'LOGIN_GATED');
+      const isFailure = checkResult.status !== 'ACTIVE';
+      const consecutiveFailures = isFailure ? 1 : 0;
+      const nextRetryAt = isFailure ? this.computeRetryBackoffIso(consecutiveFailures, Date.parse(now)) : null;
+
       const newProfile: MonitoredProfile = {
         id: `prof-${crypto.randomUUID()}`,
         profile_url: cleanUrl,
@@ -519,6 +556,16 @@ export class Repository {
           'https://images.unsplash.com/photo-1618005182384-a83a8bd57fbe?w=150',
         status: checkResult.status,
         status_reason: checkResult.status_reason,
+        account_privacy: accountPrivacy,
+        provider_access_status: providerAccessStatus,
+        privacy_source: checkResult.privacy_source || (accountPrivacy === 'UNKNOWN' ? 'UNVERIFIED' : 'PUBLIC_META'),
+        last_attempted_check_at: now,
+        last_successful_check_at: isFailure ? null : now,
+        current_provider: 'PUBLIC_IG_NATIVE',
+        last_provider_error: isFailure ? checkResult.status_reason : null,
+        consecutive_failures: consecutiveFailures,
+        next_retry_at: nextRetryAt,
+        linked_instagram_source_id: null,
         is_active_source: isFirst,
         last_checked_at: now,
         reels_detected_count: 0,
@@ -526,29 +573,67 @@ export class Repository {
         updated_at: now,
       };
 
-      await d1
-        .prepare(
-          `INSERT INTO monitored_profiles (
-            id, profile_url, username, display_name, avatar_url,
-            status, status_reason, is_active_source, last_checked_at,
-            reels_detected_count, created_at, updated_at
-          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
-        )
-        .bind(
-          newProfile.id,
-          newProfile.profile_url,
-          newProfile.username,
-          newProfile.display_name,
-          newProfile.avatar_url,
-          newProfile.status,
-          newProfile.status_reason,
-          newProfile.is_active_source ? 1 : 0,
-          newProfile.last_checked_at,
-          newProfile.reels_detected_count,
-          newProfile.created_at,
-          newProfile.updated_at
-        )
-        .run();
+      try {
+        await d1
+          .prepare(
+            `INSERT INTO monitored_profiles (
+              id, profile_url, username, display_name, avatar_url,
+              status, status_reason, account_privacy, provider_access_status, privacy_source,
+              last_attempted_check_at, last_successful_check_at, current_provider, last_provider_error,
+              consecutive_failures, next_retry_at, linked_instagram_source_id,
+              is_active_source, last_checked_at, reels_detected_count, created_at, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+          )
+          .bind(
+            newProfile.id,
+            newProfile.profile_url,
+            newProfile.username,
+            newProfile.display_name,
+            newProfile.avatar_url,
+            newProfile.status,
+            newProfile.status_reason,
+            newProfile.account_privacy,
+            newProfile.provider_access_status,
+            newProfile.privacy_source || null,
+            newProfile.last_attempted_check_at || now,
+            newProfile.last_successful_check_at || null,
+            newProfile.current_provider || 'PUBLIC_IG_NATIVE',
+            newProfile.last_provider_error || null,
+            newProfile.consecutive_failures || 0,
+            newProfile.next_retry_at || null,
+            null,
+            newProfile.is_active_source ? 1 : 0,
+            newProfile.last_checked_at,
+            newProfile.reels_detected_count,
+            newProfile.created_at,
+            newProfile.updated_at
+          )
+          .run();
+      } catch {
+        await d1
+          .prepare(
+            `INSERT INTO monitored_profiles (
+              id, profile_url, username, display_name, avatar_url,
+              status, status_reason, is_active_source, last_checked_at,
+              reels_detected_count, created_at, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+          )
+          .bind(
+            newProfile.id,
+            newProfile.profile_url,
+            newProfile.username,
+            newProfile.display_name,
+            newProfile.avatar_url,
+            newProfile.status,
+            newProfile.status_reason,
+            newProfile.is_active_source ? 1 : 0,
+            newProfile.last_checked_at,
+            newProfile.reels_detected_count,
+            newProfile.created_at,
+            newProfile.updated_at
+          )
+          .run();
+      }
 
       if (isFirst) {
         await d1
@@ -586,6 +671,21 @@ export class Repository {
 
     const now = new Date().toISOString();
     const resolvedDisplayName = displayName || checkResult.display_name || `@${username}`;
+    const accountPrivacy: AccountPrivacyStatus = checkResult.account_privacy || 'UNKNOWN';
+    const rawCheckStatus2: string = checkResult.status;
+    const providerAccessStatus: ProviderAccessStatus =
+      checkResult.provider_access_status ||
+      (rawCheckStatus2 === 'ACTIVE'
+        ? 'ACCESSIBLE'
+        : rawCheckStatus2 === 'NOT_FOUND'
+        ? 'NOT_FOUND'
+        : rawCheckStatus2 === 'ERROR'
+        ? 'TRANSIENT_ERROR'
+        : 'LOGIN_GATED');
+    const isFailure = checkResult.status !== 'ACTIVE';
+    const consecutiveFailures = isFailure ? 1 : 0;
+    const nextRetryAt = isFailure ? this.computeRetryBackoffIso(consecutiveFailures, Date.parse(now)) : null;
+
     const newProfile: MonitoredProfile = {
       id: `prof-${crypto.randomUUID()}`,
       profile_url: cleanUrl,
@@ -596,6 +696,16 @@ export class Repository {
         'https://images.unsplash.com/photo-1618005182384-a83a8bd57fbe?w=150',
       status: checkResult.status,
       status_reason: checkResult.status_reason,
+      account_privacy: accountPrivacy,
+      provider_access_status: providerAccessStatus,
+      privacy_source: checkResult.privacy_source || (accountPrivacy === 'UNKNOWN' ? 'UNVERIFIED' : 'PUBLIC_META'),
+      last_attempted_check_at: now,
+      last_successful_check_at: isFailure ? null : now,
+      current_provider: 'PUBLIC_IG_NATIVE',
+      last_provider_error: isFailure ? checkResult.status_reason : null,
+      consecutive_failures: consecutiveFailures,
+      next_retry_at: nextRetryAt,
+      linked_instagram_source_id: null,
       is_active_source: store.profiles.length === 0,
       last_checked_at: now,
       reels_detected_count: 0,
@@ -659,49 +769,74 @@ export class Repository {
     return profile;
   }
 
-  static async checkProfileNow(id: string): Promise<MonitoredProfile | null> {
+  static async checkProfileNow(
+    id: string,
+    options?: { respectCooldown?: boolean; nowMs?: number }
+  ): Promise<MonitoredProfile | null> {
     const profile = await this.getMonitoredProfileById(id);
     if (!profile) return null;
 
-    const adapter = new StandardPublicWebAdapter();
-    const res = await adapter.checkProfile(profile.profile_url);
-
-    const d1 = getD1Database();
-    if (d1) {
-      await d1
-        .prepare(
-          'UPDATE monitored_profiles SET status = ?, status_reason = ?, last_checked_at = ?, updated_at = ? WHERE id = ?'
-        )
-        .bind(res.status, res.status_reason, res.checked_at, res.checked_at, id)
-        .run();
-
-      await this.logActivity(
-        'PROFILE_CHECKED',
-        `Permitted probe completed for @${profile.username}: ${res.status_reason}`,
-        profile.username
-      );
-
-      return {
-        ...profile,
-        status: res.status,
-        status_reason: res.status_reason,
-        last_checked_at: res.checked_at,
-        updated_at: res.checked_at,
-      };
+    const nowMs = options?.nowMs ?? Date.now();
+    if (options?.respectCooldown) {
+      if (profile.next_retry_at && Date.parse(profile.next_retry_at) > nowMs) {
+        return profile;
+      }
+      const circuit = await this.canExecuteProviderCircuit('PUBLIC_IG_NATIVE', nowMs);
+      if (!circuit.allowed) {
+        return profile;
+      }
     }
 
-    profile.status = res.status;
-    profile.status_reason = res.status_reason;
-    profile.last_checked_at = res.checked_at;
-    profile.updated_at = res.checked_at;
+    const adapter = new StandardPublicWebAdapter();
+    const res = await adapter.checkProfile(profile.profile_url);
+    const isSuccess = res.status === 'ACTIVE';
+    const nextFailures = isSuccess ? 0 : (profile.consecutive_failures || 0) + 1;
+    const providerAccessStatus: ProviderAccessStatus =
+      res.provider_access_status ||
+      (isSuccess
+        ? 'ACCESSIBLE'
+        : res.status === 'NOT_FOUND'
+        ? 'NOT_FOUND'
+        : res.status === 'ERROR'
+        ? 'TRANSIENT_ERROR'
+        : 'LOGIN_GATED');
+
+    if (isSuccess) {
+      await this.recordProviderCircuitSuccess('PUBLIC_IG_NATIVE', nowMs);
+    } else if (
+      providerAccessStatus === 'LOGIN_GATED' ||
+      providerAccessStatus === 'RATE_LIMITED' ||
+      providerAccessStatus === 'TRANSIENT_ERROR'
+    ) {
+      await this.recordProviderCircuitFailure('PUBLIC_IG_NATIVE', {
+        failureType: providerAccessStatus,
+        reason: res.status_reason,
+        nowMs,
+      });
+    }
+
+    const updated = await this.updateMonitoredProfile(id, {
+      status: res.status,
+      status_reason: res.status_reason,
+      account_privacy: res.account_privacy,
+      provider_access_status: providerAccessStatus,
+      privacy_source: res.privacy_source,
+      last_checked_at: res.checked_at,
+      last_attempted_check_at: res.checked_at,
+      last_successful_check_at: isSuccess ? res.checked_at : profile.last_successful_check_at ?? null,
+      current_provider: 'PUBLIC_IG_NATIVE',
+      last_provider_error: isSuccess ? null : res.status_reason,
+      consecutive_failures: nextFailures,
+      next_retry_at: isSuccess ? null : this.computeRetryBackoffIso(nextFailures, nowMs),
+    });
 
     await this.logActivity(
       'PROFILE_CHECKED',
-      `Permitted probe completed for @${profile.username}: ${res.status_reason}`,
+      `Permitted probe completed for @${profile.username} [${providerAccessStatus}]: ${res.status_reason}`,
       profile.username
     );
 
-    return profile;
+    return updated;
   }
 
   static async updateMonitoredProfile(
@@ -727,27 +862,118 @@ export class Repository {
     const lastChecked = updates.last_checked_at ?? profile.last_checked_at;
     const reelsDetected = updates.reels_detected_count ?? profile.reels_detected_count;
 
+    // Never let provider failure / login-wall downgrade operator-confirmed or known PUBLIC privacy
+    let accountPrivacy: AccountPrivacyStatus = profile.account_privacy || 'UNKNOWN';
+    let privacySource: string | null = profile.privacy_source ?? null;
+    if (updates.privacy_source === 'OPERATOR_CONFIRMED' && updates.account_privacy) {
+      accountPrivacy = updates.account_privacy;
+      privacySource = 'OPERATOR_CONFIRMED';
+    } else if (updates.account_privacy && updates.account_privacy !== 'UNKNOWN') {
+      if (privacySource !== 'OPERATOR_CONFIRMED' && accountPrivacy !== 'PUBLIC') {
+        accountPrivacy = updates.account_privacy;
+        privacySource = updates.privacy_source ?? privacySource ?? 'PROBE_VERIFIED';
+      } else if (privacySource !== 'OPERATOR_CONFIRMED' && updates.account_privacy === 'PRIVATE' && updates.privacy_source === 'PRIVACY_VERIFIED') {
+        accountPrivacy = 'PRIVATE';
+        privacySource = 'PRIVACY_VERIFIED';
+      }
+    }
+
+    const providerAccessStatus: ProviderAccessStatus =
+      updates.provider_access_status ??
+      profile.provider_access_status ??
+      (status === 'ACTIVE'
+        ? 'ACCESSIBLE'
+        : status === 'NOT_FOUND'
+        ? 'NOT_FOUND'
+        : status === 'ERROR'
+        ? 'TRANSIENT_ERROR'
+        : 'LOGIN_GATED');
+
+    const lastAttempted =
+      updates.last_attempted_check_at !== undefined
+        ? updates.last_attempted_check_at
+        : profile.last_attempted_check_at ?? lastChecked;
+    const lastSuccessful =
+      updates.last_successful_check_at !== undefined
+        ? updates.last_successful_check_at
+        : profile.last_successful_check_at ?? null;
+    const currentProvider =
+      updates.current_provider !== undefined
+        ? updates.current_provider
+        : profile.current_provider ?? null;
+    const lastProviderError =
+      updates.last_provider_error !== undefined
+        ? updates.last_provider_error
+        : profile.last_provider_error ?? null;
+    const consecutiveFailures =
+      updates.consecutive_failures !== undefined
+        ? updates.consecutive_failures
+        : profile.consecutive_failures ?? 0;
+    const nextRetryAt =
+      updates.next_retry_at !== undefined
+        ? updates.next_retry_at
+        : profile.next_retry_at ?? null;
+    const linkedSourceId =
+      updates.linked_instagram_source_id !== undefined
+        ? updates.linked_instagram_source_id
+        : profile.linked_instagram_source_id ?? null;
+
     const d1 = getD1Database();
     if (d1) {
-      await d1
-        .prepare(`
-          UPDATE monitored_profiles
-          SET username = ?, profile_url = ?, display_name = ?, status = ?,
-              status_reason = ?, last_checked_at = ?, reels_detected_count = ?, updated_at = ?
-          WHERE id = ?
-        `)
-        .bind(
-          username,
-          profile_url,
-          displayName,
-          status,
-          statusReason,
-          lastChecked,
-          reelsDetected,
-          now,
-          id
-        )
-        .run();
+      try {
+        await d1
+          .prepare(`
+            UPDATE monitored_profiles
+            SET username = ?, profile_url = ?, display_name = ?, status = ?,
+                status_reason = ?, account_privacy = ?, provider_access_status = ?, privacy_source = ?,
+                last_attempted_check_at = ?, last_successful_check_at = ?, current_provider = ?,
+                last_provider_error = ?, consecutive_failures = ?, next_retry_at = ?,
+                linked_instagram_source_id = ?, last_checked_at = ?, reels_detected_count = ?, updated_at = ?
+            WHERE id = ?
+          `)
+          .bind(
+            username,
+            profile_url,
+            displayName,
+            status,
+            statusReason,
+            accountPrivacy,
+            providerAccessStatus,
+            privacySource,
+            lastAttempted,
+            lastSuccessful,
+            currentProvider,
+            lastProviderError,
+            consecutiveFailures,
+            nextRetryAt,
+            linkedSourceId,
+            lastChecked,
+            reelsDetected,
+            now,
+            id
+          )
+          .run();
+      } catch {
+        await d1
+          .prepare(`
+            UPDATE monitored_profiles
+            SET username = ?, profile_url = ?, display_name = ?, status = ?,
+                status_reason = ?, last_checked_at = ?, reels_detected_count = ?, updated_at = ?
+            WHERE id = ?
+          `)
+          .bind(
+            username,
+            profile_url,
+            displayName,
+            status,
+            statusReason,
+            lastChecked,
+            reelsDetected,
+            now,
+            id
+          )
+          .run();
+      }
 
       return {
         ...profile,
@@ -756,6 +982,16 @@ export class Repository {
         display_name: displayName,
         status,
         status_reason: statusReason,
+        account_privacy: accountPrivacy,
+        provider_access_status: providerAccessStatus,
+        privacy_source: privacySource,
+        last_attempted_check_at: lastAttempted,
+        last_successful_check_at: lastSuccessful,
+        current_provider: currentProvider,
+        last_provider_error: lastProviderError,
+        consecutive_failures: consecutiveFailures,
+        next_retry_at: nextRetryAt,
+        linked_instagram_source_id: linkedSourceId,
         last_checked_at: lastChecked,
         reels_detected_count: reelsDetected,
         updated_at: now,
@@ -767,6 +1003,16 @@ export class Repository {
     profile.display_name = displayName;
     profile.status = status;
     profile.status_reason = statusReason;
+    profile.account_privacy = accountPrivacy;
+    profile.provider_access_status = providerAccessStatus;
+    profile.privacy_source = privacySource;
+    profile.last_attempted_check_at = lastAttempted;
+    profile.last_successful_check_at = lastSuccessful;
+    profile.current_provider = currentProvider;
+    profile.last_provider_error = lastProviderError;
+    profile.consecutive_failures = consecutiveFailures;
+    profile.next_retry_at = nextRetryAt;
+    profile.linked_instagram_source_id = linkedSourceId;
     profile.last_checked_at = lastChecked;
     profile.reels_detected_count = reelsDetected;
     profile.updated_at = now;
@@ -1250,6 +1496,10 @@ export class Repository {
       completed_at: r.completed_at || null,
       shortcode: r.shortcode,
       rights_confirmed: Boolean(r.rights_confirmed),
+      rights_status: (r.rights_status as PerReelRightsStatus) || (r.rights_confirmed ? 'RIGHTS_CONFIRMED' : 'PENDING_RIGHTS_REVIEW'),
+      rights_decided_at: r.rights_decided_at ?? null,
+      rights_operator_identity: r.rights_operator_identity ?? null,
+      rights_evidence: r.rights_evidence ?? null,
       media_source_type: r.media_source_type,
       resolved_provider: r.resolved_provider ?? null,
       media_duration_seconds:
@@ -1593,7 +1843,13 @@ export class Repository {
       detected_at: job.detected_at || now,
       completed_at: job.completed_at || null,
       shortcode: job.shortcode,
-      rights_confirmed: job.rights_confirmed,
+      rights_confirmed: Boolean(job.rights_confirmed),
+      rights_status:
+        job.rights_status ||
+        (job.rights_confirmed ? 'RIGHTS_CONFIRMED' : 'PENDING_RIGHTS_REVIEW'),
+      rights_decided_at: job.rights_decided_at ?? (job.rights_confirmed ? now : null),
+      rights_operator_identity: job.rights_operator_identity ?? null,
+      rights_evidence: job.rights_evidence ?? null,
       media_source_type: job.media_source_type || 'PUBLIC_PROBE',
       original_caption: job.original_caption ?? (job.caption || null),
       ai_youtube_title: job.ai_youtube_title ?? null,
@@ -1622,14 +1878,15 @@ export class Repository {
             INSERT OR IGNORE INTO upload_jobs (
               id, reel_id, profile_id, account_username, caption,
               thumbnail_url, original_reel_url, shortcode, media_source_type,
-              rights_confirmed, drive_file_id, drive_file_url, youtube_video_id,
+              rights_confirmed, rights_status, rights_decided_at, rights_operator_identity, rights_evidence,
+              drive_file_id, drive_file_url, youtube_video_id,
               youtube_video_url, encrypted_youtube_upload_session_uri, status, error_details, retry_count, max_retries,
               original_caption, ai_youtube_title, ai_youtube_description, ai_hashtags_json,
               ai_keywords_json, ai_youtube_category, ai_youtube_category_id, ai_model,
               ai_generated_at, ai_generation_status, ai_originality_status, ai_originality_reason,
               ai_similarity_score, publishing_mode,
               detected_at, completed_at, created_at, updated_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
           `)
           .bind(
             newJob.id,
@@ -1642,6 +1899,10 @@ export class Repository {
             newJob.shortcode || null,
             newJob.media_source_type || 'PUBLIC_PROBE',
             newJob.rights_confirmed ? 1 : 0,
+            newJob.rights_status || 'PENDING_RIGHTS_REVIEW',
+            newJob.rights_decided_at ?? null,
+            newJob.rights_operator_identity ?? null,
+            newJob.rights_evidence ?? null,
             newJob.drive_file_id,
             newJob.drive_file_url,
             newJob.youtube_video_id,
@@ -1672,6 +1933,62 @@ export class Repository {
           )
           .run();
       } catch {
+        try {
+          res = await d1
+            .prepare(`
+              INSERT OR IGNORE INTO upload_jobs (
+                id, reel_id, profile_id, account_username, caption,
+                thumbnail_url, original_reel_url, shortcode, media_source_type,
+                rights_confirmed, drive_file_id, drive_file_url, youtube_video_id,
+                youtube_video_url, encrypted_youtube_upload_session_uri, status, error_details, retry_count, max_retries,
+                original_caption, ai_youtube_title, ai_youtube_description, ai_hashtags_json,
+                ai_keywords_json, ai_youtube_category, ai_youtube_category_id, ai_model,
+                ai_generated_at, ai_generation_status, ai_originality_status, ai_originality_reason,
+                ai_similarity_score, publishing_mode,
+                detected_at, completed_at, created_at, updated_at
+              ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            `)
+            .bind(
+              newJob.id,
+              newJob.reel_id,
+              newJob.instagram_account_id || null,
+              newJob.account_username,
+              newJob.caption,
+              newJob.thumbnail_url,
+              newJob.original_reel_url,
+              newJob.shortcode || null,
+              newJob.media_source_type || 'PUBLIC_PROBE',
+              newJob.rights_confirmed ? 1 : 0,
+              newJob.drive_file_id,
+              newJob.drive_file_url,
+              newJob.youtube_video_id,
+              newJob.youtube_video_url,
+              newJob.encrypted_youtube_upload_session_uri || null,
+              newJob.status,
+              newJob.error_details,
+              newJob.retry_count,
+              newJob.max_retries,
+              newJob.original_caption ?? null,
+              newJob.ai_youtube_title ?? null,
+              newJob.ai_youtube_description ?? null,
+              newJob.ai_hashtags_json ?? null,
+              newJob.ai_keywords_json ?? null,
+              newJob.ai_youtube_category ?? null,
+              newJob.ai_youtube_category_id ?? null,
+              newJob.ai_model ?? null,
+              newJob.ai_generated_at ?? null,
+              newJob.ai_generation_status ?? null,
+              newJob.ai_originality_status ?? null,
+              newJob.ai_originality_reason ?? null,
+              newJob.ai_similarity_score ?? null,
+              newJob.publishing_mode ?? null,
+              newJob.detected_at,
+              newJob.completed_at,
+              newJob.created_at,
+              newJob.updated_at
+            )
+            .run();
+        } catch {
         res = await d1
           .prepare(`
             INSERT OR IGNORE INTO upload_jobs (
@@ -1708,6 +2025,7 @@ export class Repository {
             newJob.updated_at
           )
           .run();
+        }
       }
 
       // If an existing record was not inserted due to unique constraint, retrieve and return canonical job
@@ -1751,6 +2069,73 @@ export class Repository {
 
     const d1 = getD1Database();
     if (d1) {
+      try {
+        await d1
+          .prepare(`
+            UPDATE upload_jobs
+            SET caption = ?, thumbnail_url = ?, status = ?, drive_file_id = ?,
+                drive_file_url = ?, youtube_video_id = ?, youtube_video_url = ?,
+                encrypted_youtube_upload_session_uri = ?, error_details = ?, retry_count = ?,
+                completed_at = ?, account_username = ?, media_source_type = ?,
+                rights_confirmed = ?, rights_status = ?, rights_decided_at = ?,
+                rights_operator_identity = ?, rights_evidence = ?,
+                resolved_provider = ?, media_duration_seconds = ?,
+                media_size_bytes = ?, youtube_privacy_status = ?, stage_retries_json = ?,
+                youtube_title = ?, youtube_description = ?, youtube_tags_json = ?,
+                original_caption = ?, ai_youtube_title = ?, ai_youtube_description = ?,
+                ai_hashtags_json = ?, ai_keywords_json = ?, ai_youtube_category = ?,
+                ai_youtube_category_id = ?, ai_model = ?, ai_generated_at = ?,
+                ai_generation_status = ?, ai_originality_status = ?, ai_originality_reason = ?,
+                ai_similarity_score = ?, publishing_mode = ?,
+                updated_at = ?
+            WHERE id = ?
+          `)
+          .bind(
+            updated.caption,
+            updated.thumbnail_url,
+            updated.status,
+            updated.drive_file_id,
+            updated.drive_file_url,
+            updated.youtube_video_id,
+            updated.youtube_video_url,
+            updated.encrypted_youtube_upload_session_uri || null,
+            updated.error_details,
+            updated.retry_count,
+            updated.completed_at,
+            updated.account_username,
+            updated.media_source_type || 'PUBLIC_PROBE',
+            updated.rights_confirmed ? 1 : 0,
+            updated.rights_status || (updated.rights_confirmed ? 'RIGHTS_CONFIRMED' : 'PENDING_RIGHTS_REVIEW'),
+            updated.rights_decided_at ?? null,
+            updated.rights_operator_identity ?? null,
+            updated.rights_evidence ?? null,
+            updated.resolved_provider ?? null,
+            updated.media_duration_seconds ?? null,
+            updated.media_size_bytes ?? null,
+            updated.youtube_privacy_status ?? null,
+            updated.stage_retries_json ?? null,
+            updated.youtube_title ?? null,
+            updated.youtube_description ?? null,
+            updated.youtube_tags_json ?? null,
+            updated.original_caption ?? null,
+            updated.ai_youtube_title ?? null,
+            updated.ai_youtube_description ?? null,
+            updated.ai_hashtags_json ?? null,
+            updated.ai_keywords_json ?? null,
+            updated.ai_youtube_category ?? null,
+            updated.ai_youtube_category_id ?? null,
+            updated.ai_model ?? null,
+            updated.ai_generated_at ?? null,
+            updated.ai_generation_status ?? null,
+            updated.ai_originality_status ?? null,
+            updated.ai_originality_reason ?? null,
+            updated.ai_similarity_score ?? null,
+            updated.publishing_mode ?? null,
+            now,
+            id
+          )
+          .run();
+      } catch {
       try {
         await d1
           .prepare(`
@@ -1920,6 +2305,7 @@ export class Repository {
               id
             )
             .run();
+        }
         }
         }
       }
@@ -3444,6 +3830,13 @@ export class Repository {
       lease_expires_at: r.lease_expires_at ? Number(r.lease_expires_at) : null,
       attempts: Number(r.attempts || 0),
       max_attempts: Number(r.max_attempts || 3),
+      rights_confirmed: Boolean(r.rights_confirmed),
+      rights_status:
+        (r.rights_status as PerReelRightsStatus) ||
+        (r.rights_confirmed ? 'RIGHTS_CONFIRMED' : 'PENDING_RIGHTS_REVIEW'),
+      rights_decided_at: r.rights_decided_at || null,
+      rights_operator_identity: r.rights_operator_identity || null,
+      rights_evidence: r.rights_evidence || null,
       error_details: r.error_details || null,
       result_summary: r.result_summary || null,
       started_at: r.started_at || null,
@@ -3590,6 +3983,11 @@ export class Repository {
       position: number;
       originalUrl: string;
       shortcode: string;
+      rightsConfirmed?: boolean;
+      rightsStatus?: PerReelRightsStatus;
+      rightsDecidedAt?: string | null;
+      rightsOperatorIdentity?: string | null;
+      rightsEvidence?: string | null;
     }>
   ): Promise<BulkQueueItem[]> {
     if (items.length === 0) return [];
@@ -3598,6 +3996,9 @@ export class Repository {
 
     const d1 = getD1Database();
     for (const item of items) {
+      const confirmed = Boolean(item.rightsConfirmed);
+      const rightsStatus: PerReelRightsStatus =
+        item.rightsStatus || (confirmed ? 'RIGHTS_CONFIRMED' : 'PENDING_RIGHTS_REVIEW');
       const queueItem: BulkQueueItem = {
         id: crypto.randomUUID(),
         batch_id: item.batchId,
@@ -3610,6 +4011,11 @@ export class Repository {
         lease_expires_at: null,
         attempts: 0,
         max_attempts: 3,
+        rights_confirmed: confirmed,
+        rights_status: rightsStatus,
+        rights_decided_at: item.rightsDecidedAt ?? (confirmed ? now : null),
+        rights_operator_identity: item.rightsOperatorIdentity ?? null,
+        rights_evidence: item.rightsEvidence ?? null,
         error_details: null,
         result_summary: null,
         started_at: null,
@@ -3619,25 +4025,53 @@ export class Repository {
       };
 
       if (d1) {
-        await d1
-          .prepare(`
-            INSERT INTO bulk_queue_items (
-              id, batch_id, position, original_url, shortcode, job_id,
-              status, lease_token, lease_expires_at, attempts, max_attempts,
-              error_details, result_summary, started_at, completed_at,
-              created_at, updated_at
-            ) VALUES (?, ?, ?, ?, ?, NULL, 'PENDING', NULL, NULL, 0, 3, NULL, NULL, NULL, NULL, ?, ?)
-          `)
-          .bind(
-            queueItem.id,
-            queueItem.batch_id,
-            queueItem.position,
-            queueItem.original_url,
-            queueItem.shortcode,
-            now,
-            now
-          )
-          .run();
+        try {
+          await d1
+            .prepare(`
+              INSERT INTO bulk_queue_items (
+                id, batch_id, position, original_url, shortcode, job_id,
+                status, lease_token, lease_expires_at, attempts, max_attempts,
+                rights_confirmed, rights_status, rights_decided_at, rights_operator_identity, rights_evidence,
+                error_details, result_summary, started_at, completed_at,
+                created_at, updated_at
+              ) VALUES (?, ?, ?, ?, ?, NULL, 'PENDING', NULL, NULL, 0, 3, ?, ?, ?, ?, ?, NULL, NULL, NULL, NULL, ?, ?)
+            `)
+            .bind(
+              queueItem.id,
+              queueItem.batch_id,
+              queueItem.position,
+              queueItem.original_url,
+              queueItem.shortcode,
+              queueItem.rights_confirmed ? 1 : 0,
+              queueItem.rights_status,
+              queueItem.rights_decided_at || null,
+              queueItem.rights_operator_identity || null,
+              queueItem.rights_evidence || null,
+              now,
+              now
+            )
+            .run();
+        } catch {
+          await d1
+            .prepare(`
+              INSERT INTO bulk_queue_items (
+                id, batch_id, position, original_url, shortcode, job_id,
+                status, lease_token, lease_expires_at, attempts, max_attempts,
+                error_details, result_summary, started_at, completed_at,
+                created_at, updated_at
+              ) VALUES (?, ?, ?, ?, ?, NULL, 'PENDING', NULL, NULL, 0, 3, NULL, NULL, NULL, NULL, ?, ?)
+            `)
+            .bind(
+              queueItem.id,
+              queueItem.batch_id,
+              queueItem.position,
+              queueItem.original_url,
+              queueItem.shortcode,
+              now,
+              now
+            )
+            .run();
+        }
       } else {
         store.bulkQueueItems.push(queueItem);
       }
@@ -4140,6 +4574,13 @@ export class Repository {
       status: r.status as AutomationBatchItemStatus,
       youtube_video_id: r.youtube_video_id || null,
       drive_file_id: r.drive_file_id || null,
+      rights_confirmed: Boolean(r.rights_confirmed),
+      rights_status:
+        (r.rights_status as PerReelRightsStatus) ||
+        (r.rights_confirmed ? 'RIGHTS_CONFIRMED' : 'PENDING_RIGHTS_REVIEW'),
+      rights_decided_at: r.rights_decided_at || null,
+      rights_operator_identity: r.rights_operator_identity || null,
+      rights_evidence: r.rights_evidence || null,
       error_details: r.error_details || null,
       started_at: r.started_at || null,
       completed_at: r.completed_at || null,
@@ -4279,6 +4720,11 @@ export class Repository {
       original_url: string;
       caption?: string | null;
       published_at?: string | null;
+      rights_confirmed?: boolean;
+      rights_status?: PerReelRightsStatus;
+      rights_decided_at?: string | null;
+      rights_operator_identity?: string | null;
+      rights_evidence?: string | null;
     }>
   ): Promise<AutomationBatchItem[]> {
     if (items.length === 0) return [];
@@ -4287,6 +4733,9 @@ export class Repository {
 
     const d1 = getD1Database();
     for (const item of items) {
+      const confirmed = Boolean(item.rights_confirmed);
+      const rightsStatus: PerReelRightsStatus =
+        item.rights_status || (confirmed ? 'RIGHTS_CONFIRMED' : 'PENDING_RIGHTS_REVIEW');
       const batchItem: AutomationBatchItem = {
         id: item.id || `item-${crypto.randomUUID()}`,
         batch_id: item.batch_id,
@@ -4299,6 +4748,11 @@ export class Repository {
         status: 'PENDING',
         youtube_video_id: null,
         drive_file_id: null,
+        rights_confirmed: confirmed,
+        rights_status: rightsStatus,
+        rights_decided_at: item.rights_decided_at ?? (confirmed ? now : null),
+        rights_operator_identity: item.rights_operator_identity ?? null,
+        rights_evidence: item.rights_evidence ?? null,
         error_details: null,
         started_at: null,
         completed_at: null,
@@ -4307,27 +4761,58 @@ export class Repository {
       };
 
       if (d1) {
-        await d1
-          .prepare(`
-            INSERT INTO automation_batch_items (
-              id, batch_id, position, shortcode, original_url,
-              caption, published_at, job_id, status, youtube_video_id,
-              drive_file_id, error_details, started_at, completed_at,
-              created_at, updated_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, NULL, 'PENDING', NULL, NULL, NULL, NULL, NULL, ?, ?)
-          `)
-          .bind(
-            batchItem.id,
-            batchItem.batch_id,
-            batchItem.position,
-            batchItem.shortcode,
-            batchItem.original_url,
-            batchItem.caption,
-            batchItem.published_at,
-            now,
-            now
-          )
-          .run();
+        try {
+          await d1
+            .prepare(`
+              INSERT INTO automation_batch_items (
+                id, batch_id, position, shortcode, original_url,
+                caption, published_at, job_id, status, youtube_video_id,
+                drive_file_id, rights_confirmed, rights_status, rights_decided_at,
+                rights_operator_identity, rights_evidence,
+                error_details, started_at, completed_at,
+                created_at, updated_at
+              ) VALUES (?, ?, ?, ?, ?, ?, ?, NULL, 'PENDING', NULL, NULL, ?, ?, ?, ?, ?, NULL, NULL, NULL, ?, ?)
+            `)
+            .bind(
+              batchItem.id,
+              batchItem.batch_id,
+              batchItem.position,
+              batchItem.shortcode,
+              batchItem.original_url,
+              batchItem.caption,
+              batchItem.published_at,
+              batchItem.rights_confirmed ? 1 : 0,
+              batchItem.rights_status,
+              batchItem.rights_decided_at || null,
+              batchItem.rights_operator_identity || null,
+              batchItem.rights_evidence || null,
+              now,
+              now
+            )
+            .run();
+        } catch {
+          await d1
+            .prepare(`
+              INSERT INTO automation_batch_items (
+                id, batch_id, position, shortcode, original_url,
+                caption, published_at, job_id, status, youtube_video_id,
+                drive_file_id, error_details, started_at, completed_at,
+                created_at, updated_at
+              ) VALUES (?, ?, ?, ?, ?, ?, ?, NULL, 'PENDING', NULL, NULL, NULL, NULL, NULL, ?, ?)
+            `)
+            .bind(
+              batchItem.id,
+              batchItem.batch_id,
+              batchItem.position,
+              batchItem.shortcode,
+              batchItem.original_url,
+              batchItem.caption,
+              batchItem.published_at,
+              now,
+              now
+            )
+            .run();
+        }
       } else {
         store.automationBatchItems.push(batchItem);
       }
@@ -7033,39 +7518,112 @@ export class Repository {
 
   // --- Instagram Sources ---
 
+  private static mapRowToInstagramSource(res: any): InstagramSource {
+    return {
+      id: res.id,
+      profile_url: res.profile_url,
+      username: res.username,
+      display_name: res.display_name,
+      avatar_url: res.avatar_url,
+      assigned_apify_account_id: res.assigned_apify_account_id,
+      scraper_actor_id: res.scraper_actor_id,
+      scraper_task_id: res.scraper_task_id,
+      monitoring_frequency_hours: res.monitoring_frequency_hours,
+      max_batch_size: res.max_batch_size,
+      is_monitoring_enabled: Boolean(res.is_monitoring_enabled),
+      is_backfill_enabled: Boolean(res.is_backfill_enabled),
+      total_reels_discovered: res.total_reels_discovered,
+      last_monitored_at: res.last_monitored_at,
+      last_error: res.last_error,
+      monitored_profile_id: res.monitored_profile_id ?? null,
+      account_privacy: (res.account_privacy as AccountPrivacyStatus) || 'UNKNOWN',
+      provider_access_status: (res.provider_access_status as ProviderAccessStatus) || 'ACCESSIBLE',
+      privacy_source: res.privacy_source ?? null,
+      last_attempted_at: res.last_attempted_at ?? res.last_monitored_at ?? null,
+      last_successful_at: res.last_successful_at ?? null,
+      consecutive_failures: Number(res.consecutive_failures || 0),
+      next_retry_at: res.next_retry_at ?? null,
+      created_at: res.created_at,
+      updated_at: res.updated_at,
+    };
+  }
+
   static async addInstagramSource(source: InstagramSource): Promise<boolean> {
     const d1 = getD1Database();
     if (d1) {
-      const stmt = d1.prepare(`
-        INSERT INTO instagram_sources (
-          id, profile_url, username, display_name, avatar_url,
-          assigned_apify_account_id, scraper_actor_id, scraper_task_id,
-          monitoring_frequency_hours, max_batch_size, is_monitoring_enabled,
-          is_backfill_enabled, total_reels_discovered, last_monitored_at,
-          last_error, created_at, updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-      `);
-      await stmt
-        .bind(
-          source.id,
-          source.profile_url,
-          source.username,
-          source.display_name || null,
-          source.avatar_url || null,
-          source.assigned_apify_account_id || null,
-          source.scraper_actor_id,
-          source.scraper_task_id || null,
-          source.monitoring_frequency_hours,
-          source.max_batch_size,
-          source.is_monitoring_enabled ? 1 : 0,
-          source.is_backfill_enabled ? 1 : 0,
-          source.total_reels_discovered,
-          source.last_monitored_at || null,
-          source.last_error || null,
-          source.created_at,
-          source.updated_at
-        )
-        .run();
+      try {
+        await d1
+          .prepare(`
+            INSERT INTO instagram_sources (
+              id, profile_url, username, display_name, avatar_url,
+              assigned_apify_account_id, scraper_actor_id, scraper_task_id,
+              monitoring_frequency_hours, max_batch_size, is_monitoring_enabled,
+              is_backfill_enabled, total_reels_discovered, last_monitored_at,
+              last_error, monitored_profile_id, account_privacy, provider_access_status,
+              privacy_source, last_attempted_at, last_successful_at, consecutive_failures,
+              next_retry_at, created_at, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+          `)
+          .bind(
+            source.id,
+            source.profile_url,
+            source.username,
+            source.display_name || null,
+            source.avatar_url || null,
+            source.assigned_apify_account_id || null,
+            source.scraper_actor_id,
+            source.scraper_task_id || null,
+            source.monitoring_frequency_hours,
+            source.max_batch_size,
+            source.is_monitoring_enabled ? 1 : 0,
+            source.is_backfill_enabled ? 1 : 0,
+            source.total_reels_discovered,
+            source.last_monitored_at || null,
+            source.last_error || null,
+            source.monitored_profile_id || null,
+            source.account_privacy || 'UNKNOWN',
+            source.provider_access_status || 'ACCESSIBLE',
+            source.privacy_source || null,
+            source.last_attempted_at || null,
+            source.last_successful_at || null,
+            source.consecutive_failures || 0,
+            source.next_retry_at || null,
+            source.created_at,
+            source.updated_at
+          )
+          .run();
+      } catch {
+        await d1
+          .prepare(`
+            INSERT INTO instagram_sources (
+              id, profile_url, username, display_name, avatar_url,
+              assigned_apify_account_id, scraper_actor_id, scraper_task_id,
+              monitoring_frequency_hours, max_batch_size, is_monitoring_enabled,
+              is_backfill_enabled, total_reels_discovered, last_monitored_at,
+              last_error, created_at, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+          `)
+          .bind(
+            source.id,
+            source.profile_url,
+            source.username,
+            source.display_name || null,
+            source.avatar_url || null,
+            source.assigned_apify_account_id || null,
+            source.scraper_actor_id,
+            source.scraper_task_id || null,
+            source.monitoring_frequency_hours,
+            source.max_batch_size,
+            source.is_monitoring_enabled ? 1 : 0,
+            source.is_backfill_enabled ? 1 : 0,
+            source.total_reels_discovered,
+            source.last_monitored_at || null,
+            source.last_error || null,
+            source.created_at,
+            source.updated_at
+          )
+          .run();
+      }
       return true;
     } else {
       store.instagramSources.push({ ...source });
@@ -7078,25 +7636,7 @@ export class Repository {
     if (d1) {
       const res = await d1.prepare('SELECT * FROM instagram_sources WHERE id = ?').bind(id).first<any>();
       if (!res) return null;
-      return {
-        id: res.id,
-        profile_url: res.profile_url,
-        username: res.username,
-        display_name: res.display_name,
-        avatar_url: res.avatar_url,
-        assigned_apify_account_id: res.assigned_apify_account_id,
-        scraper_actor_id: res.scraper_actor_id,
-        scraper_task_id: res.scraper_task_id,
-        monitoring_frequency_hours: res.monitoring_frequency_hours,
-        max_batch_size: res.max_batch_size,
-        is_monitoring_enabled: Boolean(res.is_monitoring_enabled),
-        is_backfill_enabled: Boolean(res.is_backfill_enabled),
-        total_reels_discovered: res.total_reels_discovered,
-        last_monitored_at: res.last_monitored_at,
-        last_error: res.last_error,
-        created_at: res.created_at,
-        updated_at: res.updated_at,
-      };
+      return this.mapRowToInstagramSource(res);
     } else {
       const found = store.instagramSources.find((s) => s.id === id);
       return found ? { ...found } : null;
@@ -7109,25 +7649,7 @@ export class Repository {
     if (d1) {
       const res = await d1.prepare('SELECT * FROM instagram_sources WHERE username = ? COLLATE NOCASE').bind(cleanUsername).first<any>();
       if (!res) return null;
-      return {
-        id: res.id,
-        profile_url: res.profile_url,
-        username: res.username,
-        display_name: res.display_name,
-        avatar_url: res.avatar_url,
-        assigned_apify_account_id: res.assigned_apify_account_id,
-        scraper_actor_id: res.scraper_actor_id,
-        scraper_task_id: res.scraper_task_id,
-        monitoring_frequency_hours: res.monitoring_frequency_hours,
-        max_batch_size: res.max_batch_size,
-        is_monitoring_enabled: Boolean(res.is_monitoring_enabled),
-        is_backfill_enabled: Boolean(res.is_backfill_enabled),
-        total_reels_discovered: res.total_reels_discovered,
-        last_monitored_at: res.last_monitored_at,
-        last_error: res.last_error,
-        created_at: res.created_at,
-        updated_at: res.updated_at,
-      };
+      return this.mapRowToInstagramSource(res);
     } else {
       const found = store.instagramSources.find(
         (s) => s.username.toLowerCase() === cleanUsername.toLowerCase()
@@ -7140,25 +7662,7 @@ export class Repository {
     const d1 = getD1Database();
     if (d1) {
       const res = await d1.prepare('SELECT * FROM instagram_sources ORDER BY created_at ASC').all<any>();
-      return res.results.map((r) => ({
-        id: r.id,
-        profile_url: r.profile_url,
-        username: r.username,
-        display_name: r.display_name,
-        avatar_url: r.avatar_url,
-        assigned_apify_account_id: r.assigned_apify_account_id,
-        scraper_actor_id: r.scraper_actor_id,
-        scraper_task_id: r.scraper_task_id,
-        monitoring_frequency_hours: r.monitoring_frequency_hours,
-        max_batch_size: r.max_batch_size,
-        is_monitoring_enabled: Boolean(r.is_monitoring_enabled),
-        is_backfill_enabled: Boolean(r.is_backfill_enabled),
-        total_reels_discovered: r.total_reels_discovered,
-        last_monitored_at: r.last_monitored_at,
-        last_error: r.last_error,
-        created_at: r.created_at,
-        updated_at: r.updated_at,
-      }));
+      return res.results.map((r) => this.mapRowToInstagramSource(r));
     } else {
       return store.instagramSources.map((s) => ({ ...s }));
     }
@@ -7208,76 +7712,207 @@ export class Repository {
 
   // --- Master Reels ---
 
+  private static mapRowToMasterReel(r: any): MasterReel {
+    return {
+      id: r.id,
+      shortcode: r.shortcode,
+      media_id: r.media_id,
+      source_id: r.source_id,
+      source_username: r.source_username,
+      canonical_url: r.canonical_url,
+      video_url: r.video_url,
+      thumbnail_url: r.thumbnail_url,
+      caption: r.caption,
+      duration_seconds: r.duration_seconds,
+      original_published_at: r.original_published_at,
+      views_count: r.views_count,
+      likes_count: r.likes_count,
+      comments_count: r.comments_count,
+      discovery_workflow: r.discovery_workflow,
+      apify_account_id: r.apify_account_id,
+      apify_run_id: r.apify_run_id,
+      apify_dataset_id: r.apify_dataset_id,
+      acquisition_status: r.acquisition_status,
+      drive_file_id: r.drive_file_id,
+      drive_file_url: r.drive_file_url,
+      drive_folder_id: r.drive_folder_id,
+      publishing_status: r.publishing_status,
+      youtube_video_id: r.youtube_video_id,
+      youtube_video_url: r.youtube_video_url,
+      youtube_privacy_status: r.youtube_privacy_status,
+      rights_confirmed: Boolean(r.rights_confirmed),
+      rights_status:
+        (r.rights_status as PerReelRightsStatus) ||
+        (r.rights_confirmed ? 'RIGHTS_CONFIRMED' : 'PENDING_RIGHTS_REVIEW'),
+      rights_decided_at: r.rights_decided_at ?? null,
+      rights_operator_identity: r.rights_operator_identity ?? null,
+      rights_evidence: r.rights_evidence ?? null,
+      retry_count: r.retry_count,
+      max_retries: r.max_retries,
+      lease_token: r.lease_token,
+      lease_expires_at: r.lease_expires_at,
+      last_error: r.last_error,
+      archived_at: r.archived_at,
+      published_at: r.published_at,
+      created_at: r.created_at,
+      updated_at: r.updated_at,
+    };
+  }
+
   static async addMasterReel(reel: MasterReel): Promise<boolean> {
+    const rightsConfirmed = Boolean(reel.rights_confirmed);
+    const rightsStatus: PerReelRightsStatus =
+      reel.rights_status ||
+      (rightsConfirmed ? 'RIGHTS_CONFIRMED' : 'PENDING_RIGHTS_REVIEW');
+
+    const normalizedReel: MasterReel = {
+      ...reel,
+      rights_confirmed: rightsConfirmed,
+      rights_status: rightsStatus,
+      rights_decided_at: reel.rights_decided_at ?? (rightsConfirmed ? reel.created_at : null),
+      rights_operator_identity: reel.rights_operator_identity ?? null,
+      rights_evidence: reel.rights_evidence ?? null,
+    };
+
     const d1 = getD1Database();
     if (d1) {
-      const stmt = d1.prepare(`
-        INSERT OR IGNORE INTO master_reels (
-          id, shortcode, media_id, source_id, source_username, canonical_url,
-          video_url, thumbnail_url, caption, duration_seconds, original_published_at,
-          views_count, likes_count, comments_count, discovery_workflow,
-          apify_account_id, apify_run_id, apify_dataset_id, acquisition_status,
-          drive_file_id, drive_file_url, drive_folder_id, publishing_status,
-          youtube_video_id, youtube_video_url, youtube_privacy_status,
-          rights_confirmed, retry_count, max_retries, lease_token, lease_expires_at,
-          last_error, archived_at, published_at, created_at, updated_at
-        ) VALUES (
-          ?, ?, ?, ?, ?, ?,
-          ?, ?, ?, ?, ?,
-          ?, ?, ?, ?,
-          ?, ?, ?, ?,
-          ?, ?, ?, ?,
-          ?, ?, ?,
-          ?, ?, ?, ?, ?,
-          ?, ?, ?, ?, ?
-        )
-      `);
-      await stmt
-        .bind(
-          reel.id,
-          reel.shortcode,
-          reel.media_id || null,
-          reel.source_id || null,
-          reel.source_username,
-          reel.canonical_url,
-          reel.video_url || null,
-          reel.thumbnail_url || null,
-          reel.caption || null,
-          reel.duration_seconds || null,
-          reel.original_published_at || null,
-          reel.views_count || 0,
-          reel.likes_count || 0,
-          reel.comments_count || 0,
-          reel.discovery_workflow,
-          reel.apify_account_id || null,
-          reel.apify_run_id || null,
-          reel.apify_dataset_id || null,
-          reel.acquisition_status,
-          reel.drive_file_id || null,
-          reel.drive_file_url || null,
-          reel.drive_folder_id || null,
-          reel.publishing_status,
-          reel.youtube_video_id || null,
-          reel.youtube_video_url || null,
-          reel.youtube_privacy_status || 'private',
-          reel.rights_confirmed ? 1 : 0,
-          reel.retry_count || 0,
-          reel.max_retries || 3,
-          reel.lease_token || null,
-          reel.lease_expires_at || null,
-          reel.last_error || null,
-          reel.archived_at || null,
-          reel.published_at || null,
-          reel.created_at,
-          reel.updated_at
-        )
-        .run();
+      try {
+        await d1
+          .prepare(`
+            INSERT OR IGNORE INTO master_reels (
+              id, shortcode, media_id, source_id, source_username, canonical_url,
+              video_url, thumbnail_url, caption, duration_seconds, original_published_at,
+              views_count, likes_count, comments_count, discovery_workflow,
+              apify_account_id, apify_run_id, apify_dataset_id, acquisition_status,
+              drive_file_id, drive_file_url, drive_folder_id, publishing_status,
+              youtube_video_id, youtube_video_url, youtube_privacy_status,
+              rights_confirmed, rights_status, rights_decided_at, rights_operator_identity, rights_evidence,
+              retry_count, max_retries, lease_token, lease_expires_at,
+              last_error, archived_at, published_at, created_at, updated_at
+            ) VALUES (
+              ?, ?, ?, ?, ?, ?,
+              ?, ?, ?, ?, ?,
+              ?, ?, ?, ?,
+              ?, ?, ?, ?,
+              ?, ?, ?, ?,
+              ?, ?, ?,
+              ?, ?, ?, ?, ?,
+              ?, ?, ?, ?,
+              ?, ?, ?, ?, ?
+            )
+          `)
+          .bind(
+            normalizedReel.id,
+            normalizedReel.shortcode,
+            normalizedReel.media_id || null,
+            normalizedReel.source_id || null,
+            normalizedReel.source_username,
+            normalizedReel.canonical_url,
+            normalizedReel.video_url || null,
+            normalizedReel.thumbnail_url || null,
+            normalizedReel.caption || null,
+            normalizedReel.duration_seconds || null,
+            normalizedReel.original_published_at || null,
+            normalizedReel.views_count || 0,
+            normalizedReel.likes_count || 0,
+            normalizedReel.comments_count || 0,
+            normalizedReel.discovery_workflow,
+            normalizedReel.apify_account_id || null,
+            normalizedReel.apify_run_id || null,
+            normalizedReel.apify_dataset_id || null,
+            normalizedReel.acquisition_status,
+            normalizedReel.drive_file_id || null,
+            normalizedReel.drive_file_url || null,
+            normalizedReel.drive_folder_id || null,
+            normalizedReel.publishing_status,
+            normalizedReel.youtube_video_id || null,
+            normalizedReel.youtube_video_url || null,
+            normalizedReel.youtube_privacy_status || 'private',
+            normalizedReel.rights_confirmed ? 1 : 0,
+            normalizedReel.rights_status,
+            normalizedReel.rights_decided_at || null,
+            normalizedReel.rights_operator_identity || null,
+            normalizedReel.rights_evidence || null,
+            normalizedReel.retry_count || 0,
+            normalizedReel.max_retries || 3,
+            normalizedReel.lease_token || null,
+            normalizedReel.lease_expires_at || null,
+            normalizedReel.last_error || null,
+            normalizedReel.archived_at || null,
+            normalizedReel.published_at || null,
+            normalizedReel.created_at,
+            normalizedReel.updated_at
+          )
+          .run();
+      } catch {
+        await d1
+          .prepare(`
+            INSERT OR IGNORE INTO master_reels (
+              id, shortcode, media_id, source_id, source_username, canonical_url,
+              video_url, thumbnail_url, caption, duration_seconds, original_published_at,
+              views_count, likes_count, comments_count, discovery_workflow,
+              apify_account_id, apify_run_id, apify_dataset_id, acquisition_status,
+              drive_file_id, drive_file_url, drive_folder_id, publishing_status,
+              youtube_video_id, youtube_video_url, youtube_privacy_status,
+              rights_confirmed, retry_count, max_retries, lease_token, lease_expires_at,
+              last_error, archived_at, published_at, created_at, updated_at
+            ) VALUES (
+              ?, ?, ?, ?, ?, ?,
+              ?, ?, ?, ?, ?,
+              ?, ?, ?, ?,
+              ?, ?, ?, ?,
+              ?, ?, ?, ?,
+              ?, ?, ?,
+              ?, ?, ?, ?, ?,
+              ?, ?, ?, ?, ?
+            )
+          `)
+          .bind(
+            normalizedReel.id,
+            normalizedReel.shortcode,
+            normalizedReel.media_id || null,
+            normalizedReel.source_id || null,
+            normalizedReel.source_username,
+            normalizedReel.canonical_url,
+            normalizedReel.video_url || null,
+            normalizedReel.thumbnail_url || null,
+            normalizedReel.caption || null,
+            normalizedReel.duration_seconds || null,
+            normalizedReel.original_published_at || null,
+            normalizedReel.views_count || 0,
+            normalizedReel.likes_count || 0,
+            normalizedReel.comments_count || 0,
+            normalizedReel.discovery_workflow,
+            normalizedReel.apify_account_id || null,
+            normalizedReel.apify_run_id || null,
+            normalizedReel.apify_dataset_id || null,
+            normalizedReel.acquisition_status,
+            normalizedReel.drive_file_id || null,
+            normalizedReel.drive_file_url || null,
+            normalizedReel.drive_folder_id || null,
+            normalizedReel.publishing_status,
+            normalizedReel.youtube_video_id || null,
+            normalizedReel.youtube_video_url || null,
+            normalizedReel.youtube_privacy_status || 'private',
+            normalizedReel.rights_confirmed ? 1 : 0,
+            normalizedReel.retry_count || 0,
+            normalizedReel.max_retries || 3,
+            normalizedReel.lease_token || null,
+            normalizedReel.lease_expires_at || null,
+            normalizedReel.last_error || null,
+            normalizedReel.archived_at || null,
+            normalizedReel.published_at || null,
+            normalizedReel.created_at,
+            normalizedReel.updated_at
+          )
+          .run();
+      }
       return true;
     } else {
-      if (store.masterReels.some((r) => r.shortcode === reel.shortcode)) {
+      if (store.masterReels.some((r) => r.shortcode === normalizedReel.shortcode)) {
         return false;
       }
-      store.masterReels.push({ ...reel });
+      store.masterReels.push(normalizedReel);
       return true;
     }
   }
@@ -7287,44 +7922,7 @@ export class Repository {
     if (d1) {
       const res = await d1.prepare('SELECT * FROM master_reels WHERE shortcode = ?').bind(shortcode).first<any>();
       if (!res) return null;
-      return {
-        id: res.id,
-        shortcode: res.shortcode,
-        media_id: res.media_id,
-        source_id: res.source_id,
-        source_username: res.source_username,
-        canonical_url: res.canonical_url,
-        video_url: res.video_url,
-        thumbnail_url: res.thumbnail_url,
-        caption: res.caption,
-        duration_seconds: res.duration_seconds,
-        original_published_at: res.original_published_at,
-        views_count: res.views_count,
-        likes_count: res.likes_count,
-        comments_count: res.comments_count,
-        discovery_workflow: res.discovery_workflow,
-        apify_account_id: res.apify_account_id,
-        apify_run_id: res.apify_run_id,
-        apify_dataset_id: res.apify_dataset_id,
-        acquisition_status: res.acquisition_status,
-        drive_file_id: res.drive_file_id,
-        drive_file_url: res.drive_file_url,
-        drive_folder_id: res.drive_folder_id,
-        publishing_status: res.publishing_status,
-        youtube_video_id: res.youtube_video_id,
-        youtube_video_url: res.youtube_video_url,
-        youtube_privacy_status: res.youtube_privacy_status,
-        rights_confirmed: Boolean(res.rights_confirmed),
-        retry_count: res.retry_count,
-        max_retries: res.max_retries,
-        lease_token: res.lease_token,
-        lease_expires_at: res.lease_expires_at,
-        last_error: res.last_error,
-        archived_at: res.archived_at,
-        published_at: res.published_at,
-        created_at: res.created_at,
-        updated_at: res.updated_at,
-      };
+      return this.mapRowToMasterReel(res);
     } else {
       const found = store.masterReels.find((r) => r.shortcode === shortcode);
       return found ? { ...found } : null;
@@ -7387,44 +7985,7 @@ export class Repository {
       params.push(limit, offset);
 
       const res = await d1.prepare(query).bind(...params).all<any>();
-      return res.results.map((r) => ({
-        id: r.id,
-        shortcode: r.shortcode,
-        media_id: r.media_id,
-        source_id: r.source_id,
-        source_username: r.source_username,
-        canonical_url: r.canonical_url,
-        video_url: r.video_url,
-        thumbnail_url: r.thumbnail_url,
-        caption: r.caption,
-        duration_seconds: r.duration_seconds,
-        original_published_at: r.original_published_at,
-        views_count: r.views_count,
-        likes_count: r.likes_count,
-        comments_count: r.comments_count,
-        discovery_workflow: r.discovery_workflow,
-        apify_account_id: r.apify_account_id,
-        apify_run_id: r.apify_run_id,
-        apify_dataset_id: r.apify_dataset_id,
-        acquisition_status: r.acquisition_status,
-        drive_file_id: r.drive_file_id,
-        drive_file_url: r.drive_file_url,
-        drive_folder_id: r.drive_folder_id,
-        publishing_status: r.publishing_status,
-        youtube_video_id: r.youtube_video_id,
-        youtube_video_url: r.youtube_video_url,
-        youtube_privacy_status: r.youtube_privacy_status,
-        rights_confirmed: Boolean(r.rights_confirmed),
-        retry_count: r.retry_count,
-        max_retries: r.max_retries,
-        lease_token: r.lease_token,
-        lease_expires_at: r.lease_expires_at,
-        last_error: r.last_error,
-        archived_at: r.archived_at,
-        published_at: r.published_at,
-        created_at: r.created_at,
-        updated_at: r.updated_at,
-      }));
+      return res.results.map((r) => this.mapRowToMasterReel(r));
     } else {
       let list = [...store.masterReels];
       if (sourceId) list = list.filter((r) => r.source_id === sourceId);
@@ -7805,6 +8366,7 @@ export class Repository {
     actorId: string;
     shortcode: string;
     estimatedChargeUsd?: number;
+    idempotencyKey?: string;
   }): Promise<
     | {
         reserved: true;
@@ -7812,6 +8374,7 @@ export class Repository {
         reservedChargeUsd: number;
         monthlySpentUsd: number;
         monthlyRemainingUsd: number;
+        alreadyReserved?: boolean;
       }
     | {
         reserved: false;
@@ -7829,6 +8392,17 @@ export class Repository {
 
     const accounts = await this.listApifyAccounts();
     const targetAcc = accounts.find((a) => a.id === params.accountId);
+    if (params.accountId && (!targetAcc || !targetAcc.is_active)) {
+      const preSummary = await this.getApifyMonthlyBudgetSummary();
+      return {
+        reserved: false,
+        code: 'APIFY_BUDGET_EXHAUSTED',
+        monthlySpentUsd: preSummary.monthlySpentUsd,
+        hardMonthlyCeilingUsd: HARD_CEILING,
+        reason: `APIFY_BUDGET_EXHAUSTED: Active Apify account '${params.accountId}' not found or inactive (fail-closed).`,
+      };
+    }
+
     const activeAccounts = accounts.filter((a) => a.is_active);
     const configuredMax = activeAccounts.reduce(
       (sum, acc) => sum + Math.min(Math.max(0, Number(acc.monthly_budget_usd || 0)), HARD_CEILING),
@@ -7841,11 +8415,30 @@ export class Repository {
       Math.max(0, Number(targetAcc?.monthly_budget_usd ?? HARD_CEILING))
     );
 
-    const reservationId = `resv_${crypto.randomUUID()}`;
-    const runMarker = `resv_${params.shortcode}_${Date.now()}`;
+    const cleanIdem = params.idempotencyKey?.trim().replace(/[^a-zA-Z0-9._-]/g, '_');
+    const reservationId = cleanIdem ? `resv_${cleanIdem}` : `resv_${crypto.randomUUID()}`;
+    const runMarker = cleanIdem ? `resv_idem_${cleanIdem}` : `resv_${params.shortcode}_${Date.now()}`;
     const d1 = getD1Database();
 
     if (d1 && targetAcc) {
+      if (cleanIdem) {
+        const existingRec = await d1
+          .prepare('SELECT id, charge_usd FROM apify_usage_records WHERE id = ? LIMIT 1')
+          .bind(reservationId)
+          .first<any>();
+        if (existingRec) {
+          const summary = await this.getApifyMonthlyBudgetSummary(params.accountId);
+          return {
+            reserved: true,
+            reservationId: existingRec.id,
+            reservedChargeUsd: Number(existingRec.charge_usd || reserveUsd),
+            monthlySpentUsd: summary.monthlySpentUsd,
+            monthlyRemainingUsd: summary.monthlyRemainingUsd,
+            alreadyReserved: true,
+          };
+        }
+      }
+
       const preSummary = await this.getApifyMonthlyBudgetSummary(params.accountId);
       if (
         preSummary.monthlyRemainingUsd < 0.005 ||
@@ -7867,7 +8460,8 @@ export class Repository {
           charge_usd, dataset_items_count, duration_seconds, recorded_at
         )
         SELECT ?, ?, ?, ?, 'EXPIRED_URL_RECOVERY', ?, 0, NULL, ?
-        WHERE (
+        WHERE NOT EXISTS (SELECT 1 FROM apify_usage_records WHERE id = ?)
+        AND (
           SELECT COALESCE(SUM(charge_usd), 0)
           FROM apify_usage_records
           WHERE recorded_at >= ?
@@ -7887,6 +8481,7 @@ export class Repository {
           params.actorId,
           reserveUsd,
           nowIso,
+          reservationId,
           monthStartIso,
           reserveUsd,
           workspaceLimit + 1e-6,
@@ -7898,6 +8493,23 @@ export class Repository {
         .run();
 
       if ((ins.meta?.changes ?? 0) === 0) {
+        if (cleanIdem) {
+          const existingAfterRace = await d1
+            .prepare('SELECT id, charge_usd FROM apify_usage_records WHERE id = ? LIMIT 1')
+            .bind(reservationId)
+            .first<any>();
+          if (existingAfterRace) {
+            const summary = await this.getApifyMonthlyBudgetSummary(params.accountId);
+            return {
+              reserved: true,
+              reservationId: existingAfterRace.id,
+              reservedChargeUsd: Number(existingAfterRace.charge_usd || reserveUsd),
+              monthlySpentUsd: summary.monthlySpentUsd,
+              monthlyRemainingUsd: summary.monthlyRemainingUsd,
+              alreadyReserved: true,
+            };
+          }
+        }
         const latest = await this.getApifyMonthlyBudgetSummary(params.accountId);
         return {
           reserved: false,
@@ -7923,6 +8535,21 @@ export class Repository {
         monthlySpentUsd: updatedSummary.monthlySpentUsd,
         monthlyRemainingUsd: updatedSummary.monthlyRemainingUsd,
       };
+    }
+
+    if (cleanIdem) {
+      const existingMem = store.apifyUsageRecords.find((r) => r.id === reservationId);
+      if (existingMem) {
+        const post = await this.getApifyMonthlyBudgetSummary(params.accountId);
+        return {
+          reserved: true,
+          reservationId: existingMem.id,
+          reservedChargeUsd: existingMem.charge_usd,
+          monthlySpentUsd: post.monthlySpentUsd,
+          monthlyRemainingUsd: post.monthlyRemainingUsd,
+          alreadyReserved: true,
+        };
+      }
     }
 
     // In-memory store / virtual account path
@@ -8811,6 +9438,507 @@ export class Repository {
       releasedExpiredDriveLeases,
       inspection,
     };
+  }
+
+  // ==========================================
+  // Phase 11E: Per-Reel Explicit Rights Decision, Profile-to-Apify Source Linker & D1 Circuit Breaker
+  // ==========================================
+
+  /**
+   * Explicitly approves or rejects publishing rights for a specific Reel across
+   * `upload_jobs`, `master_reels`, `bulk_queue_items`, and `automation_batch_items`.
+   * Requires documented evidence and never auto-grants via standing declarations.
+   */
+  static async setReelRightsDecision(params: {
+    shortcode?: string;
+    jobId?: string;
+    decision: 'RIGHTS_CONFIRMED' | 'RIGHTS_REJECTED';
+    operatorIdentity: string;
+    evidence: string;
+    decidedAt?: string;
+  }): Promise<{
+    updatedJob: UploadJob | null;
+    updatedMasterReel: MasterReel | null;
+    decision: 'RIGHTS_CONFIRMED' | 'RIGHTS_REJECTED';
+    decidedAt: string;
+    operatorIdentity: string;
+    evidence: string;
+  }> {
+    const decisionUpdate = buildPerReelRightsDecisionUpdate({
+      decision: params.decision,
+      operatorIdentity: params.operatorIdentity,
+      evidence: params.evidence,
+      decidedAt: params.decidedAt,
+    });
+
+    let targetJob = params.jobId ? await this.getUploadJobById(params.jobId) : null;
+    const cleanShortcode =
+      params.shortcode?.trim() ||
+      targetJob?.shortcode ||
+      targetJob?.reel_id.replace(/^reel_/, '') ||
+      '';
+    if (!targetJob && cleanShortcode) {
+      targetJob = await this.getUploadJobByShortcode(cleanShortcode);
+    }
+
+    let updatedJob: UploadJob | null = null;
+    if (targetJob) {
+      updatedJob = await this.updateUploadJob(targetJob.id, {
+        rights_confirmed: decisionUpdate.rights_confirmed,
+        rights_status: decisionUpdate.rights_status,
+        rights_decided_at: decisionUpdate.rights_decided_at,
+        rights_operator_identity: decisionUpdate.rights_operator_identity,
+        rights_evidence: decisionUpdate.rights_evidence,
+      });
+    }
+
+    let updatedMasterReel: MasterReel | null = null;
+    if (cleanShortcode) {
+      const existingMaster = await this.getMasterReelByShortcode(cleanShortcode);
+      if (existingMaster) {
+        try {
+          await this.updateMasterReelStatus(cleanShortcode, {
+            rights_confirmed: decisionUpdate.rights_confirmed,
+            rights_status: decisionUpdate.rights_status,
+            rights_decided_at: decisionUpdate.rights_decided_at,
+            rights_operator_identity: decisionUpdate.rights_operator_identity,
+            rights_evidence: decisionUpdate.rights_evidence,
+          });
+        } catch {
+          await this.updateMasterReelStatus(cleanShortcode, {
+            rights_confirmed: decisionUpdate.rights_confirmed,
+          });
+        }
+        updatedMasterReel = await this.getMasterReelByShortcode(cleanShortcode);
+      }
+
+      const d1 = getD1Database();
+      if (d1) {
+        try {
+          await d1
+            .prepare(`
+              UPDATE bulk_queue_items
+              SET rights_confirmed = ?, rights_status = ?, rights_decided_at = ?,
+                  rights_operator_identity = ?, rights_evidence = ?, updated_at = ?
+              WHERE shortcode = ?
+            `)
+            .bind(
+              decisionUpdate.rights_confirmed ? 1 : 0,
+              decisionUpdate.rights_status,
+              decisionUpdate.rights_decided_at,
+              decisionUpdate.rights_operator_identity,
+              decisionUpdate.rights_evidence,
+              decisionUpdate.rights_decided_at,
+              cleanShortcode
+            )
+            .run();
+        } catch {}
+
+        try {
+          await d1
+            .prepare(`
+              UPDATE automation_batch_items
+              SET rights_confirmed = ?, rights_status = ?, rights_decided_at = ?,
+                  rights_operator_identity = ?, rights_evidence = ?, updated_at = ?
+              WHERE shortcode = ?
+            `)
+            .bind(
+              decisionUpdate.rights_confirmed ? 1 : 0,
+              decisionUpdate.rights_status,
+              decisionUpdate.rights_decided_at,
+              decisionUpdate.rights_operator_identity,
+              decisionUpdate.rights_evidence,
+              decisionUpdate.rights_decided_at,
+              cleanShortcode
+            )
+            .run();
+        } catch {}
+      } else {
+        for (const bi of store.bulkQueueItems) {
+          if (bi.shortcode === cleanShortcode) {
+            bi.rights_confirmed = decisionUpdate.rights_confirmed;
+            bi.rights_status = decisionUpdate.rights_status;
+            bi.rights_decided_at = decisionUpdate.rights_decided_at;
+            bi.rights_operator_identity = decisionUpdate.rights_operator_identity;
+            bi.rights_evidence = decisionUpdate.rights_evidence;
+          }
+        }
+        for (const abi of store.automationBatchItems) {
+          if (abi.shortcode === cleanShortcode) {
+            abi.rights_confirmed = decisionUpdate.rights_confirmed;
+            abi.rights_status = decisionUpdate.rights_status;
+            abi.rights_decided_at = decisionUpdate.rights_decided_at;
+            abi.rights_operator_identity = decisionUpdate.rights_operator_identity;
+            abi.rights_evidence = decisionUpdate.rights_evidence;
+          }
+        }
+      }
+    }
+
+    await this.logActivity(
+      'RIGHTS_DECISION_RECORDED',
+      `Explicit per-Reel rights decision [${decisionUpdate.rights_status}] recorded for ${
+        cleanShortcode ? `Reel #${cleanShortcode}` : `Job ${params.jobId}`
+      } by ${decisionUpdate.rights_operator_identity}.`,
+      targetJob?.account_username,
+      {
+        shortcode: cleanShortcode || null,
+        jobId: targetJob?.id || params.jobId || null,
+        decision: decisionUpdate.rights_status,
+        decidedAt: decisionUpdate.rights_decided_at,
+        operatorIdentity: decisionUpdate.rights_operator_identity,
+      }
+    );
+
+    return {
+      updatedJob,
+      updatedMasterReel,
+      decision: params.decision,
+      decidedAt: decisionUpdate.rights_decided_at,
+      operatorIdentity: decisionUpdate.rights_operator_identity,
+      evidence: decisionUpdate.rights_evidence,
+    };
+  }
+
+  /**
+   * Unifies legacy `monitored_profiles` with Apify-backed `instagram_sources` without
+   * triggering scraping or altering publishing controls. Prevents duplicate registration
+   * and preserves account privacy & relationships.
+   */
+  static async ensureInstagramSourceForProfile(
+    profileId: string,
+    options?: {
+      assignedApifyAccountId?: string;
+      monitoringFrequencyHours?: number;
+      maxBatchSize?: number;
+      enableMonitoring?: boolean;
+      confirmedPublicPrivacy?: boolean;
+    }
+  ): Promise<{ profile: MonitoredProfile; source: InstagramSource; created: boolean }> {
+    const profile = await this.getMonitoredProfileById(profileId);
+    if (!profile) {
+      throw new Error(`Monitored profile '${profileId}' not found.`);
+    }
+
+    const nowIso = new Date().toISOString();
+    let source =
+      (profile.linked_instagram_source_id
+        ? await this.getInstagramSource(profile.linked_instagram_source_id)
+        : null) || (await this.getInstagramSourceByUsername(profile.username));
+
+    const resolvedPrivacy: AccountPrivacyStatus = options?.confirmedPublicPrivacy
+      ? 'PUBLIC'
+      : profile.account_privacy || 'UNKNOWN';
+    const resolvedPrivacySource = options?.confirmedPublicPrivacy
+      ? 'OPERATOR_CONFIRMED'
+      : profile.privacy_source ?? null;
+
+    let created = false;
+    if (!source) {
+      const defaultAccount = options?.assignedApifyAccountId
+        ? await this.getApifyAccount(options.assignedApifyAccountId)
+        : await this.getDefaultApifyAccount();
+      const freqHours = Math.max(1, Math.min(168, Number(options?.monitoringFrequencyHours) || 12));
+      const maxBatch = Math.max(1, Math.min(200, Number(options?.maxBatchSize) || 50));
+
+      source = {
+        id: `source_${crypto.randomUUID()}`,
+        profile_url: profile.profile_url,
+        username: profile.username,
+        display_name: profile.display_name || `@${profile.username}`,
+        avatar_url: profile.avatar_url,
+        assigned_apify_account_id: defaultAccount?.id || null,
+        scraper_actor_id: 'apify/instagram-scraper',
+        scraper_task_id: null,
+        monitoring_frequency_hours: freqHours,
+        max_batch_size: maxBatch,
+        // Never trigger scraping merely because a source was registered/linked
+        is_monitoring_enabled: Boolean(options?.enableMonitoring),
+        is_backfill_enabled: false,
+        total_reels_discovered: 0,
+        last_monitored_at: null,
+        last_error: profile.last_provider_error ?? null,
+        monitored_profile_id: profile.id,
+        account_privacy: resolvedPrivacy,
+        provider_access_status:
+          profile.provider_access_status === 'LOGIN_GATED'
+            ? 'APIFY_FALLBACK_ACTIVE'
+            : profile.provider_access_status || 'APIFY_FALLBACK_ACTIVE',
+        privacy_source: resolvedPrivacySource,
+        last_attempted_at: profile.last_attempted_check_at ?? null,
+        last_successful_at: profile.last_successful_check_at ?? null,
+        consecutive_failures: profile.consecutive_failures ?? 0,
+        next_retry_at: profile.next_retry_at ?? null,
+        created_at: nowIso,
+        updated_at: nowIso,
+      };
+      await this.addInstagramSource(source);
+      created = true;
+    } else {
+      await this.updateInstagramSource(source.id, {
+        monitored_profile_id: profile.id,
+        account_privacy: resolvedPrivacy,
+        privacy_source: resolvedPrivacySource,
+      });
+      source = (await this.getInstagramSource(source.id)) || source;
+    }
+
+    const updatedProfile =
+      (await this.updateMonitoredProfile(profile.id, {
+        account_privacy: resolvedPrivacy,
+        privacy_source: resolvedPrivacySource || undefined,
+        linked_instagram_source_id: source.id,
+        current_provider: 'APIFY_MONITOR',
+        provider_access_status:
+          profile.provider_access_status === 'LOGIN_GATED' ||
+          profile.provider_access_status === 'RATE_LIMITED'
+            ? 'APIFY_FALLBACK_ACTIVE'
+            : profile.provider_access_status || 'APIFY_FALLBACK_ACTIVE',
+      })) || profile;
+
+    return { profile: updatedProfile, source, created };
+  }
+
+  /**
+   * Durable D1 Cross-Isolate Provider Circuit Breaker Helpers
+   */
+  static async getProviderCircuitBreaker(providerName: string): Promise<{
+    provider_name: string;
+    state: 'CLOSED' | 'HALF_OPEN' | 'OPEN';
+    consecutive_failures: number;
+    open_until_at: string | null;
+    last_failure_type: string | null;
+    last_reason: string | null;
+    half_open_probe_token: string | null;
+    updated_at: string;
+  }> {
+    const nowIso = new Date().toISOString();
+    const d1 = getD1Database();
+    if (d1) {
+      try {
+        const row = await d1
+          .prepare('SELECT * FROM provider_circuit_breakers WHERE provider_name = ? LIMIT 1')
+          .bind(providerName)
+          .first<any>();
+        if (row) {
+          return {
+            provider_name: row.provider_name,
+            state: row.state,
+            consecutive_failures: Number(row.consecutive_failures || 0),
+            open_until_at: row.open_until_at ?? null,
+            last_failure_type: row.last_failure_type ?? null,
+            last_reason: row.last_reason ?? null,
+            half_open_probe_token: row.half_open_probe_token ?? null,
+            updated_at: row.updated_at,
+          };
+        }
+      } catch {
+        // Pre-0020 test schemas without provider_circuit_breakers fall through safely
+      }
+    } else {
+      const existing = store.providerCircuitBreakers.get(providerName);
+      if (existing) return { ...existing };
+    }
+
+    return {
+      provider_name: providerName,
+      state: 'CLOSED',
+      consecutive_failures: 0,
+      open_until_at: null,
+      last_failure_type: null,
+      last_reason: null,
+      half_open_probe_token: null,
+      updated_at: nowIso,
+    };
+  }
+
+  static async canExecuteProviderCircuit(
+    providerName: string,
+    nowMs: number = Date.now()
+  ): Promise<{
+    allowed: boolean;
+    state: 'CLOSED' | 'HALF_OPEN' | 'OPEN';
+    retryAfterSeconds?: number;
+    reason?: string;
+    probeToken?: string;
+  }> {
+    const current = await this.getProviderCircuitBreaker(providerName);
+    if (current.state === 'CLOSED') {
+      return { allowed: true, state: 'CLOSED' };
+    }
+
+    const openUntilMs = current.open_until_at ? Date.parse(current.open_until_at) : 0;
+    if (current.state === 'OPEN') {
+      if (openUntilMs > nowMs) {
+        const retryAfterSeconds = Math.max(1, Math.ceil((openUntilMs - nowMs) / 1000));
+        return {
+          allowed: false,
+          state: 'OPEN',
+          retryAfterSeconds,
+          reason: `Provider ${providerName} circuit OPEN until ${current.open_until_at} (${
+            current.last_reason || current.last_failure_type || 'cooldown'
+          }).`,
+        };
+      }
+
+      // Transition OPEN -> HALF_OPEN with single probe token across isolates
+      const probeToken = `probe_${crypto.randomUUID()}`;
+      const nowIso = new Date(nowMs).toISOString();
+      const d1 = getD1Database();
+      if (d1) {
+        try {
+          const updated = await d1
+            .prepare(`
+              UPDATE provider_circuit_breakers
+              SET state = 'HALF_OPEN', half_open_probe_token = ?, updated_at = ?
+              WHERE provider_name = ? AND state = 'OPEN'
+              RETURNING *
+            `)
+            .bind(probeToken, nowIso, providerName)
+            .first<any>();
+          if (!updated) {
+            return {
+              allowed: false,
+              state: 'HALF_OPEN',
+              retryAfterSeconds: 15,
+              reason: `Provider ${providerName} HALF_OPEN trial already claimed by another isolate.`,
+            };
+          }
+        } catch {}
+      } else {
+        current.state = 'HALF_OPEN';
+        current.half_open_probe_token = probeToken;
+        current.updated_at = nowIso;
+        store.providerCircuitBreakers.set(providerName, current);
+      }
+
+      return { allowed: true, state: 'HALF_OPEN', probeToken };
+    }
+
+    // HALF_OPEN: block extra concurrent probes while one probe holds token
+    if (current.half_open_probe_token) {
+      return {
+        allowed: false,
+        state: 'HALF_OPEN',
+        retryAfterSeconds: 15,
+        reason: `Provider ${providerName} is in HALF_OPEN verification with an active probe in flight.`,
+      };
+    }
+
+    return { allowed: true, state: 'HALF_OPEN' };
+  }
+
+  static async recordProviderCircuitSuccess(
+    providerName: string,
+    nowMs: number = Date.now()
+  ): Promise<void> {
+    const nowIso = new Date(nowMs).toISOString();
+    const d1 = getD1Database();
+    if (d1) {
+      try {
+        await d1
+          .prepare(`
+            INSERT INTO provider_circuit_breakers (
+              provider_name, state, consecutive_failures, open_until_at,
+              last_failure_type, last_reason, half_open_probe_token, updated_at
+            ) VALUES (?, 'CLOSED', 0, NULL, NULL, NULL, NULL, ?)
+            ON CONFLICT(provider_name) DO UPDATE SET
+              state = 'CLOSED',
+              consecutive_failures = 0,
+              open_until_at = NULL,
+              last_failure_type = NULL,
+              last_reason = NULL,
+              half_open_probe_token = NULL,
+              updated_at = excluded.updated_at
+          `)
+          .bind(providerName, nowIso)
+          .run();
+      } catch {}
+      return;
+    }
+
+    store.providerCircuitBreakers.set(providerName, {
+      provider_name: providerName,
+      state: 'CLOSED',
+      consecutive_failures: 0,
+      open_until_at: null,
+      last_failure_type: null,
+      last_reason: null,
+      half_open_probe_token: null,
+      updated_at: nowIso,
+    });
+  }
+
+  static async recordProviderCircuitFailure(
+    providerName: string,
+    params: {
+      failureType: string;
+      reason: string;
+      retryAfterSeconds?: number;
+      failureThreshold?: number;
+      nowMs?: number;
+    }
+  ): Promise<{
+    state: 'CLOSED' | 'HALF_OPEN' | 'OPEN';
+    consecutiveFailures: number;
+    openUntilAt: string | null;
+  }> {
+    const nowMs = params.nowMs ?? Date.now();
+    const nowIso = new Date(nowMs).toISOString();
+    const threshold = Math.max(1, params.failureThreshold ?? 3);
+    const current = await this.getProviderCircuitBreaker(providerName);
+    const nextFailures = current.consecutive_failures + 1;
+    const shouldOpen = current.state === 'HALF_OPEN' || nextFailures >= threshold;
+    const openUntilAt = shouldOpen
+      ? params.retryAfterSeconds && params.retryAfterSeconds > 0
+        ? new Date(nowMs + params.retryAfterSeconds * 1000).toISOString()
+        : this.computeRetryBackoffIso(Math.max(1, nextFailures - threshold + 1), nowMs)
+      : null;
+    const nextState: 'CLOSED' | 'HALF_OPEN' | 'OPEN' = shouldOpen ? 'OPEN' : 'CLOSED';
+
+    const d1 = getD1Database();
+    if (d1) {
+      try {
+        await d1
+          .prepare(`
+            INSERT INTO provider_circuit_breakers (
+              provider_name, state, consecutive_failures, open_until_at,
+              last_failure_type, last_reason, half_open_probe_token, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, NULL, ?)
+            ON CONFLICT(provider_name) DO UPDATE SET
+              state = excluded.state,
+              consecutive_failures = excluded.consecutive_failures,
+              open_until_at = excluded.open_until_at,
+              last_failure_type = excluded.last_failure_type,
+              last_reason = excluded.last_reason,
+              half_open_probe_token = NULL,
+              updated_at = excluded.updated_at
+          `)
+          .bind(
+            providerName,
+            nextState,
+            nextFailures,
+            openUntilAt,
+            params.failureType,
+            params.reason,
+            nowIso
+          )
+          .run();
+      } catch {}
+    } else {
+      store.providerCircuitBreakers.set(providerName, {
+        provider_name: providerName,
+        state: nextState,
+        consecutive_failures: nextFailures,
+        open_until_at: openUntilAt,
+        last_failure_type: params.failureType,
+        last_reason: params.reason,
+        half_open_probe_token: null,
+        updated_at: nowIso,
+      });
+    }
+
+    return { state: nextState, consecutiveFailures: nextFailures, openUntilAt };
   }
 }
 

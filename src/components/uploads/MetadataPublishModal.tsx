@@ -15,7 +15,7 @@ import {
   Film,
   X,
 } from 'lucide-react';
-import { PublishingVisibility } from '@/types';
+import { PerReelRightsStatus, PublishingVisibility } from '@/types';
 import { authFetch } from '@/lib/clientAuthFetch';
 import { formatIstTimestamp } from '@/lib/utils';
 
@@ -32,6 +32,12 @@ export interface MetadataPreviewTarget {
   youtubeVideoUrl?: string | null;
   youtubePrivacyStatus?: string | null;
   rightsConfirmed: boolean;
+  rightsStatus?: PerReelRightsStatus;
+  rightsDecidedAt?: string | null;
+  rightsOperatorIdentity?: string | null;
+  rightsEvidence?: string | null;
+  publishingEligible?: boolean;
+  publishingBlockers?: string[];
   originalCaption?: string | null;
   aiYoutubeTitle?: string | null;
   aiYoutubeDescription?: string | null;
@@ -72,6 +78,10 @@ export function MetadataPublishModal({
   );
   const [regenerating, setRegenerating] = useState(false);
   const [publishing, setPublishing] = useState(false);
+  const [rightsSaving, setRightsSaving] = useState(false);
+  const [rightsEvidenceInput, setRightsEvidenceInput] = useState<string>(
+    target.rightsEvidence || ''
+  );
   const [feedback, setFeedback] = useState<{
     type: 'success' | 'error' | 'warning';
     message: string;
@@ -80,6 +90,7 @@ export function MetadataPublishModal({
   useEffect(() => {
     setItem(target);
     setMode(initialMode);
+    setRightsEvidenceInput(target.rightsEvidence || '');
   }, [target, initialMode]);
 
   useEffect(() => {
@@ -101,8 +112,12 @@ export function MetadataPublishModal({
     Boolean(item.aiYoutubeTitle) &&
     Boolean(item.aiYoutubeDescription);
 
+  const hasExplicitRights =
+    item.rightsConfirmed &&
+    (item.rightsStatus ? item.rightsStatus === 'RIGHTS_CONFIRMED' : true);
+
   const canPublishNow =
-    isManualAuthorized && !isPublished && hasDriveVideo && hasValidatedMetadata && item.rightsConfirmed;
+    isManualAuthorized && !isPublished && hasDriveVideo && hasValidatedMetadata && hasExplicitRights;
 
   const parseArray = (raw: unknown): string[] => {
     if (Array.isArray(raw)) return raw.map((v) => String(v));
@@ -131,6 +146,10 @@ export function MetadataPublishModal({
         typeof apiJob.rights_confirmed === 'boolean'
           ? apiJob.rights_confirmed
           : prev.rightsConfirmed,
+      rightsStatus: apiJob.rights_status ?? prev.rightsStatus,
+      rightsDecidedAt: apiJob.rights_decided_at ?? prev.rightsDecidedAt,
+      rightsOperatorIdentity: apiJob.rights_operator_identity ?? prev.rightsOperatorIdentity,
+      rightsEvidence: apiJob.rights_evidence ?? prev.rightsEvidence,
       originalCaption: apiJob.original_caption ?? apiJob.caption ?? prev.originalCaption,
       aiYoutubeTitle: apiJob.ai_youtube_title ?? prev.aiYoutubeTitle,
       aiYoutubeDescription: apiJob.ai_youtube_description ?? prev.aiYoutubeDescription,
@@ -184,6 +203,62 @@ export function MetadataPublishModal({
       });
     } finally {
       setRegenerating(false);
+    }
+  };
+
+  const handleRightsDecision = async (decision: 'RIGHTS_CONFIRMED' | 'RIGHTS_REJECTED') => {
+    if (!item.shortcode || rightsSaving) return;
+    const trimmedEvidence = rightsEvidenceInput.trim();
+    if (decision === 'RIGHTS_CONFIRMED' && !trimmedEvidence) {
+      setFeedback({
+        type: 'error',
+        message: 'Explicit per-Reel rights evidence (creator permission / license note) is required before confirming.',
+      });
+      return;
+    }
+
+    try {
+      setRightsSaving(true);
+      setFeedback(null);
+      const res = await authFetch(`/api/reels/${encodeURIComponent(item.shortcode)}/rights`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          decision,
+          evidence: trimmedEvidence || 'Rejected by operator during Phase 11E review',
+          jobId: item.id,
+        }),
+      });
+      const data = (await res.json().catch(() => ({}))) as any;
+      if (data.job) syncFromApiJob(data.job);
+      if (res.ok && data.success) {
+        setItem((prev) => ({
+          ...prev,
+          rightsConfirmed: decision === 'RIGHTS_CONFIRMED',
+          rightsStatus: decision,
+          rightsDecidedAt: data.decidedAt || new Date().toISOString(),
+          rightsOperatorIdentity: data.operatorIdentity || 'operator-admin',
+          rightsEvidence: data.evidence || trimmedEvidence,
+        }));
+        const msg =
+          decision === 'RIGHTS_CONFIRMED'
+            ? `Explicit per-Reel rights confirmed for #${item.shortcode}.`
+            : `Per-Reel rights rejected for #${item.shortcode}; publishing blocked.`;
+        setFeedback({ type: decision === 'RIGHTS_CONFIRMED' ? 'success' : 'warning', message: msg });
+        onUpdated({ type: decision === 'RIGHTS_CONFIRMED' ? 'success' : 'warning', message: msg });
+      } else {
+        setFeedback({
+          type: 'error',
+          message: data.error || 'Failed to record per-Reel rights decision.',
+        });
+      }
+    } catch {
+      setFeedback({
+        type: 'error',
+        message: 'Network error recording per-Reel rights decision.',
+      });
+    } finally {
+      setRightsSaving(false);
     }
   };
 
@@ -515,6 +590,67 @@ export function MetadataPublishModal({
                 </p>
               </div>
             )}
+
+            {/* Per-Reel Explicit Rights Review Gate */}
+            <div
+              className={`p-3 rounded-2xl border text-[11px] space-y-2 ${
+                hasExplicitRights
+                  ? 'bg-emerald-500/10 border-emerald-500/30 text-emerald-200'
+                  : item.rightsStatus === 'RIGHTS_REJECTED'
+                  ? 'bg-rose-500/10 border-rose-500/30 text-rose-200'
+                  : 'bg-amber-500/10 border-amber-500/30 text-amber-200'
+              }`}
+            >
+              <div className="flex items-center justify-between gap-2">
+                <span className="font-bold flex items-center gap-1.5">
+                  {hasExplicitRights ? (
+                    <ShieldCheck className="w-4 h-4 text-emerald-400" />
+                  ) : (
+                    <ShieldAlert className="w-4 h-4 text-amber-400" />
+                  )}
+                  Per-Reel Rights: {item.rightsStatus || (item.rightsConfirmed ? 'RIGHTS_CONFIRMED' : 'PENDING_RIGHTS_REVIEW')}
+                </span>
+                {item.rightsOperatorIdentity && (
+                  <span className="text-[10px] opacity-80">
+                    By: {item.rightsOperatorIdentity}
+                  </span>
+                )}
+              </div>
+              {item.rightsEvidence && (
+                <p className="text-[10px] opacity-90 break-words">
+                  Evidence: {item.rightsEvidence}
+                </p>
+              )}
+              {!isPublished && item.shortcode && (
+                <div className="space-y-1.5 pt-1 border-t border-white/10">
+                  <input
+                    type="text"
+                    value={rightsEvidenceInput}
+                    onChange={(e) => setRightsEvidenceInput(e.target.value)}
+                    placeholder="Enter per-Reel rights evidence (creator permission / license ref)..."
+                    className="w-full bg-zinc-950/90 border border-zinc-700 rounded-lg px-2.5 py-1.5 text-[11px] text-white focus:outline-none focus:border-cyan-500"
+                  />
+                  <div className="flex items-center gap-2">
+                    <button
+                      type="button"
+                      disabled={rightsSaving || publishing}
+                      onClick={() => handleRightsDecision('RIGHTS_CONFIRMED')}
+                      className="px-2.5 py-1 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white text-[10px] font-semibold disabled:opacity-50"
+                    >
+                      Confirm Per-Reel Rights
+                    </button>
+                    <button
+                      type="button"
+                      disabled={rightsSaving || publishing}
+                      onClick={() => handleRightsDecision('RIGHTS_REJECTED')}
+                      className="px-2.5 py-1 rounded-lg bg-rose-700 hover:bg-rose-600 text-white text-[10px] font-semibold disabled:opacity-50"
+                    >
+                      Reject Rights
+                    </button>
+                  </div>
+                </div>
+              )}
+            </div>
 
             {!isPublished && !isManualAuthorized && (
               <div className="p-3 rounded-2xl bg-rose-500/10 border border-rose-500/30 text-rose-200 text-[11px] flex items-start gap-2">

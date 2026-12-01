@@ -282,9 +282,13 @@ async function runPhase10Tests() {
     channelTitle: 'Test Channel',
   });
 
-  // In sandbox mode, single-reel submission succeeds
+  // In sandbox mode, single-reel submission succeeds with explicit per-Reel rights confirmation
   const sandboxJob = await PipelineService.processSubmission(
-    { reelUrl: 'https://www.instagram.com/reel/Df22NkrBxal/' },
+    {
+      reelUrl: 'https://www.instagram.com/reel/Df22NkrBxal/',
+      confirmedRights: true,
+      rightsEvidence: 'Phase 10 sandbox explicit per-Reel rights confirmation',
+    },
     { sandbox: true, mockStream: true }
   );
   assert.ok(

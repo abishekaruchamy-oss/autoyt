@@ -396,6 +396,8 @@ async function runTests(): Promise<void> {
         body: JSON.stringify({
           reelUrl: 'https://www.instagram.com/reel/DgTYxitBh2m/?utm_source=ig_web_copy_link&gwpx=MzRlODBiNWFlZA==&avpt=MzRlODBiNWFlZA==',
           acquisitionProvider: 'AUTO',
+          confirmedRights: true,
+          rightsEvidence: 'Phase 8.1 E2E test explicit per-Reel rights confirmation',
           idempotencyKey: 'idem-dg-test-1',
         }),
       })
@@ -429,6 +431,8 @@ async function runTests(): Promise<void> {
         },
         body: JSON.stringify({
           reelUrl: 'https://www.instagram.com/reel/DgTYxitBh2m/',
+          confirmedRights: true,
+          rightsEvidence: 'Phase 8.1 E2E test duplicate check confirmation',
         }),
       })
     );
@@ -700,6 +704,8 @@ async function runTests(): Promise<void> {
       acquisition_status: 'PENDING',
       publishing_status: 'PENDING',
       rights_confirmed: true,
+      rights_status: 'RIGHTS_CONFIRMED',
+      rights_evidence: 'Phase 8.1 controlled one-time test permission',
       retry_count: 0,
       max_retries: 3,
       created_at: new Date().toISOString(),
@@ -715,6 +721,8 @@ async function runTests(): Promise<void> {
       resolved_provider: 'APIFY_FALLBACK',
       media_source_type: 'APIFY_FALLBACK',
       rights_confirmed: true,
+      rights_status: 'RIGHTS_CONFIRMED',
+      rights_evidence: 'Phase 8.1 controlled one-time test permission',
     });
     let ctrlIgCalls = 0;
     let ctrlApifyCalls = 0;

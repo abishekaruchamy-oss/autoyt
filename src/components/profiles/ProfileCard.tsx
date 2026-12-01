@@ -209,19 +209,60 @@ export function ProfileCard({
           </div>
         </div>
 
-        {/* Status Reason Callout (Honest Reporting) */}
+        {/* Status Reason Callout (Honest Privacy vs Provider Access Reporting) */}
         <div className="p-3 bg-zinc-950/80 rounded-xl border border-zinc-800/80 text-xs mb-3 space-y-2">
           <div className="flex items-center justify-between gap-2 text-[11px] font-bold uppercase tracking-wider text-zinc-400">
             <div className="flex items-center gap-1.5">
               <ShieldCheck className="w-3.5 h-3.5 text-cyan-400" />
-              <span>Honest Probe State</span>
+              <span>Privacy & Provider Access</span>
             </div>
             <span className="font-mono text-[10px] text-zinc-400 normal-case font-normal">
-              URL registered
+              {profile.current_provider || 'public_html'}
             </span>
           </div>
 
+          <div className="grid grid-cols-1 gap-1 text-[11px] bg-zinc-900/70 rounded-lg p-2 border border-zinc-800/70">
+            <div className="flex items-center justify-between gap-2">
+              <span className="text-zinc-500">Account:</span>
+              <span
+                className={`font-semibold ${
+                  profile.account_privacy === 'PUBLIC'
+                    ? 'text-emerald-300'
+                    : profile.account_privacy === 'PRIVATE'
+                    ? 'text-rose-300'
+                    : 'text-amber-300'
+                }`}
+              >
+                {profile.account_privacy === 'PUBLIC'
+                  ? `Public${profile.privacy_source === 'OPERATOR_CONFIRMED' ? ' (Operator Confirmed)' : ''}`
+                  : profile.account_privacy === 'PRIVATE'
+                  ? 'Private'
+                  : 'Unknown'}
+              </span>
+            </div>
+            <div className="flex items-center justify-between gap-2">
+              <span className="text-zinc-500">Provider Access:</span>
+              <span className="font-mono text-[10px] text-amber-300">
+                {profile.provider_access_status || 'ACCESSIBLE'}
+              </span>
+            </div>
+            <div className="flex items-center justify-between gap-2">
+              <span className="text-zinc-500">Fallback:</span>
+              <span className="text-[10px] text-cyan-300 font-medium">
+                {profile.linked_instagram_source_id
+                  ? 'Apify linked (budget-capped)'
+                  : 'Apify eligible, subject to budget'}
+              </span>
+            </div>
+          </div>
+
           <p className="text-[11px] text-zinc-300 leading-relaxed">{profile.status_reason}</p>
+
+          {profile.last_provider_error && (
+            <p className="text-[10px] text-amber-300/90 bg-amber-500/10 border border-amber-500/20 rounded-md px-2 py-1 break-words">
+              Last provider error: {profile.last_provider_error}
+            </p>
+          )}
 
           <div className="grid grid-cols-2 gap-1.5 pt-1.5 border-t border-zinc-800/80 text-[10px]">
             <div>
@@ -237,14 +278,31 @@ export function ProfileCard({
               >
                 {profile.reels_detected_count > 0
                   ? 'Media available'
+                  : profile.linked_instagram_source_id
+                  ? 'Apify source linked'
                   : 'Authorized source required'}
               </span>
             </div>
           </div>
 
-          <div className="flex items-center gap-1 pt-0.5 text-[10px] text-zinc-400">
-            <Clock className="w-3 h-3 text-zinc-500" />
-            <span>Last checked: {formatRelativeTime(profile.last_checked_at)}</span>
+          <div className="space-y-0.5 pt-0.5 text-[10px] text-zinc-400">
+            <div className="flex items-center gap-1">
+              <Clock className="w-3 h-3 text-zinc-500" />
+              <span>
+                Last attempted: {formatRelativeTime(profile.last_attempted_check_at || profile.last_checked_at)}
+              </span>
+            </div>
+            <div>
+              Last successful:{' '}
+              {profile.last_successful_check_at
+                ? formatRelativeTime(profile.last_successful_check_at)
+                : 'Never'}
+            </div>
+            {profile.next_retry_at && (
+              <div className="text-amber-300">
+                Next retry: {formatRelativeTime(profile.next_retry_at)} ({profile.consecutive_failures ?? 0} failures)
+              </div>
+            )}
           </div>
         </div>
       </div>

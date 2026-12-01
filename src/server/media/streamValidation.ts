@@ -4,6 +4,146 @@
  */
 
 export const MAX_PERMITTED_MEDIA_BYTES = 256 * 1024 * 1024; // 256 MiB ceiling
+export const MAX_PERMITTED_HTML_BYTES = 2 * 1024 * 1024; // 2 MiB ceiling for HTML parsing
+
+export interface BoundedTextResult {
+  text: string;
+  truncated: boolean;
+  bytesRead: number;
+}
+
+/**
+ * Streams an HTTP response body into text with a strict byte cap (default 2 MiB),
+ * canceling any oversized stream cleanly and handling truncated UTF-8 sequences safely.
+ */
+export async function readBoundedText(
+  response: Response,
+  maxBytes: number = MAX_PERMITTED_HTML_BYTES
+): Promise<BoundedTextResult> {
+  const declaredLenHeader = response.headers?.get?.('content-length');
+  const declaredLen = declaredLenHeader ? parseInt(declaredLenHeader, 10) : NaN;
+  const contentTooLargeHeader = Number.isFinite(declaredLen) && declaredLen > maxBytes;
+
+  if (!response.body) {
+    try {
+      const raw = await response.text();
+      const enc = new TextEncoder().encode(raw);
+      if (enc.byteLength > maxBytes) {
+        return {
+          text: new TextDecoder('utf-8', { fatal: false }).decode(enc.subarray(0, maxBytes)),
+          truncated: true,
+          bytesRead: maxBytes,
+        };
+      }
+      return { text: raw, truncated: contentTooLargeHeader, bytesRead: enc.byteLength };
+    } catch {
+      return { text: '', truncated: true, bytesRead: 0 };
+    }
+  }
+
+  const reader = response.body.getReader();
+  const decoder = new TextDecoder('utf-8', { fatal: false });
+  let received = 0;
+  let truncated = false;
+  let text = '';
+
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (!value || value.byteLength === 0) continue;
+
+      if (received + value.byteLength > maxBytes) {
+        const remaining = Math.max(0, maxBytes - received);
+        if (remaining > 0) {
+          text += decoder.decode(value.subarray(0, remaining), { stream: false });
+          received += remaining;
+        }
+        truncated = true;
+        await reader.cancel().catch(() => {});
+        break;
+      }
+
+      received += value.byteLength;
+      text += decoder.decode(value, { stream: true });
+    }
+    if (!truncated) {
+      text += decoder.decode();
+    }
+  } finally {
+    try {
+      reader.releaseLock();
+    } catch {}
+  }
+
+  return {
+    text,
+    truncated: truncated || contentTooLargeHeader,
+    bytesRead: received,
+  };
+}
+
+/**
+ * Streams a binary HTTP response up to `maxBytes` without calling unbounded `.arrayBuffer()`,
+ * canceling immediately if the upstream body exceeds the safe RAM limit.
+ */
+export async function readBoundedResponseBytes(
+  response: Response,
+  maxBytes: number,
+  label: string = 'stream'
+): Promise<Uint8Array> {
+  const declaredLenHeader = response.headers?.get?.('content-length');
+  const declaredLen = declaredLenHeader ? parseInt(declaredLenHeader, 10) : NaN;
+  if (Number.isFinite(declaredLen) && declaredLen > maxBytes) {
+    try {
+      await response.body?.cancel();
+    } catch {}
+    throw new Error(
+      `[MEMORY_GUARD] Upstream ${label} size (${declaredLen} bytes) exceeds safe RAM ceiling (${maxBytes} bytes).`
+    );
+  }
+
+  if (!response.body) {
+    const ab = await response.arrayBuffer();
+    if (ab.byteLength > maxBytes) {
+      throw new Error(
+        `[MEMORY_GUARD] Upstream ${label} size (${ab.byteLength} bytes) exceeds safe RAM ceiling (${maxBytes} bytes).`
+      );
+    }
+    return new Uint8Array(ab);
+  }
+
+  const reader = response.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (!value || value.byteLength === 0) continue;
+      if (total + value.byteLength > maxBytes) {
+        await reader.cancel().catch(() => {});
+        throw new Error(
+          `[MEMORY_GUARD] Upstream ${label} stream exceeded safe RAM ceiling (${maxBytes} bytes).`
+        );
+      }
+      chunks.push(value);
+      total += value.byteLength;
+    }
+  } finally {
+    try {
+      reader.releaseLock();
+    } catch {}
+  }
+
+  const out = new Uint8Array(total);
+  let offset = 0;
+  for (const chunk of chunks) {
+    out.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+  return out;
+}
 
 export interface ValidatedStreamMetadata {
   totalBytes: number;

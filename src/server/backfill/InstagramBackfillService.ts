@@ -225,16 +225,15 @@ export class InstagramBackfillService {
       return { success: false, error: validation.error };
     }
 
-    // 2. Mandatory content rights check
-    const standingActive = await Repository.hasActiveRightsDeclaration();
-    const isAuthorized = payload.confirmedRights || standingActive;
+    // 2. Mandatory Explicit Content Rights Check (standing declaration alone never suffices)
+    const isAuthorized = Boolean(payload.confirmedRights);
     const authStatus = isAuthorized ? 'AUTHORIZED' : 'BLOCKED';
 
     if (!isAuthorized) {
       return {
         success: false,
         error:
-          'Authorization required: You must explicitly confirm rights or activate a standing rights declaration before ingesting this profile.',
+          'Authorization required: You must explicitly confirm rights for this profile content before ingesting (standing declaration alone does not bypass per-source rights checks).',
       };
     }
 

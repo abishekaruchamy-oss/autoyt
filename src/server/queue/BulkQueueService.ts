@@ -16,6 +16,7 @@
 import { Repository } from '../db/repository';
 import { PipelineService } from '../services/pipelineService';
 import { GlobalPublishingGateService } from '../services/globalPublishingGateService';
+import { evaluatePerReelRights } from '../services/rightsPolicyService';
 import { extractReelShortcode } from '../media/MediaResolver';
 import { throttleResolverRequest } from '../media/rateLimiter';
 import {
@@ -118,15 +119,14 @@ export class BulkQueueService {
     validation: BulkValidationResult;
     error?: string;
   }> {
-    // 1. Mandatory Rights Confirmation Check
-    const standingRightsActive = await Repository.hasActiveRightsDeclaration();
-    if (!payload.confirmedRights && !standingRightsActive) {
+    // 1. Mandatory Explicit Per-Reel Rights Confirmation Check (standing policy does NOT bypass)
+    if (!payload.confirmedRights) {
       const validation = this.validateUrls(payload.rawUrlsText);
       return {
         success: false,
         validation,
         error:
-          'Compliance requirement: Activate your standing content-rights declaration in Settings or confirm rights before submitting a bulk queue.',
+          'Compliance requirement: Explicit rights confirmation for these Reels is required before submitting a bulk queue.',
       };
     }
 
@@ -148,13 +148,23 @@ export class BulkQueueService {
       invalidCount: validation.invalidCount + validation.duplicateCount,
     });
 
-    // 4. Add ordered queue items preserving submission order
+    const decidedAt = new Date().toISOString();
+    const operatorIdentity = payload.rightsOperatorIdentity?.trim() || 'operator-admin';
+    const rightsEvidence =
+      payload.rightsEvidence?.trim() || 'Operator explicit per-batch Reel rights confirmation';
+
+    // 4. Add ordered queue items preserving submission order and explicit per-item rights state
     const items = await Repository.addBulkQueueItems(
       validation.validItems.map((v, idx) => ({
         batchId: batch.id,
         position: idx + 1,
         originalUrl: v.normalizedUrl,
         shortcode: v.shortcode,
+        rightsConfirmed: true,
+        rightsStatus: 'RIGHTS_CONFIRMED',
+        rightsDecidedAt: decidedAt,
+        rightsOperatorIdentity: operatorIdentity,
+        rightsEvidence,
       }))
     );
 
@@ -322,7 +332,30 @@ export class BulkQueueService {
       };
     }
 
-    // 2. Execute the claimed item using the existing PipelineService with sequential pacing
+    // 2. Enforce explicit per-item / per-Reel rights before processing (never hardcode confirmedRights: true)
+    const itemRightsEval = evaluatePerReelRights(item);
+    if (!itemRightsEval.allowed) {
+      await GlobalPublishingGateService.releasePublishReservation(reservationId);
+      const failedItem = await Repository.updateBulkQueueItem(
+        item.id,
+        {
+          status: 'FAILED',
+          error_details: itemRightsEval.reason,
+          lease_token: null,
+          lease_expires_at: null,
+          completed_at: new Date().toISOString(),
+        },
+        item.lease_token || undefined
+      );
+      return {
+        processed: true,
+        status: 'FAILED',
+        item: failedItem || item,
+        message: itemRightsEval.reason,
+      };
+    }
+
+    // 3. Execute the claimed item using the existing PipelineService with sequential pacing
     try {
       await throttleResolverRequest();
 
@@ -330,6 +363,8 @@ export class BulkQueueService {
         {
           reelUrl: item.original_url,
           confirmedRights: true,
+          rightsEvidence: item.rights_evidence || undefined,
+          rightsOperatorIdentity: item.rights_operator_identity || undefined,
         },
         {
           sandbox: options?.sandbox,

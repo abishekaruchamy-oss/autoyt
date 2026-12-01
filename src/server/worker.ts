@@ -431,12 +431,12 @@ export default {
             { status: 400, headers: jsonHeaders }
           );
         }
-        const standingRightsActive = await Repository.hasActiveRightsDeclaration();
-        if (!body.confirmedRights && !standingRightsActive) {
+        if (!body.confirmedRights) {
           return new Response(
             JSON.stringify({
               success: false,
-              error: 'Compliance requirement: Activate your standing content-rights declaration in Settings or confirm rights.',
+              error:
+                'Compliance requirement: Explicit per-Reel rights confirmation is required before processing.',
             }),
             { status: 400, headers: jsonHeaders }
           );
@@ -459,7 +459,9 @@ export default {
             driveFileId: body.driveFileId,
             captionOverride: body.captionOverride,
             visibility: body.visibility || undefined,
-            confirmedRights: Boolean(body.confirmedRights || standingRightsActive),
+            confirmedRights: true,
+            rightsEvidence: body.rightsEvidence,
+            rightsOperatorIdentity: body.rightsOperatorIdentity,
           },
           { sandbox: Boolean(body.sandbox) }
         );

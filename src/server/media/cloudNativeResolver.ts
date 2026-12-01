@@ -8,16 +8,22 @@ import {
   extractSignedUrlExpiryIso,
   isInstagramWebpageUrl,
   isValidPublicMediaUrl,
+  MAX_PERMITTED_HTML_BYTES,
+  readBoundedText,
   redactMediaUrl,
 } from './streamValidation';
+import { validateInstagramDestinationUrl } from '../monitoring/adapter';
 import {
   inspectMetaUrlCodecTag,
   inspectMp4TracksFromUrl,
   parseDashManifestXml,
 } from './mp4Inspector';
 import {
+  canExecutePublicCircuitD1,
   parseRetryAfterHeader,
   publicResolverCircuitBreaker,
+  recordPublicCircuitFailureD1,
+  recordPublicCircuitSuccessD1,
   throttleResolverRequest,
   coordinateGlobalInstagramRequest,
   releaseGlobalInstagramSlot,
@@ -28,6 +34,8 @@ interface PublicHttpResponse {
   url: string;
   setCookies: string[];
   body: string;
+  truncated?: boolean;
+  bytesRead?: number;
   retryAfterSeconds?: number;
 }
 
@@ -76,12 +84,37 @@ async function performPublicHttpsGet(
     });
   }
   try {
-    const res = await fetchFn(targetUrl, {
-      method: 'GET',
-      headers,
-      redirect: 'follow',
-      signal: controller.signal,
-    });
+    let currentUrl = targetUrl;
+    let res: Response | null = null;
+    for (let hop = 0; hop <= 3; hop++) {
+      const urlCheck = validateInstagramDestinationUrl(currentUrl);
+      if (!urlCheck.isValid) {
+        throw new Error(`SSRF Security rejection: ${urlCheck.error || 'Unsafe Instagram URL'}`);
+      }
+      const attemptRes = await fetchFn(currentUrl, {
+        method: 'GET',
+        headers,
+        redirect: 'manual',
+        signal: controller.signal,
+      });
+      if (attemptRes.status >= 300 && attemptRes.status < 400) {
+        const location = attemptRes.headers.get('location');
+        if (!location || hop === 3) {
+          res = attemptRes;
+          break;
+        }
+        currentUrl = new URL(location, currentUrl).toString();
+        continue;
+      }
+      res = attemptRes;
+      break;
+    }
+
+    if (!res) {
+      throw new Error('Failed to resolve public Instagram HTTP response.');
+    }
+
+    const finalUrl = res.url || currentUrl;
     const setCookies: string[] = [];
     const headersWithGetSetCookie = res.headers as Headers & {
       getSetCookie?: () => string[];
@@ -92,13 +125,16 @@ async function performPublicHttpsGet(
       const single = res.headers.get('set-cookie');
       if (single) setCookies.push(single);
     }
-    const body = await res.text();
+
+    const bounded = await readBoundedText(res, MAX_PERMITTED_HTML_BYTES);
     const retryAfterHeader = res.headers.get('retry-after');
     return {
       status: res.status,
-      url: res.url || targetUrl,
+      url: finalUrl,
       setCookies,
-      body,
+      body: bounded.text,
+      truncated: bounded.truncated,
+      bytesRead: bounded.bytesRead,
       retryAfterSeconds: parseRetryAfterHeader(retryAfterHeader),
     };
   } finally {
@@ -348,8 +384,8 @@ export class CloudNativePublicReelProvider implements IMediaProvider {
     const canonicalUrl = `https://www.instagram.com/reel/${shortcode}/`;
     const fetchImpl = options?.fetchFn || fetch;
 
-    // 1. Circuit Breaker Check to protect upstream against repeated failures
-    const cbCheck = publicResolverCircuitBreaker.canExecute();
+    // 1. D1 + isolate Circuit Breaker check to protect upstream against repeated failures
+    const cbCheck = await canExecutePublicCircuitD1();
     if (!cbCheck.allowed) {
       return {
         success: false,
@@ -388,7 +424,7 @@ export class CloudNativePublicReelProvider implements IMediaProvider {
       // 3. Obtain anonymous public session cookies from Instagram landing page
       const initRes = await performPublicHttpsGet('https://www.instagram.com/', undefined, 10000, undefined, fetchImpl);
       if (initRes.status === 429) {
-        publicResolverCircuitBreaker.recordFailure(
+        await recordPublicCircuitFailureD1(
           'RATE_LIMITED',
           initRes.retryAfterSeconds,
           'HTTP 429 Rate Limit on landing page'
@@ -433,7 +469,7 @@ export class CloudNativePublicReelProvider implements IMediaProvider {
 
       // 6. Handle HTTP 429 (Rate Limited with Retry-After)
       if (postRes.status === 429) {
-        publicResolverCircuitBreaker.recordFailure(
+        await recordPublicCircuitFailureD1(
           'RATE_LIMITED',
           postRes.retryAfterSeconds,
           'HTTP 429 Rate Limit'
@@ -459,7 +495,7 @@ export class CloudNativePublicReelProvider implements IMediaProvider {
         postRes.status === 401 ||
         postRes.status === 403
       ) {
-        publicResolverCircuitBreaker.recordFailure(
+        await recordPublicCircuitFailureD1(
           'LOGIN_GATED',
           undefined,
           `HTTP ${postRes.status} Login Gate`
@@ -484,8 +520,9 @@ export class CloudNativePublicReelProvider implements IMediaProvider {
           canonicalUrl,
           provider: this.providerName,
           status: 'WAITING_FOR_AUTHORIZED_MEDIA',
-          reason:
-            'Public Instagram HTML did not include unauthenticated video metadata (post may be private or edge IP returned an empty shell).',
+          reason: postRes.truncated
+            ? `Public Instagram HTML exceeded 2 MiB safety cap and was safely truncated before video metadata could be parsed.`
+            : 'Public Instagram HTML did not include unauthenticated video metadata (post may be private or edge IP returned an empty shell).',
           requiresManualMedia: false,
         };
       }
@@ -595,7 +632,7 @@ export class CloudNativePublicReelProvider implements IMediaProvider {
         }
       }
 
-      publicResolverCircuitBreaker.recordSuccess();
+      await recordPublicCircuitSuccessD1();
 
       return {
         success: true,
