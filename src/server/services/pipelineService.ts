@@ -476,8 +476,10 @@ export class PipelineService {
 
         await Repository.updateUploadJob(job.id, { status: 'VERIFYING_YOUTUBE_PUBLICATION' });
         let verifiedPrivacy = targetVisibility;
+        let verifiedYtDetails: Awaited<ReturnType<typeof YouTubeService.getVideoDetails>> | null = null;
         try {
           const ytDetails = await YouTubeService.getVideoDetails(ytResult.videoId, youtubeToken);
+          verifiedYtDetails = ytDetails;
           if (ytDetails.privacyStatus) {
             verifiedPrivacy = ytDetails.privacyStatus as typeof targetVisibility;
             if (isStagingEnv && ytDetails.privacyStatus !== 'private') {
@@ -553,6 +555,14 @@ export class PipelineService {
             videoId: ytResult.videoId,
             videoUrl: ytResult.videoUrl,
             visibility: verifiedPrivacy,
+            aiModel: validatedMeta.aiModel,
+            categoryId: verifiedYtDetails?.categoryId || validatedMeta.categoryId,
+            durationSeconds: verifiedYtDetails?.durationSeconds ?? null,
+            shortsEligible:
+              typeof verifiedYtDetails?.durationSeconds === 'number'
+                ? verifiedYtDetails.durationSeconds <= 60
+                : null,
+            uploadStatus: verifiedYtDetails?.uploadStatus ?? null,
             mode: 'MANUAL_IMMEDIATE',
           }
         );
@@ -2168,6 +2178,20 @@ export class PipelineService {
 
     if (existing) {
       if (
+        existing.status === 'STORED_IN_DRIVE' &&
+        payload.prepareForManualPublish &&
+        !existing.youtube_video_id &&
+        existing.drive_file_id
+      ) {
+        if (!AiMetadataCoordinator.extractSavedValidatedMetadata(existing) && resolveGeminiApiKey(options?.geminiApiKey)) {
+          await AiMetadataCoordinator.ensureValidatedMetadataForJob(existing.id, {
+            geminiApiKey: options?.geminiApiKey,
+            holdJobStatusOnFailure: true,
+          }).catch(() => null);
+        }
+        return (await Repository.getUploadJobById(existing.id)) || existing;
+      }
+      if (
         existing.status === 'COMPLETED' ||
         existing.status === 'STORED_IN_DRIVE' ||
         existing.status === 'ARCHIVING_TO_DRIVE' ||
@@ -2517,6 +2541,55 @@ export class PipelineService {
             driveFileId: payload.driveFileId,
           });
           if (!gate.allowed) {
+            if (gate.code === 'PAUSED' && payload.prepareForManualPublish) {
+              // Manual-first preparation when schedule is paused:
+              // Archive to Google Drive, verify MP4 audio/video, and generate + validate Gemini metadata
+              // while strictly blocking any YouTube upload.
+              const archived = await this.archiveVerifiedMediaForJob({
+                jobId: job.id,
+                shortcode,
+                sourceUrlToArchive: resolution.mediaUrl,
+                sourceAudioUrlToArchive: resolution.audioUrl,
+                folderName,
+                driveToken,
+                resolvedUsername,
+                resolvedCaption: cleanCaption,
+                usedProvider: payload.directVideoUrl ? 'USER_DIRECT_STREAM' : resolution.provider,
+              });
+              await Repository.updateUploadJob(job.id, {
+                original_caption: cleanCaption,
+                media_size_bytes: archived.sizeBytes,
+              });
+
+              let aiHoldError: string | null = null;
+              if (resolveGeminiApiKey(options?.geminiApiKey)) {
+                try {
+                  await AiMetadataCoordinator.ensureValidatedMetadataForJob(job.id, {
+                    driveToken,
+                    geminiApiKey: options?.geminiApiKey,
+                    holdJobStatusOnFailure: true,
+                  });
+                } catch (aiErr: any) {
+                  aiHoldError = aiErr?.message || 'Gemini metadata generation failed; job held in STORED_IN_DRIVE.';
+                }
+              }
+
+              const preparedJob = await Repository.updateUploadJob(job.id, {
+                status: 'STORED_IN_DRIVE',
+                error_details:
+                  aiHoldError ||
+                  'Publishing schedule is currently paused (is_enabled = 0). Drive archive & validated preview prepared with 0 YouTube uploads.',
+              });
+
+              await Repository.logActivity(
+                'PIPELINE_PAUSED',
+                `Publishing schedule is paused (is_enabled = 0). Prepared Reel #${shortcode} in Drive (${archived.driveFileId}) without YouTube upload.`,
+                resolvedUsername
+              );
+
+              return preparedJob || job;
+            }
+
             const heldJob = await Repository.updateUploadJob(job.id, {
               status: 'MEDIA_AVAILABLE',
               error_details: gate.reason,
@@ -3142,12 +3215,17 @@ export class PipelineService {
         usedProvider: options?.directVideoUrl ? 'USER_DIRECT_STREAM' : resolution.provider,
       });
 
+      let aiHoldNotice: string | null = null;
       if (resolveGeminiApiKey()) {
-        await AiMetadataCoordinator.ensureValidatedMetadataForJob(jobId, {
-          driveToken,
-          holdJobStatusOnFailure: true,
-          fetchFn: options?.fetchFn,
-        }).catch(() => null);
+        try {
+          await AiMetadataCoordinator.ensureValidatedMetadataForJob(jobId, {
+            driveToken,
+            holdJobStatusOnFailure: true,
+            fetchFn: options?.fetchFn,
+          });
+        } catch (aiErr: any) {
+          aiHoldNotice = aiErr?.message || 'Gemini metadata validation requires attention.';
+        }
       }
 
       const refreshedJob = (await Repository.getUploadJobById(jobId)) || job;
@@ -3161,22 +3239,24 @@ export class PipelineService {
         shortcode,
         outcome: 'RECOVERED_TO_DRIVE',
         updatedStatus: refreshedJob.status,
-        failureStage: null,
+        failureStage: aiHoldNotice ? 'AI_METADATA_VALIDATION' : null,
         rightsConfirmed: true,
         driveArchiveExists: true,
         youtubeVideoExists: false,
         registryConsistent: true,
         apifyConfigured,
         audioVideoVerified: true,
-        message: `Recovered audio+video media and archived cleanly to Drive (${archived.driveFileId}); ready for scheduled YouTube publication.`,
+        message: aiHoldNotice
+          ? `Archived audio+video media cleanly to Drive (${archived.driveFileId}), but YouTube metadata validation is held: ${aiHoldNotice}`
+          : `Recovered audio+video media, archived cleanly to Drive (${archived.driveFileId}), and validated original Gemini metadata; ready for preview & manual Publish Now.`,
         job: refreshedJob,
       };
     }
 
     const actionHint = !apifyConfigured
-      ? 'No active Apify account or APIFY_API_TOKEN secret is configured in Production Settings.'
-      : 'Ensure an authorized creator direct MP4 URL or working Apify run is available.';
-    const explicitReason = `[RECOVERABLE] Transient Nov 21 CDN URL expired/unstored and live media extraction failed (${resolution.status}: ${resolution.reason || 'Unavailable'}). Drive archive missing (0 duplicates); YouTube upload not started. ${actionHint}`;
+      ? 'No active Apify account or APIFY_API_TOKEN secret is configured in Settings.'
+      : 'Retry with Automatic (Apify fallback) or provide an authorized direct MP4 URL in Advanced Settings.';
+    const explicitReason = `[RECOVERABLE] Source CDN link expired or upstream blocked direct extraction (${resolution.status}: ${resolution.reason || 'Unavailable'}). Drive archive missing (0 duplicates); YouTube upload not started. ${actionHint}`;
     const updatedFailed = await Repository.updateUploadJob(jobId, {
       status: 'FAILED',
       error_details: explicitReason,

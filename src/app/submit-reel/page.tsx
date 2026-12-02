@@ -13,7 +13,13 @@ import {
   ShieldCheck,
   HardDrive,
   ChevronRight,
+  ChevronDown,
+  ChevronUp,
   RotateCcw,
+  Sparkles,
+  Rocket,
+  Clock,
+  Lock,
 } from 'lucide-react';
 import { YouTubeIcon } from '@/components/ui/Icons';
 import {
@@ -23,24 +29,32 @@ import {
   PublishingVisibility,
   MediaAcquisitionProviderChoice,
 } from '@/types';
-import { getJobStatusBadge, formatRelativeTime } from '@/lib/utils';
+import { getJobStatusBadge, formatRelativeTime, formatHumanReadableJobError } from '@/lib/utils';
 import { fetchJsonWithTimeout } from '@/lib/apiClient';
+import { authFetch } from '@/lib/clientAuthFetch';
 import { InlineNoticeBanner } from '@/components/ui/PageStateCard';
 import { BulkQueueSection } from '@/components/dashboard/BulkQueueSection';
+import {
+  MetadataPreviewTarget,
+  MetadataPublishModal,
+} from '@/components/uploads/MetadataPublishModal';
 
 const PIPELINE_STAGES: ReadonlyArray<{ key: string; label: string }> = [
   { key: 'URL_ACCEPTED', label: 'URL Accepted' },
-  { key: 'METADATA_EXTRACTED', label: 'Metadata Extracted' },
+  { key: 'RIGHTS_VERIFIED', label: 'Rights Verified' },
   { key: 'MEDIA_RETRIEVED', label: 'Media Retrieved' },
-  { key: 'VIDEO_ARCHIVED', label: 'Video Archived' },
-  { key: 'READY_FOR_PUBLISHING', label: 'Ready for Publishing' },
+  { key: 'VIDEO_ARCHIVED', label: 'Drive Archived' },
+  { key: 'METADATA_VALIDATED', label: 'Metadata Validated' },
+  { key: 'PUBLISHED', label: 'Uploaded' },
 ];
 
 interface SubmissionStageSummary {
   urlAccepted: boolean;
+  rightsVerified?: boolean;
   metadataExtracted: boolean;
   mediaRetrieved: boolean;
   videoArchived: boolean;
+  metadataValidated?: boolean;
   readyForPublishing: boolean;
   published: boolean;
   currentStage: string;
@@ -51,13 +65,25 @@ interface SubmissionStageSummary {
 export default function SubmitReelPage() {
   const [submissionMode, setSubmissionMode] = useState<'single' | 'bulk'>('single');
   const [reelUrl, setReelUrl] = useState('');
+  const [confirmedRights, setConfirmedRights] = useState(false);
+  const [rightsEvidence, setRightsEvidence] = useState('');
+  const [showAdvancedSettings, setShowAdvancedSettings] = useState(false);
   const [acquisitionProvider, setAcquisitionProvider] =
     useState<MediaAcquisitionProviderChoice>('AUTO');
   const [directVideoUrl, setDirectVideoUrl] = useState('');
   const [driveFileId, setDriveFileId] = useState('');
   const [submitting, setSubmitting] = useState(false);
   const [retryingJobId, setRetryingJobId] = useState<string | null>(null);
+  const [recoveringJobId, setRecoveringJobId] = useState<string | null>(null);
   const [activatingRights, setActivatingRights] = useState(false);
+  const [isProduction, setIsProduction] = useState(false);
+  const [manualPublishEnabled, setManualPublishEnabled] = useState(false);
+  const [apifyRemainingUsd, setApifyRemainingUsd] = useState<number | null>(null);
+  const [apifyCeilingUsd, setApifyCeilingUsd] = useState<number>(5.0);
+  const [modalState, setModalState] = useState<{
+    target: MetadataPreviewTarget;
+    initialMode: 'preview' | 'confirm_publish';
+  } | null>(null);
 
   const [rightsDeclaration, setRightsDeclaration] = useState<OperatorRightsDeclaration | null>(null);
   const [rightsActive, setRightsActive] = useState<boolean>(false);
@@ -151,16 +177,45 @@ export default function SubmitReelPage() {
 
   const fetchJobs = useCallback(async () => {
     try {
-      const res = await fetchJsonWithTimeout<{
-        success: boolean;
-        jobs?: UploadJob[];
-        error?: string;
-      }>('/api/reels');
-      if (res.ok && res.data?.success && res.data.jobs) {
-        setJobs(res.data.jobs);
+      const [reelsRes, uploadsRes, dashRes] = await Promise.all([
+        fetchJsonWithTimeout<{
+          success: boolean;
+          jobs?: UploadJob[];
+          error?: string;
+        }>('/api/reels'),
+        fetchJsonWithTimeout<{
+          success: boolean;
+          isProduction?: boolean;
+          manualPublishEnabled?: boolean;
+        }>('/api/uploads'),
+        fetchJsonWithTimeout<{
+          success: boolean;
+          metrics?: {
+            ingestion?: {
+              apifyBudget?: {
+                hardMonthlyCeilingUsd?: number;
+                monthlyRemainingUsd?: number;
+              };
+            };
+          };
+        }>('/api/dashboard'),
+      ]);
+      if (reelsRes.ok && reelsRes.data?.success && reelsRes.data.jobs) {
+        setJobs(reelsRes.data.jobs);
         setLoadJobsError(null);
       } else {
-        setLoadJobsError(res.error || res.data?.error || 'Failed to load queue state.');
+        setLoadJobsError(reelsRes.error || reelsRes.data?.error || 'Failed to load queue state.');
+      }
+      if (uploadsRes.ok && uploadsRes.data?.success) {
+        setIsProduction(Boolean(uploadsRes.data.isProduction));
+        setManualPublishEnabled(Boolean(uploadsRes.data.manualPublishEnabled));
+      }
+      const budget = dashRes.data?.metrics?.ingestion?.apifyBudget;
+      if (budget && typeof budget.monthlyRemainingUsd === 'number') {
+        setApifyRemainingUsd(budget.monthlyRemainingUsd);
+        if (typeof budget.hardMonthlyCeilingUsd === 'number') {
+          setApifyCeilingUsd(budget.hardMonthlyCeilingUsd);
+        }
       }
     } finally {
       setLoadingJobs(false);
@@ -212,6 +267,82 @@ export default function SubmitReelPage() {
     }
   };
 
+  const toPreviewTarget = (job: UploadJob): MetadataPreviewTarget => {
+    const parseArr = (raw?: string | null): string[] => {
+      if (!raw) return [];
+      try {
+        const parsed = JSON.parse(raw);
+        return Array.isArray(parsed) ? parsed.map((v) => String(v)) : [];
+      } catch {
+        return [];
+      }
+    };
+    return {
+      id: job.id,
+      shortcode: job.shortcode || job.reel_id.replace(/^reel_/, ''),
+      accountUsername: job.account_username,
+      status: job.status,
+      originalReelUrl: job.original_reel_url,
+      thumbnailUrl: job.thumbnail_url,
+      driveFileId: job.drive_file_id,
+      driveFileUrl: job.drive_file_url,
+      youtubeVideoId: job.youtube_video_id,
+      youtubeVideoUrl: job.youtube_video_url,
+      youtubePrivacyStatus: job.youtube_privacy_status,
+      rightsConfirmed: Boolean(job.rights_confirmed),
+      rightsStatus: job.rights_status ?? undefined,
+      rightsDecidedAt: job.rights_decided_at ?? null,
+      rightsOperatorIdentity: job.rights_operator_identity ?? null,
+      rightsEvidence: job.rights_evidence ?? null,
+      originalCaption: job.original_caption ?? job.caption ?? null,
+      aiYoutubeTitle: job.ai_youtube_title ?? null,
+      aiYoutubeDescription: job.ai_youtube_description ?? null,
+      aiHashtags: parseArr(job.ai_hashtags_json),
+      aiKeywords: parseArr(job.ai_keywords_json),
+      aiYoutubeCategory: job.ai_youtube_category ?? null,
+      aiModel: job.ai_model ?? null,
+      aiGeneratedAt: job.ai_generated_at ?? null,
+      aiGenerationStatus: job.ai_generation_status ?? null,
+      aiOriginalityStatus: job.ai_originality_status ?? null,
+      aiOriginalityReason: job.ai_originality_reason ?? null,
+      aiSimilarityScore: job.ai_similarity_score ?? null,
+      publishingMode: job.publishing_mode ?? null,
+      errorDetails: job.error_details ?? null,
+    };
+  };
+
+  const handleRecoverJob = async (jobId: string) => {
+    setRecoveringJobId(jobId);
+    setSubmissionFeedback(null);
+    try {
+      const res = await authFetch(`/api/uploads/${encodeURIComponent(jobId)}/recover`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({}),
+      });
+      const data = (await res.json().catch(() => ({}))) as any;
+      if (res.ok && data.success) {
+        setSubmissionFeedback({
+          type: 'success',
+          message:
+            data.message ||
+            'Reel media retrieved, archived to Google Drive, and AI metadata prepared.',
+          driveFileUrl: data.job?.drive_file_url || null,
+          provider: data.job?.resolved_provider || null,
+        });
+      } else {
+        const readable = formatHumanReadableJobError(data.error || data.message);
+        setSubmissionFeedback({
+          type: 'error',
+          message: readable.summary || data.error || data.message || 'Recovery could not complete.',
+        });
+      }
+      await fetchJobs();
+    } finally {
+      setRecoveringJobId(null);
+    }
+  };
+
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     setSubmissionFeedback(null);
@@ -225,18 +356,21 @@ export default function SubmitReelPage() {
       return;
     }
 
-    if (!rightsActive) {
+    if (!confirmedRights) {
       setSubmissionFeedback({
         type: 'error',
         message:
-          'Activate your one-time Standing Content-Rights Declaration above (or in Settings) before submitting.',
+          'Confirm the per-Reel rights attestation checkbox below before submitting this Reel.',
       });
       return;
     }
 
     setSubmitting(true);
     try {
-      const idemKey = `idem_${extractedShortcode}_${acquisitionProvider}_${Date.now()}`;
+      const effectiveProvider: MediaAcquisitionProviderChoice = showAdvancedSettings
+        ? acquisitionProvider
+        : 'AUTO';
+      const idemKey = `idem_${extractedShortcode}_${effectiveProvider}_${Date.now()}`;
       const res = await fetchJsonWithTimeout<{
         success: boolean;
         duplicate?: boolean;
@@ -244,6 +378,10 @@ export default function SubmitReelPage() {
         budgetExhausted?: boolean;
         fallbackTriggered?: boolean;
         provider?: string | null;
+        apifyBudget?: {
+          hardMonthlyCeilingUsd?: number;
+          monthlyRemainingUsd?: number;
+        } | null;
         requiresManualMedia?: boolean;
         mediaRetrieved?: boolean;
         stageSummary?: SubmissionStageSummary;
@@ -261,14 +399,24 @@ export default function SubmitReelPage() {
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({
             reelUrl: reelUrl.trim(),
-            acquisitionProvider,
+            acquisitionProvider: effectiveProvider,
+            confirmedRights: true,
+            rightsEvidence:
+              rightsEvidence.trim() ||
+              `Operator explicit per-Reel permission attestation for ${extractedShortcode}`,
+            rightsOperatorIdentity: 'operator-admin',
+            prepareForManualPublish: true,
             idempotencyKey: idemKey,
-            ...(directVideoUrl.trim() ? { directVideoUrl: directVideoUrl.trim() } : {}),
-            ...(driveFileId.trim() ? { driveFileId: driveFileId.trim() } : {}),
+            ...(showAdvancedSettings && directVideoUrl.trim() ? { directVideoUrl: directVideoUrl.trim() } : {}),
+            ...(showAdvancedSettings && driveFileId.trim() ? { driveFileId: driveFileId.trim() } : {}),
           }),
         },
         120000
       );
+
+      if (res.data?.apifyBudget && typeof res.data.apifyBudget.monthlyRemainingUsd === 'number') {
+        setApifyRemainingUsd(res.data.apifyBudget.monthlyRemainingUsd);
+      }
 
       if (res.ok && res.data?.success) {
         if (res.data.duplicate) {
@@ -285,11 +433,10 @@ export default function SubmitReelPage() {
             youtubeVideoUrl: res.data.youtube_video_url,
           });
         } else if (res.data.requiresManualMedia) {
+          const readable = formatHumanReadableJobError(res.data.message);
           setSubmissionFeedback({
             type: 'warning',
-            message:
-              res.data.message ||
-              `URL accepted & metadata checked for #${extractedShortcode}, but automated extraction was blocked by Instagram. Select CREATOR_AUTHORIZED_URL or GOOGLE_DRIVE_SOURCE, or configure Apify / EXTERNAL_CLOUD_RESOLVER.`,
+            message: readable.summary || res.data.message || `Media retrieval paused for #${extractedShortcode}.`,
             stageSummary: res.data.stageSummary || null,
             fallbackTriggered: res.data.fallbackTriggered,
             provider: res.data.provider,
@@ -299,11 +446,18 @@ export default function SubmitReelPage() {
             type: 'info',
             message:
               res.data.message ||
-              `Media retrieved for #${extractedShortcode}. Publishing schedule is currently paused.`,
+              `Reel #${extractedShortcode} prepared in Drive while scheduled publishing is paused. Preview metadata and trigger Publish Now when ready.`,
             stageSummary: res.data.stageSummary || null,
             fallbackTriggered: res.data.fallbackTriggered,
             provider: res.data.provider,
+            driveFileUrl: res.data.drive_file_url || res.data.job?.drive_file_url || null,
           });
+          if (res.data.job?.drive_file_id) {
+            setModalState({
+              target: toPreviewTarget(res.data.job),
+              initialMode: 'preview',
+            });
+          }
         } else {
           setSubmissionFeedback({
             type: 'success',
@@ -320,11 +474,17 @@ export default function SubmitReelPage() {
           setReelUrl('');
           setDirectVideoUrl('');
           setDriveFileId('');
+          setRightsEvidence('');
+          setConfirmedRights(false);
         }
       } else {
+        const rawErr = res.error || res.data?.error || res.data?.message || 'Failed to process Reel submission.';
+        const readable = formatHumanReadableJobError(rawErr);
         setSubmissionFeedback({
           type: 'error',
-          message: res.error || res.data?.error || res.data?.message || 'Failed to process Reel submission.',
+          message: readable.recoveryAction
+            ? `${readable.summary} Next: ${readable.recoveryAction}`
+            : readable.summary || rawErr,
           stageSummary: res.data?.stageSummary || null,
           fallbackTriggered: res.data?.fallbackTriggered,
           provider: res.data?.provider,
@@ -481,6 +641,11 @@ export default function SubmitReelPage() {
             <HardDrive className="w-3.5 h-3.5" />
             Archive: {driveFolderName}
           </span>
+          {apifyRemainingUsd !== null && (
+            <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-purple-500/10 text-purple-300 border border-purple-500/20 font-medium">
+              Apify Remaining: ${apifyRemainingUsd.toFixed(2)} / ${apifyCeilingUsd.toFixed(2)}
+            </span>
+          )}
         </div>
 
         {!loadingRights && !rightsActive ? (
@@ -546,71 +711,124 @@ export default function SubmitReelPage() {
               )}
             </div>
 
-            <div className="space-y-2">
-              <label
-                htmlFor="acquisition-provider"
-                className="text-xs font-semibold text-zinc-300 block"
-              >
-                Media Acquisition Provider
+            {/* Explicit Per-Reel Rights Confirmation */}
+            <div className="p-3.5 rounded-xl bg-zinc-950/80 border border-zinc-800 space-y-2.5">
+              <label className="flex items-start gap-2.5 text-xs text-zinc-200 cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={confirmedRights}
+                  onChange={(e) => setConfirmedRights(e.target.checked)}
+                  disabled={submitting}
+                  className="mt-0.5 rounded border-zinc-600 bg-zinc-900 text-emerald-500 focus:ring-emerald-500/40"
+                />
+                <span>
+                  <strong className="text-white">Per-Reel Rights Attestation (Required):</strong>{' '}
+                  I confirm I own or hold explicit creator authorization to download, archive, and republish this specific Reel.
+                </span>
               </label>
-              <select
-                id="acquisition-provider"
-                value={acquisitionProvider}
-                onChange={(e) =>
-                  setAcquisitionProvider(e.target.value as MediaAcquisitionProviderChoice)
-                }
-                disabled={submitting}
-                className="w-full bg-zinc-950 border border-zinc-700/80 rounded-xl px-3.5 py-2.5 text-xs text-white focus:outline-none focus:ring-2 focus:ring-rose-500/50 focus:border-rose-500 transition disabled:opacity-60"
-              >
-                <option value="AUTO">Automatic (Public IG → Apify Fallback)</option>
-                <option value="APIFY_FALLBACK">Apify Direct Fallback ($5/mo Cap)</option>
-                <option value="PUBLIC_IG_NATIVE">Public Instagram Native Probe Only</option>
-                <option value="EXTERNAL_CLOUD_RESOLVER">External Cloud Resolver Service</option>
-                <option value="CREATOR_AUTHORIZED_URL">Creator-Authorized Direct MP4 URL</option>
-                <option value="GOOGLE_DRIVE_SOURCE">Existing Google Drive File ID</option>
-              </select>
+              {confirmedRights && (
+                <input
+                  type="text"
+                  value={rightsEvidence}
+                  onChange={(e) => setRightsEvidence(e.target.value)}
+                  disabled={submitting}
+                  placeholder="Optional permission note (e.g. creator DM permission / own original reel)..."
+                  className="w-full bg-zinc-900 border border-zinc-800 rounded-lg px-3 py-1.5 text-[11px] text-zinc-200 placeholder-zinc-500 focus:outline-none focus:border-emerald-500"
+                />
+              )}
             </div>
 
-            {(acquisitionProvider === 'CREATOR_AUTHORIZED_URL' ||
-              acquisitionProvider === 'USER_DIRECT_STREAM') && (
-              <div className="space-y-2">
-                <label
-                  htmlFor="direct-video-url"
-                  className="text-xs font-semibold text-zinc-300 block"
+            {/* Clean Default Provider UX + Optional Collapsible Advanced Settings */}
+            <div className="p-3.5 rounded-xl bg-zinc-950/70 border border-zinc-800/80 space-y-2">
+              <div className="flex items-center justify-between gap-2">
+                <div>
+                  <span className="text-xs font-semibold text-white block">
+                    Retrieval Mode: Automatic — Recommended
+                  </span>
+                  <span className="text-[11px] text-zinc-400">
+                    Tries direct Instagram retrieval first, with automatic budget-capped Apify fallback when Instagram gates direct access.
+                  </span>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setShowAdvancedSettings((prev) => !prev)}
+                  className="shrink-0 inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-zinc-900 hover:bg-zinc-800 border border-zinc-700 text-[11px] font-medium text-zinc-300"
                 >
-                  Creator-Authorized Direct MP4 URL
-                </label>
-                <input
-                  id="direct-video-url"
-                  type="url"
-                  placeholder="https://cdn.example.com/reel.mp4"
-                  value={directVideoUrl}
-                  onChange={(e) => setDirectVideoUrl(e.target.value)}
-                  disabled={submitting}
-                  className="w-full bg-zinc-950 border border-zinc-700/80 rounded-xl px-3.5 py-2.5 text-xs text-white placeholder-zinc-500 focus:outline-none focus:ring-2 focus:ring-rose-500/50 focus:border-rose-500 transition"
-                />
+                  <span>Advanced Settings</span>
+                  {showAdvancedSettings ? <ChevronUp className="w-3.5 h-3.5" /> : <ChevronDown className="w-3.5 h-3.5" />}
+                </button>
               </div>
-            )}
 
-            {acquisitionProvider === 'GOOGLE_DRIVE_SOURCE' && (
-              <div className="space-y-2">
-                <label
-                  htmlFor="drive-file-id"
-                  className="text-xs font-semibold text-zinc-300 block"
-                >
-                  Authorized Google Drive File ID
-                </label>
-                <input
-                  id="drive-file-id"
-                  type="text"
-                  placeholder="1AbCdEfGhIjKlMnOpQrStUvWxYz"
-                  value={driveFileId}
-                  onChange={(e) => setDriveFileId(e.target.value)}
-                  disabled={submitting}
-                  className="w-full bg-zinc-950 border border-zinc-700/80 rounded-xl px-3.5 py-2.5 text-xs text-white placeholder-zinc-500 focus:outline-none focus:ring-2 focus:ring-rose-500/50 focus:border-rose-500 transition"
-                />
-              </div>
-            )}
+              {showAdvancedSettings && (
+                <div className="pt-2.5 mt-2 border-t border-zinc-800 space-y-3">
+                  <div className="space-y-1.5">
+                    <label
+                      htmlFor="acquisition-provider"
+                      className="text-xs font-semibold text-zinc-300 block"
+                    >
+                      Custom Retrieval Override (Optional)
+                    </label>
+                    <select
+                      id="acquisition-provider"
+                      value={acquisitionProvider}
+                      onChange={(e) =>
+                        setAcquisitionProvider(e.target.value as MediaAcquisitionProviderChoice)
+                      }
+                      disabled={submitting}
+                      className="w-full bg-zinc-950 border border-zinc-700/80 rounded-xl px-3.5 py-2.5 text-xs text-white focus:outline-none focus:ring-2 focus:ring-rose-500/50 focus:border-rose-500 transition disabled:opacity-60"
+                    >
+                      <option value="AUTO">Automatic — Recommended</option>
+                      <option value="APIFY_FALLBACK">Apify Direct Fallback ($5/mo Cap)</option>
+                      <option value="PUBLIC_IG_NATIVE">Public Instagram Native Probe Only</option>
+                      <option value="EXTERNAL_CLOUD_RESOLVER">External Cloud Resolver Service</option>
+                      <option value="CREATOR_AUTHORIZED_URL">Creator-Authorized Direct MP4 URL</option>
+                      <option value="GOOGLE_DRIVE_SOURCE">Existing Google Drive File ID</option>
+                    </select>
+                  </div>
+
+                  {(acquisitionProvider === 'CREATOR_AUTHORIZED_URL' ||
+                    acquisitionProvider === 'USER_DIRECT_STREAM') && (
+                    <div className="space-y-1.5">
+                      <label
+                        htmlFor="direct-video-url"
+                        className="text-xs font-semibold text-zinc-300 block"
+                      >
+                        Creator-Authorized Direct MP4 URL
+                      </label>
+                      <input
+                        id="direct-video-url"
+                        type="url"
+                        placeholder="https://cdn.example.com/reel.mp4"
+                        value={directVideoUrl}
+                        onChange={(e) => setDirectVideoUrl(e.target.value)}
+                        disabled={submitting}
+                        className="w-full bg-zinc-950 border border-zinc-700/80 rounded-xl px-3.5 py-2.5 text-xs text-white placeholder-zinc-500 focus:outline-none focus:ring-2 focus:ring-rose-500/50 focus:border-rose-500 transition"
+                      />
+                    </div>
+                  )}
+
+                  {acquisitionProvider === 'GOOGLE_DRIVE_SOURCE' && (
+                    <div className="space-y-1.5">
+                      <label
+                        htmlFor="drive-file-id"
+                        className="text-xs font-semibold text-zinc-300 block"
+                      >
+                        Authorized Google Drive File ID
+                      </label>
+                      <input
+                        id="drive-file-id"
+                        type="text"
+                        placeholder="1AbCdEfGhIjKlMnOpQrStUvWxYz"
+                        value={driveFileId}
+                        onChange={(e) => setDriveFileId(e.target.value)}
+                        disabled={submitting}
+                        className="w-full bg-zinc-950 border border-zinc-700/80 rounded-xl px-3.5 py-2.5 text-xs text-white placeholder-zinc-500 focus:outline-none focus:ring-2 focus:ring-rose-500/50 focus:border-rose-500 transition"
+                      />
+                    </div>
+                  )}
+                </div>
+              )}
+            </div>
 
             {submissionFeedback && (
               <div
@@ -633,13 +851,20 @@ export default function SubmitReelPage() {
                   <span className="leading-relaxed">{submissionFeedback.message}</span>
                 </div>
                 {submissionFeedback.stageSummary && (
-                  <div className="pl-6 grid grid-cols-2 sm:grid-cols-5 gap-1.5 pt-1 text-[10px]">
+                  <div className="pl-6 grid grid-cols-2 sm:grid-cols-6 gap-1.5 pt-1 text-[10px]">
                     {[
                       { label: 'URL Accepted', done: submissionFeedback.stageSummary.urlAccepted },
-                      { label: 'Metadata', done: submissionFeedback.stageSummary.metadataExtracted },
+                      {
+                        label: 'Rights Verified',
+                        done: Boolean(submissionFeedback.stageSummary.rightsVerified),
+                      },
                       { label: 'Media Retrieved', done: submissionFeedback.stageSummary.mediaRetrieved },
                       { label: 'Drive Archived', done: submissionFeedback.stageSummary.videoArchived },
-                      { label: 'Ready / Published', done: submissionFeedback.stageSummary.readyForPublishing },
+                      {
+                        label: 'Metadata Validated',
+                        done: Boolean(submissionFeedback.stageSummary.metadataValidated),
+                      },
+                      { label: 'Uploaded', done: submissionFeedback.stageSummary.published },
                     ].map((s) => (
                       <span
                         key={s.label}
@@ -691,18 +916,18 @@ export default function SubmitReelPage() {
 
             <button
               type="submit"
-              disabled={submitting || !reelUrl.trim() || !rightsActive}
+              disabled={submitting || !reelUrl.trim() || !confirmedRights}
               className="w-full py-3 px-5 bg-gradient-to-r from-rose-600 to-pink-600 hover:from-rose-500 hover:to-pink-500 disabled:from-zinc-800 disabled:to-zinc-800 disabled:text-zinc-500 text-white font-semibold rounded-xl text-sm flex items-center justify-center gap-2 shadow-lg shadow-rose-900/20 transition-all"
             >
               {submitting ? (
                 <>
                   <RefreshCw className="w-4 h-4 animate-spin" />
-                  <span>Processing Reel Automatically (Resolving, Archiving &amp; Publishing)...</span>
+                  <span>Resolving, Archiving to Drive &amp; Generating Original AI Metadata...</span>
                 </>
               ) : (
                 <>
                   <UploadCloud className="w-4 h-4" />
-                  <span>Process Reel Automatically</span>
+                  <span>Submit &amp; Prepare Reel Automatically</span>
                 </>
               )}
             </button>
@@ -753,12 +978,22 @@ export default function SubmitReelPage() {
               jobs.slice(0, 6).map((job) => {
                 const badge = getJobStatusBadge(job.status, job.error_details);
                 const isRetrying = retryingJobId === job.id;
-                const isControlledReady = job.status === 'MEDIA_AVAILABLE';
+                const isRecovering = recoveringJobId === job.id;
+                const isControlledReady = job.status === 'MEDIA_AVAILABLE' || job.status === 'STORED_IN_DRIVE';
+                const canRecover = !job.drive_file_id && !job.youtube_video_id && job.status !== 'COMPLETED';
                 const canAutoRetry =
                   isControlledReady ||
                   job.status === 'FAILED' ||
                   job.status === 'WAITING_FOR_AUTHORIZED_MEDIA' ||
                   job.status === 'AMBIGUOUS_UPLOAD';
+                const readableErr = formatHumanReadableJobError(job.error_details);
+                const rightsConfirmedExplicit =
+                  Boolean(job.rights_confirmed) && job.rights_status === 'RIGHTS_CONFIRMED';
+                const aiValidated =
+                  job.ai_generation_status === 'COMPLETED' && job.ai_originality_status === 'PASSED';
+                const publishEligible = Boolean(
+                  job.drive_file_id && !job.youtube_video_id && rightsConfirmedExplicit && aiValidated
+                );
 
                 return (
                   <div
@@ -768,7 +1003,7 @@ export default function SubmitReelPage() {
                     <div className="flex items-start justify-between gap-2">
                       <div className="min-w-0">
                         <p className="text-xs font-semibold text-white truncate">
-                          {job.caption || `Reel #${job.shortcode || job.reel_id}`}
+                          {job.ai_youtube_title || job.caption || `Reel #${job.shortcode || job.reel_id}`}
                         </p>
                         <p className="text-[11px] text-zinc-400 font-mono mt-0.5">
                           @{job.account_username} • {job.shortcode || job.reel_id}
@@ -783,10 +1018,41 @@ export default function SubmitReelPage() {
                       </span>
                     </div>
 
-                    {job.error_details && (
-                      <p className="text-[11px] text-rose-300 bg-rose-500/10 border border-rose-500/20 rounded-xl p-2 break-words">
-                        {job.error_details}
-                      </p>
+                    <div className="flex flex-wrap items-center gap-1.5 text-[10px]">
+                      <span
+                        className={`px-2 py-0.5 rounded border font-medium ${
+                          rightsConfirmedExplicit
+                            ? 'bg-emerald-500/10 border-emerald-500/20 text-emerald-300'
+                            : 'bg-amber-500/10 border-amber-500/20 text-amber-300'
+                        }`}
+                      >
+                        Rights: {job.rights_status || (job.rights_confirmed ? 'RIGHTS_CONFIRMED' : 'PENDING_RIGHTS_REVIEW')}
+                      </span>
+                      <span
+                        className={`px-2 py-0.5 rounded border font-medium ${
+                          aiValidated
+                            ? 'bg-cyan-500/10 border-cyan-500/20 text-cyan-300'
+                            : 'bg-zinc-900 border-zinc-700 text-zinc-400'
+                        }`}
+                      >
+                        AI: {aiValidated ? 'Originality Passed' : `${job.ai_generation_status || 'PENDING'} / ${job.ai_originality_status || 'PENDING'}`}
+                      </span>
+                      {job.retry_count > 0 && (
+                        <span className="px-2 py-0.5 rounded bg-zinc-900 border border-zinc-700 text-amber-300 font-mono">
+                          Retries: {job.retry_count}/{job.max_retries}
+                        </span>
+                      )}
+                    </div>
+
+                    {readableErr.summary && (
+                      <div className="text-[11px] text-amber-200 bg-amber-500/10 border border-amber-500/20 rounded-xl p-2 space-y-0.5 break-words">
+                        <p>{readableErr.summary}</p>
+                        {readableErr.recoveryAction && (
+                          <p className="text-[10px] text-amber-300/90">
+                            Next: {readableErr.recoveryAction}
+                          </p>
+                        )}
+                      </div>
                     )}
 
                     <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
@@ -817,21 +1083,69 @@ export default function SubmitReelPage() {
                         )}
                       </div>
 
-                      {canAutoRetry && (
+                      <div className="flex flex-wrap items-center gap-1.5">
                         <button
                           type="button"
-                          onClick={() => handleAutomaticRetry(job.id, isControlledReady)}
-                          disabled={isRetrying}
-                          className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-rose-600/20 hover:bg-rose-600/30 text-rose-300 border border-rose-500/30 text-[11px] font-semibold disabled:opacity-50"
+                          onClick={() =>
+                            setModalState({
+                              target: toPreviewTarget(job),
+                              initialMode: 'preview',
+                            })
+                          }
+                          className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-cyan-500/15 hover:bg-cyan-500/25 text-cyan-200 border border-cyan-500/30 text-[11px] font-semibold"
                         >
-                          <RotateCcw className={`w-3 h-3 ${isRetrying ? 'animate-spin' : ''}`} />
-                          {isRetrying
-                            ? 'Processing...'
-                            : isControlledReady
-                            ? 'Continue Controlled Upload (Keep Schedule Paused)'
-                            : 'Retry Automatically'}
+                          <Sparkles className="w-3 h-3" />
+                          Preview &amp; Metadata
                         </button>
-                      )}
+
+                        {Boolean(job.drive_file_id) && !job.youtube_video_id && (
+                          <button
+                            type="button"
+                            disabled={!manualPublishEnabled || !publishEligible}
+                            onClick={() =>
+                              setModalState({
+                                target: toPreviewTarget(job),
+                                initialMode: 'confirm_publish',
+                              })
+                            }
+                            title={
+                              !publishEligible
+                                ? 'Requires Drive video, explicit RIGHTS_CONFIRMED, and PASSED AI metadata'
+                                : !manualPublishEnabled
+                                ? 'Manual Publishing Authorization is LOCKED (OFF)'
+                                : 'Publish manually as Private/Selected visibility'
+                            }
+                            className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-emerald-600/20 hover:bg-emerald-600/30 text-emerald-300 border border-emerald-500/30 text-[11px] font-semibold disabled:opacity-40"
+                          >
+                            {manualPublishEnabled ? <Rocket className="w-3 h-3" /> : <Lock className="w-3 h-3" />}
+                            Publish Now
+                          </button>
+                        )}
+
+                        {canRecover && (
+                          <button
+                            type="button"
+                            onClick={() => handleRecoverJob(job.id)}
+                            disabled={isRecovering || isRetrying}
+                            className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-zinc-800 hover:bg-zinc-700 text-zinc-200 border border-zinc-700 text-[11px] font-semibold disabled:opacity-50"
+                          >
+                            <Clock className={`w-3 h-3 ${isRecovering ? 'animate-spin' : ''}`} />
+                            {isRecovering ? 'Preparing...' : 'Recover & Prepare'}
+                          </button>
+                        )}
+
+                        {canAutoRetry && !job.youtube_video_id && job.drive_file_id && (
+                          <button
+                            type="button"
+                            onClick={() => handleAutomaticRetry(job.id, true)}
+                            disabled={isRetrying || !publishEligible}
+                            className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-rose-600/20 hover:bg-rose-600/30 text-rose-300 border border-rose-500/30 text-[11px] font-semibold disabled:opacity-40"
+                          >
+                            <RotateCcw className={`w-3 h-3 ${isRetrying ? 'animate-spin' : ''}`} />
+                            {isRetrying ? 'Processing...' : 'Retry'}
+                          </button>
+                        )}
+                      </div>
                     </div>
                   </div>
                 );
@@ -841,6 +1155,25 @@ export default function SubmitReelPage() {
         </div>
       </div>
       </>
+      )}
+
+      {modalState && (
+        <MetadataPublishModal
+          target={modalState.target}
+          initialMode={modalState.initialMode}
+          isProduction={isProduction}
+          manualPublishEnabled={manualPublishEnabled}
+          onClose={() => setModalState(null)}
+          onUpdated={(notice) => {
+            if (notice) {
+              setSubmissionFeedback({
+                type: notice.type,
+                message: notice.message,
+              });
+            }
+            fetchJobs();
+          }}
+        />
       )}
     </div>
   );

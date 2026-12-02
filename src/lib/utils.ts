@@ -226,7 +226,7 @@ export function getJobStatusBadge(status: string, errorDetails?: string | null):
         bg: 'bg-teal-500/10',
         text: 'text-teal-400',
         border: 'border-teal-500/20',
-        label: 'Verifying Public Upload',
+        label: 'Verifying Upload',
       };
     case 'UPLOADING_TO_YOUTUBE':
     case 'UPLOADING_YOUTUBE':
@@ -360,4 +360,76 @@ export function getJobStatusBadge(status: string, errorDetails?: string | null):
         label: 'Failed',
       };
   }
+}
+
+/**
+ * Translates internal provider, rights, budget, and pipeline error codes into clear,
+ * operator-friendly summaries and concrete recovery actions.
+ */
+export function formatHumanReadableJobError(raw?: string | null): {
+  summary: string;
+  recoveryAction: string | null;
+} {
+  if (!raw || !raw.trim()) {
+    return { summary: '', recoveryAction: null };
+  }
+  const msg = raw.trim();
+  const lower = msg.toLowerCase();
+
+  if (lower.includes('apify_budget_exhausted')) {
+    return {
+      summary: 'Monthly Apify $5.00 fallback budget limit reached; no additional paid extraction was run.',
+      recoveryAction: 'Wait for monthly reset or supply an authorized direct MP4 URL / Drive File ID in Advanced Settings.',
+    };
+  }
+  if (msg.includes('[LOGIN_GATED]') || lower.includes('login gate') || lower.includes('session authentication')) {
+    return {
+      summary:
+        'Instagram redirected unauthenticated direct retrieval to a login screen (this reflects direct-access gating, not account privacy).',
+      recoveryAction:
+        'Retry with Automatic (Apify fallback within $5/mo budget) or provide an authorized video file via Advanced Settings.',
+    };
+  }
+  if (msg.includes('[RATE_LIMITED]') || lower.includes('429') || lower.includes('rate limit')) {
+    return {
+      summary: 'Instagram temporarily rate-limited direct requests from this edge IP.',
+      recoveryAction: 'Automatic backoff is active; retry after the cooldown window or let Apify fallback handle retrieval.',
+    };
+  }
+  if (msg.includes('[MISSING_AUDIO_TRACK]') || lower.includes('without an audio track')) {
+    return {
+      summary: 'Retrieved video stream is missing an audio track and was held to prevent silent YouTube Shorts uploads.',
+      recoveryAction: 'Click Recover to fetch a complete audio+video stream or supply an authorized muxed MP4.',
+    };
+  }
+  if (msg.includes('[AI_METADATA_HOLD]') || msg.includes('[AI_METADATA_REQUIRED]') || lower.includes('originality validation failed')) {
+    const cleaned = msg.replace(/^\[(?:AI_METADATA_HOLD|AI_METADATA_REQUIRED)\]\s*/i, '');
+    return {
+      summary: cleaned || 'YouTube upload is held until Gemini generates and validates original video metadata.',
+      recoveryAction: 'Open Preview & Publish -> Regenerate Metadata so Gemini analyzes the Drive video.',
+    };
+  }
+  if (lower.includes('pending_rights_review') || lower.includes('rights_rejected') || lower.includes('rights confirmation')) {
+    return {
+      summary: msg.replace(/^Compliance (?:block|requirement):\s*/i, ''),
+      recoveryAction: 'Confirm explicit per-Reel rights with attestation evidence before publishing.',
+    };
+  }
+  if (lower.includes('publishing schedule is currently paused')) {
+    return {
+      summary: 'Scheduled auto-publishing is paused; this Reel is safely prepared without publishing to YouTube.',
+      recoveryAction: 'Open Preview & Publish to review the Drive video and AI metadata, or authorize a manual Publish Now.',
+    };
+  }
+  if (msg.includes('MANUAL_PUBLISH_AUTHORIZATION_REQUIRED')) {
+    return {
+      summary: 'Manual Publish Now lock is currently OFF (safe default).',
+      recoveryAction: 'Temporarily unlock Manual Publish Authorization in Automation Controls when ready for one upload.',
+    };
+  }
+
+  return {
+    summary: msg.replace(/^\[[A-Z0-9_]+\]\s*/, ''),
+    recoveryAction: null,
+  };
 }

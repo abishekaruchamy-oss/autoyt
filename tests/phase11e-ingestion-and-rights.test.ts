@@ -32,7 +32,9 @@ import {
 } from '../src/server/media/rateLimiter';
 import { readBoundedText, MAX_PERMITTED_HTML_BYTES } from '../src/server/media/streamValidation';
 import { MAX_RAM_MUX_BYTES } from '../src/server/media/mp4Inspector';
-import { UnifiedIngestionService } from '../src/server/ingestion/unifiedIngestion';
+import { UnifiedIngestionService, buildSubmissionStageSummary } from '../src/server/ingestion/unifiedIngestion';
+import { StandardPublicProbeProvider } from '../src/server/media/MediaResolver';
+import { formatHumanReadableJobError } from '../src/lib/utils';
 import { encryptToken } from '../src/lib/crypto';
 import { NextRequest } from 'next/server';
 import { POST as rightsDecisionPost, GET as rightsDecisionGet } from '../src/app/api/reels/[shortcode]/rights/route';
@@ -917,8 +919,196 @@ async function runPhase11ETests() {
       );
     }
 
+    // -------------------------------------------------------------------------
+    // 6. Phase 11F UX, MediaResolver Honesty & Manual-First Preparation Flow
+    // -------------------------------------------------------------------------
+    console.log('\n[Section 6] Phase 11F UX, human-readable errors & manual-first preparation...');
+    {
+      const loginMsg = formatHumanReadableJobError('[LOGIN_GATED] Instagram redirected to login wall');
+      check(
+        loginMsg.summary.includes('not account privacy') && Boolean(loginMsg.recoveryAction),
+        'formatHumanReadableJobError translates LOGIN_GATED honestly without claiming private account'
+      );
+      const budgetMsg = formatHumanReadableJobError('APIFY_BUDGET_EXHAUSTED: Monthly limit reached');
+      check(
+        budgetMsg.summary.includes('$5.00') && Boolean(budgetMsg.recoveryAction),
+        'formatHumanReadableJobError translates APIFY_BUDGET_EXHAUSTED clearly'
+      );
+
+      // StandardPublicProbeProvider never reports success: true without mediaUrl
+      const origProbeFetch = globalThis.fetch;
+      globalThis.fetch = (async () => new Response('', { status: 200 })) as any;
+      try {
+        const probeRes = await new StandardPublicProbeProvider().resolve(
+          'https://www.instagram.com/reel/ProbeTest01/',
+          'ProbeTest01'
+        );
+        check(
+          probeRes.success === false && !probeRes.mediaUrl,
+          'StandardPublicProbeProvider never falsely reports success without obtaining a mediaUrl'
+        );
+      } finally {
+        globalThis.fetch = origProbeFetch;
+      }
+
+      // Manual-first prepareForManualPublish archives to Drive + generates Gemini metadata while schedule paused (0 YT uploads)
+      const { rawDb, d1 } = makeFreshSqliteD1();
+      setD1Database(d1);
+      Repository.resetDemo();
+      await Repository.updatePublishingScheduleSettings({ is_enabled: false });
+      const encTok = encryptToken('mock_google_tok_11f');
+      await Repository.saveGoogleServiceCredentials({
+        service: 'drive',
+        encryptedAccessToken: encTok,
+        encryptedRefreshToken: encTok,
+        expiresAt: Date.now() + 3600000,
+        email: 'drive-test@example.com',
+        scope: 'https://www.googleapis.com/auth/drive.file',
+      });
+      await Repository.saveGoogleServiceCredentials({
+        service: 'youtube',
+        encryptedAccessToken: encTok,
+        encryptedRefreshToken: encTok,
+        expiresAt: Date.now() + 3600000,
+        email: 'yt-test@example.com',
+        channelId: 'UCtest11F',
+        channelTitle: 'Test Channel 11F',
+        scope: 'https://www.googleapis.com/auth/youtube.upload',
+      });
+
+      const validStub = Buffer.alloc(128);
+      validStub.writeUInt32BE(32, 0);
+      validStub.write('ftyp', 4);
+      validStub.write('mp42', 8);
+      let ytUploadCalled = 0;
+      const origPrepFetch = globalThis.fetch;
+      globalThis.fetch = (async (url: any, init?: RequestInit) => {
+        const u = String(url);
+        if (u.includes('upload/youtube')) {
+          ytUploadCalled++;
+          return new Response('{}', { status: 500 });
+        }
+        if (u.includes('oauth2.googleapis.com/token')) {
+          return new Response(JSON.stringify({ access_token: 'mock_access', expires_in: 3600 }), { status: 200 });
+        }
+        if (u.includes('cdn.example.com/prep_reel.mp4')) {
+          return new Response(init?.method === 'HEAD' ? null : validStub, {
+            status: 200,
+            headers: { 'Content-Type': 'video/mp4', 'Content-Length': String(validStub.byteLength) },
+          });
+        }
+        if (u.includes('drive/v3/files?q=')) {
+          if (u.includes('vnd.google-apps.folder')) {
+            return new Response(JSON.stringify({ files: [{ id: 'fld_11f', name: 'Instagram Reels Backup Staging' }] }), {
+              status: 200,
+            });
+          }
+          return new Response(JSON.stringify({ files: [] }), { status: 200 });
+        }
+        if (u.includes('upload/drive/v3/files?uploadType=resumable')) {
+          return new Response(null, { status: 200, headers: { Location: 'https://upload.drive.test/p11f' } });
+        }
+        if (u === 'https://upload.drive.test/p11f') {
+          return new Response(
+            JSON.stringify({ id: 'drv_11f_prep', name: 'reel_Prep11F001_creator.mp4', webViewLink: 'https://drive.google.com/file/d/drv_11f_prep/view' }),
+            { status: 200 }
+          );
+        }
+        if (u.includes('drive/v3/files/drv_11f_prep?alt=media')) {
+          return new Response(init?.method === 'HEAD' ? null : validStub, {
+            status: 200,
+            headers: { 'Content-Type': 'video/mp4', 'Content-Length': String(validStub.byteLength) },
+          });
+        }
+        if (u.includes('drive/v3/files/drv_11f_prep')) {
+          return new Response(
+            JSON.stringify({ id: 'drv_11f_prep', size: String(validStub.byteLength), trashed: false, mimeType: 'video/mp4', webViewLink: 'https://drive.google.com/file/d/drv_11f_prep/view' }),
+            { status: 200 }
+          );
+        }
+        if (u.includes('generativelanguage.googleapis.com/upload/v1beta/files')) {
+          return new Response(null, { status: 200, headers: { 'X-Goog-Upload-URL': 'https://gemini.upload.mock/11f' } });
+        }
+        if (u === 'https://gemini.upload.mock/11f') {
+          return new Response(
+            JSON.stringify({ file: { name: 'files/gem_11f', uri: 'https://generativelanguage.googleapis.com/v1beta/files/gem_11f', state: 'ACTIVE' } }),
+            { status: 200 }
+          );
+        }
+        if (u.includes('generativelanguage.googleapis.com/v1beta/files/') && init?.method === 'DELETE') {
+          return new Response(null, { status: 204 });
+        }
+        if (u.includes(':generateContent')) {
+          return new Response(
+            JSON.stringify({
+              candidates: [
+                {
+                  content: {
+                    parts: [
+                      {
+                        text: JSON.stringify({
+                          title: 'Studio Experiment Demonstrating Clean Liquid Refraction Patterns',
+                          caption: 'Close-up glass cylinder bending directional light beams across dark studio backdrop.',
+                          description: 'Visual optics clip exploring refractive rings and layered studio reflections.\n\n#Shorts #Optics #Physics #LightStudy',
+                          hashtags: ['#Shorts', '#Optics', '#Physics', '#LightStudy'],
+                          keywords: ['liquid refraction', 'optics demo', 'light beams', 'studio science'],
+                          category: 'Science & Technology',
+                        }),
+                      },
+                    ],
+                  },
+                },
+              ],
+            }),
+            { status: 200 }
+          );
+        }
+        return new Response('Not found', { status: 404 });
+      }) as typeof fetch;
+
+      try {
+        const prepared = await PipelineService.processSubmission(
+          {
+            reelUrl: 'https://www.instagram.com/reel/Prep11F001/',
+            directVideoUrl: 'https://cdn.example.com/prep_reel.mp4',
+            confirmedRights: true,
+            rightsEvidence: 'Operator Phase 11F test attestation',
+            prepareForManualPublish: true,
+          },
+          { geminiApiKey: 'mock_gem_key_11f' }
+        );
+        const stageSummary = buildSubmissionStageSummary(prepared);
+        check(
+          prepared.status === 'STORED_IN_DRIVE' &&
+            prepared.drive_file_id === 'drv_11f_prep' &&
+            !prepared.youtube_video_id &&
+            ytUploadCalled === 0,
+          'prepareForManualPublish archives to Drive and holds with 0 YouTube uploads while schedule paused'
+        );
+        check(
+          prepared.ai_generation_status === 'COMPLETED' &&
+            prepared.ai_originality_status === 'PASSED' &&
+            Boolean(prepared.ai_youtube_title),
+          'prepareForManualPublish generates and validates original Gemini AI metadata in D1'
+        );
+        check(
+          stageSummary.urlAccepted &&
+            stageSummary.rightsVerified &&
+            stageSummary.mediaRetrieved &&
+            stageSummary.videoArchived &&
+            stageSummary.metadataValidated &&
+            !stageSummary.published,
+          'buildSubmissionStageSummary accurately reflects all 6 pipeline stages'
+        );
+      } finally {
+        globalThis.fetch = origPrepFetch;
+        setD1Database(null);
+        rawDb.close();
+      }
+    }
+
     console.log('\n================================================================');
-    console.log(`ALL PHASE 11E OFFLINE TESTS PASSED (${passed} assertions OK)`);
+    console.log(`ALL PHASE 11E/11F OFFLINE TESTS PASSED (${passed} assertions OK)`);
     console.log('================================================================');
   } finally {
     if (prevEnv !== undefined) process.env.ENVIRONMENT = prevEnv;

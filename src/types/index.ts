@@ -65,6 +65,7 @@ export interface ReelSubmissionPayload {
   confirmedRights?: boolean;
   rightsEvidence?: string;
   rightsOperatorIdentity?: string;
+  prepareForManualPublish?: boolean;
   sandbox?: boolean;
 }
 
@@ -1137,6 +1138,12 @@ export interface UnifiedIngestionJob {
   rightsEvidence?: string | null;
   publishingEligible?: boolean;
   publishingBlockers?: string[];
+  retryAfterSeconds?: number | null;
+  nextRetryAt?: string | null;
+  fallbackTriggered?: boolean;
+  primaryFailureStatus?: string | null;
+  apifyRunId?: string | null;
+  fallbackCostUsd?: number | null;
 }
 
 export interface UnifiedIngestionDuplicateEvent {

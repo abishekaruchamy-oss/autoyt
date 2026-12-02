@@ -440,6 +440,22 @@ export class CloudNativePublicReelProvider implements IMediaProvider {
           requiresManualMedia: false,
         };
       }
+      if (initRes.url.includes('/accounts/login') || initRes.status === 401 || initRes.status === 403) {
+        await recordPublicCircuitFailureD1(
+          'LOGIN_GATED',
+          undefined,
+          `HTTP ${initRes.status} Login Gate on landing page`
+        );
+        return {
+          success: false,
+          shortcode,
+          canonicalUrl,
+          provider: this.providerName,
+          status: 'LOGIN_GATED',
+          reason: `Instagram redirected unauthenticated direct access to login (HTTP ${initRes.status}). Eligible for configured Apify fallback.`,
+          requiresManualMedia: true,
+        };
+      }
       const cookieHeader = initRes.setCookies
         .map((c) => c.split(';')[0].trim())
         .filter(Boolean)
@@ -522,7 +538,7 @@ export class CloudNativePublicReelProvider implements IMediaProvider {
           status: 'WAITING_FOR_AUTHORIZED_MEDIA',
           reason: postRes.truncated
             ? `Public Instagram HTML exceeded 2 MiB safety cap and was safely truncated before video metadata could be parsed.`
-            : 'Public Instagram HTML did not include unauthenticated video metadata (post may be private or edge IP returned an empty shell).',
+            : 'Direct unauthenticated Instagram request did not return video metadata (login-gated or edge shell response; account privacy may still be public).',
           requiresManualMedia: false,
         };
       }

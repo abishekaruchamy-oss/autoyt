@@ -26,7 +26,7 @@ import {
   UnifiedIngestionSourceType,
   UnifiedIngestionJob,
 } from '@/types';
-import { formatRelativeTime } from '@/lib/utils';
+import { formatRelativeTime, formatHumanReadableJobError } from '@/lib/utils';
 import { authFetch } from '@/lib/clientAuthFetch';
 import {
   MetadataPreviewTarget,
@@ -89,6 +89,34 @@ export function UnifiedIngestionPanel({
 }: UnifiedIngestionPanelProps) {
   const [sourceFilter, setSourceFilter] = useState<SourceFilter>('ALL');
   const [recoveringProfileId, setRecoveringProfileId] = useState<string | null>(null);
+  const [recoveringJobId, setRecoveringJobId] = useState<string | null>(null);
+
+  const handleRecoverJob = async (jobId: string) => {
+    try {
+      setRecoveringJobId(jobId);
+      const res = await authFetch(`/api/uploads/${encodeURIComponent(jobId)}/recover`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({}),
+      });
+      const data = (await res.json().catch(() => ({}))) as any;
+      if (res.ok && data.success) {
+        onNotice?.({
+          type: 'success',
+          message: data.message || 'Recovered job to Google Drive & prepared metadata.',
+        });
+        onRefresh?.();
+      } else {
+        const readable = formatHumanReadableJobError(data.error || data.message);
+        onNotice?.({
+          type: 'error',
+          message: readable.summary || data.error || data.message || 'Recovery failed.',
+        });
+      }
+    } finally {
+      setRecoveringJobId(null);
+    }
+  };
   const [modalState, setModalState] = useState<{
     target: MetadataPreviewTarget;
     initialMode: 'preview' | 'confirm_publish';
@@ -709,13 +737,64 @@ export function UnifiedIngestionPanel({
                     <p className="text-[11px] text-zinc-400 truncate">
                       Fingerprint: <span className="font-mono">{job.duplicateFingerprint}</span> •{' '}
                       {job.acquisitionStatus} • {formatRelativeTime(job.updatedAt || job.submittedAt)}
+                      {job.fallbackTriggered
+                        ? ` • Fallback after ${job.primaryFailureStatus || 'IG direct gate'}${
+                            typeof job.fallbackCostUsd === 'number' ? ` ($${job.fallbackCostUsd.toFixed(3)})` : ''
+                          }`
+                        : ''}
+                      {job.nextRetryAt ? ` • Next retry: ${formatRelativeTime(job.nextRetryAt)}` : ''}
                     </p>
-                    {job.failureReason && (
-                      <p className="text-[11px] text-rose-300 break-words">{job.failureReason}</p>
-                    )}
+                    <div className="flex flex-wrap items-center gap-1 pt-0.5 text-[9px]">
+                      {[
+                        { label: 'URL', ok: true },
+                        { label: 'Rights', ok: job.rightsConfirmed },
+                        { label: 'Media', ok: Boolean(job.driveFileId || job.stage === 'MEDIA_RETRIEVED' || job.stage === 'READY_FOR_PUBLISHING' || job.stage === 'PUBLISHED') },
+                        { label: 'Drive', ok: Boolean(job.driveFileId) },
+                        { label: 'Metadata', ok: job.aiOriginalityStatus === 'PASSED' },
+                        { label: 'Uploaded', ok: Boolean(job.youtubeVideoId) },
+                      ].map((step) => (
+                        <span
+                          key={step.label}
+                          className={`px-1.5 py-0.5 rounded border ${
+                            step.ok
+                              ? 'bg-emerald-500/10 border-emerald-500/25 text-emerald-300'
+                              : 'bg-zinc-900 border-zinc-800 text-zinc-500'
+                          }`}
+                        >
+                          {step.ok ? '✓ ' : ''}
+                          {step.label}
+                        </span>
+                      ))}
+                    </div>
+                    {job.failureReason && (() => {
+                      const readable = formatHumanReadableJobError(job.failureReason);
+                      return (
+                        <div className="text-[11px] text-amber-200 bg-amber-500/10 border border-amber-500/20 rounded-lg px-2 py-1 break-words">
+                          <span>{readable.summary}</span>
+                          {readable.recoveryAction && (
+                            <span className="block text-[10px] text-amber-300/90">
+                              Next: {readable.recoveryAction}
+                            </span>
+                          )}
+                        </div>
+                      );
+                    })()}
                   </div>
 
                   <div className="flex flex-wrap items-center gap-2 shrink-0 text-[11px]">
+                    {job.sourceType !== 'DRIVE_FIFO' &&
+                      !job.driveFileId &&
+                      !job.youtubeVideoId && (
+                        <button
+                          type="button"
+                          disabled={recoveringJobId === job.id}
+                          onClick={() => handleRecoverJob(job.id)}
+                          className="inline-flex items-center gap-1 px-2 py-1 rounded bg-zinc-800 border border-zinc-700 text-zinc-200 hover:bg-zinc-700 font-medium disabled:opacity-50"
+                        >
+                          <RotateCw className={`w-2.5 h-2.5 ${recoveringJobId === job.id ? 'animate-spin' : ''}`} />
+                          {recoveringJobId === job.id ? 'Recovering...' : 'Recover'}
+                        </button>
+                      )}
                     {job.sourceType !== 'DRIVE_FIFO' && (
                       <button
                         type="button"

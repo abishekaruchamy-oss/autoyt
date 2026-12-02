@@ -565,10 +565,15 @@ export class YouTubeService {
     title: string;
     description: string;
     channelId: string;
+    categoryId: string;
+    tags: string[];
+    duration: string | null;
+    durationSeconds: number | null;
+    embedHtml: string | null;
     privacyStatus: string;
     uploadStatus: string;
   }> {
-    const url = `https://www.googleapis.com/youtube/v3/videos?part=snippet,status&id=${encodeURIComponent(
+    const url = `https://www.googleapis.com/youtube/v3/videos?part=snippet,status,contentDetails,player&id=${encodeURIComponent(
       videoId
     )}`;
     const res = await fetch(url, {
@@ -583,11 +588,27 @@ export class YouTubeService {
       throw new Error(`YouTube video ${videoId} not found.`);
     }
     const item = data.items[0];
+    const isoDuration: string | null = item.contentDetails?.duration || null;
+    let durationSeconds: number | null = null;
+    if (isoDuration) {
+      const m = isoDuration.match(/^PT(?:(\d+)H)?(?:(\d+)M)?(?:(\d+(?:\.\d+)?)S)?$/i);
+      if (m) {
+        const hrs = Number(m[1] || 0);
+        const mins = Number(m[2] || 0);
+        const secs = Number(m[3] || 0);
+        durationSeconds = Math.round(hrs * 3600 + mins * 60 + secs);
+      }
+    }
     return {
       id: item.id,
       title: item.snippet?.title || '',
       description: item.snippet?.description || '',
       channelId: item.snippet?.channelId || '',
+      categoryId: item.snippet?.categoryId || '',
+      tags: Array.isArray(item.snippet?.tags) ? item.snippet.tags : [],
+      duration: isoDuration,
+      durationSeconds,
+      embedHtml: item.player?.embedHtml || null,
       privacyStatus: item.status?.privacyStatus || '',
       uploadStatus: item.status?.uploadStatus || '',
     };

@@ -32,9 +32,11 @@ import { evaluatePerReelRights } from '../services/rightsPolicyService';
 
 export interface SubmissionStageSummary {
   urlAccepted: boolean;
+  rightsVerified: boolean;
   metadataExtracted: boolean;
   mediaRetrieved: boolean;
   videoArchived: boolean;
+  metadataValidated: boolean;
   readyForPublishing: boolean;
   published: boolean;
   currentStage: UnifiedAcquisitionStage;
@@ -195,6 +197,9 @@ export function buildSubmissionStageSummary(job: UploadJob): SubmissionStageSumm
         job.status === 'UPLOADING_TO_YOUTUBE'));
 
   const published = job.status === 'COMPLETED' && Boolean(job.youtube_video_id);
+  const rightsVerified = evaluatePerReelRights(job).allowed;
+  const metadataValidated =
+    job.ai_generation_status === 'COMPLETED' && job.ai_originality_status === 'PASSED';
 
   let honestMessage = job.error_details || `Pipeline stage: ${mapped.stage}`;
   if (published) {
@@ -202,7 +207,7 @@ export function buildSubmissionStageSummary(job: UploadJob): SubmissionStageSumm
   } else if (isWaiting) {
     honestMessage =
       job.error_details ||
-      'Reel URL accepted and metadata checked, but raw video binary is gated by Instagram. Supply a creator-authorized direct MP4 URL, Drive File ID, or configure EXTERNAL_CLOUD_RESOLVER.';
+      'Reel URL accepted and metadata checked, but raw video binary is gated by Instagram. Try Automatic (Apify fallback) or supply a creator-authorized direct MP4 URL or Drive File ID in Advanced Settings.';
   } else if (videoArchived && !published) {
     honestMessage =
       job.error_details ||
@@ -217,9 +222,11 @@ export function buildSubmissionStageSummary(job: UploadJob): SubmissionStageSumm
 
   return {
     urlAccepted,
+    rightsVerified,
     metadataExtracted,
     mediaRetrieved,
     videoArchived,
+    metadataValidated,
     readyForPublishing,
     published,
     currentStage: mapped.stage,
@@ -324,6 +331,28 @@ export function normalizeUploadJob(
   if (!aiVerified) publishingBlockers.push(`AI originality ${job.ai_originality_status || 'PENDING'}`);
   if (job.youtube_video_id) publishingBlockers.push('Already published');
 
+  let stageMeta: {
+    fallback_triggered?: boolean;
+    primary_failure_status?: string | null;
+    apify_run_id?: string | null;
+    fallback_cost_usd?: number | null;
+    retry_after_seconds?: number | null;
+  } = {};
+  if (job.stage_retries_json) {
+    try {
+      stageMeta = JSON.parse(job.stage_retries_json);
+    } catch {}
+  }
+  const retryAfterSeconds =
+    typeof stageMeta.retry_after_seconds === 'number' && stageMeta.retry_after_seconds > 0
+      ? stageMeta.retry_after_seconds
+      : null;
+  const baseUpdatedMs = Date.parse(job.updated_at || job.created_at || '');
+  const nextRetryAt =
+    retryAfterSeconds && Number.isFinite(baseUpdatedMs)
+      ? new Date(baseUpdatedMs + retryAfterSeconds * 1000).toISOString()
+      : null;
+
   return {
     id: job.id,
     sourceType,
@@ -390,6 +419,12 @@ export function normalizeUploadJob(
     rightsEvidence: job.rights_evidence ?? null,
     publishingEligible: Boolean(job.drive_file_id && !job.youtube_video_id && rightsConfirmed && aiVerified),
     publishingBlockers,
+    retryAfterSeconds,
+    nextRetryAt,
+    fallbackTriggered: Boolean(job.resolved_provider === 'APIFY_FALLBACK' || stageMeta.fallback_triggered),
+    primaryFailureStatus: stageMeta.primary_failure_status ?? null,
+    apifyRunId: stageMeta.apify_run_id ?? null,
+    fallbackCostUsd: stageMeta.fallback_cost_usd ?? null,
   };
 }
 

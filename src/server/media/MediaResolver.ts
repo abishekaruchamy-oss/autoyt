@@ -430,16 +430,16 @@ export class StandardPublicProbeProvider implements IMediaProvider {
         // oEmbed may require app credentials; non-fatal
       }
 
-      // 3. Honest policy reporting: Raw MP4 is gated behind session authentication
+      // 3. Honest policy reporting: Raw MP4 is gated behind session authentication (never claim success without mediaUrl)
       return {
-        success: true,
+        success: false,
         shortcode,
         canonicalUrl,
         provider: 'PUBLIC_PROBE',
         username: authorName,
         caption: title,
         status: 'WAITING_FOR_AUTHORIZED_MEDIA',
-        reason: 'Reel URL verified. Instagram session authentication is required to access the raw MP4 video stream. Please provide creator-authorized direct media link or original video file.',
+        reason: 'Reel URL verified, but Instagram requires session authentication to access the raw MP4 video stream. Use Automatic Apify fallback or supply an authorized video source.',
         requiresManualMedia: true,
       };
     } catch (err) {
@@ -692,12 +692,13 @@ export class MediaResolver {
     }
 
     if (lastFailure) {
-      return lastFailure;
+      return lastFailure.mediaUrl ? lastFailure : { ...lastFailure, success: false };
     }
 
     // Fallback
     const fallback = new StandardPublicProbeProvider();
-    return fallback.resolve(inputUrl, shortcode);
+    const probeResult = await fallback.resolve(inputUrl, shortcode);
+    return probeResult.mediaUrl ? probeResult : { ...probeResult, success: false };
   }
   /**
    * Validates an upstream media stream or URL in RAM without writing to disk:

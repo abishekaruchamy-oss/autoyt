@@ -80,6 +80,7 @@ export async function POST(request: NextRequest) {
       confirmedRights: true,
       rightsEvidence: rightsEvidence || undefined,
       rightsOperatorIdentity: rightsOperatorIdentity || undefined,
+      prepareForManualPublish: Boolean(body.prepareForManualPublish),
     };
 
     const [preDup, existingPreJob] = await Promise.all([
@@ -113,7 +114,12 @@ export async function POST(request: NextRequest) {
         job.status === 'COMPLETED' &&
         (job.id.startsWith('dup_') || wasAlreadyPublished)
     );
-    const isPaused = job.status === 'MEDIA_AVAILABLE' && Boolean(job.error_details?.includes('Publishing schedule is currently paused'));
+    const isPaused =
+      (job.status === 'MEDIA_AVAILABLE' || job.status === 'STORED_IN_DRIVE') &&
+      Boolean(
+        job.error_details?.includes('Publishing schedule is currently paused') ||
+          (!job.youtube_video_id && job.status === 'STORED_IN_DRIVE')
+      );
     const isWaitingForMedia = job.status === 'WAITING_FOR_AUTHORIZED_MEDIA';
     const isBudgetExhausted = Boolean(job.error_details?.includes('APIFY_BUDGET_EXHAUSTED'));
     const isFailed = job.status === 'FAILED';
@@ -121,12 +127,16 @@ export async function POST(request: NextRequest) {
       job.resolved_provider === 'APIFY_FALLBACK' || fallbackMeta.fallback_triggered
     );
 
+    const apifyBudget = await Repository.getApifyMonthlyBudgetSummary().catch(() => null);
+
     const message = isDuplicate
       ? `Reel #${extraction.shortcode} was already published to YouTube (Video ID: ${job.youtube_video_id}). Duplicate upload prevented.`
       : isBudgetExhausted
       ? job.error_details || 'Monthly Apify $5.00 budget limit reached (APIFY_BUDGET_EXHAUSTED).'
       : isFailed
       ? job.error_details || `Reel #${extraction.shortcode} processing failed.`
+      : job.status === 'STORED_IN_DRIVE' && !job.youtube_video_id
+      ? `Reel #${extraction.shortcode} archived to Google Drive and prepared for preview${fallbackTriggered ? ' (via Automatic Apify Fallback)' : ''}. Scheduled publishing is paused; review metadata and trigger Publish Now when ready.`
       : isPaused
       ? `Reel #${extraction.shortcode} received and media verified${fallbackTriggered ? ' (via Automatic Apify Fallback)' : ''}. Publishing schedule is currently paused (is_enabled = 0). Held ready without publishing.`
       : isWaitingForMedia
@@ -144,6 +154,7 @@ export async function POST(request: NextRequest) {
         primaryFailureStatus: fallbackMeta.primary_failure_status || null,
         apifyRunId: fallbackMeta.apify_run_id || null,
         fallbackCostUsd: fallbackMeta.fallback_cost_usd ?? null,
+        apifyBudget,
         requiresManualMedia: stageSummary.requiresManualAction,
         mediaRetrieved: stageSummary.mediaRetrieved,
         stage: stageSummary.currentStage,

@@ -39,6 +39,7 @@ export function BulkQueueSection() {
   const [statusError, setStatusError] = useState<string | null>(null);
 
   const [rightsActive, setRightsActive] = useState<boolean>(false);
+  const [batchConfirmedRights, setBatchConfirmedRights] = useState<boolean>(false);
   const [activatingRights, setActivatingRights] = useState(false);
 
   const [feedback, setFeedback] = useState<{
@@ -189,10 +190,10 @@ export function BulkQueueSection() {
       return;
     }
 
-    if (!rightsActive) {
+    if (!batchConfirmedRights) {
       setFeedback({
         type: 'error',
-        message: 'Activate your Standing Content-Rights Declaration below before submitting the queue.',
+        message: 'Confirm the per-batch Reels rights checkbox below before submitting the queue.',
       });
       return;
     }
@@ -211,6 +212,8 @@ export function BulkQueueSection() {
           rawUrlsText,
           batchName: `Batch of ${clientValidation.valid.length} Reels (${new Date().toLocaleTimeString()})`,
           confirmedRights: true,
+          rightsEvidence: `Operator explicit per-batch confirmation for ${clientValidation.valid.length} URL(s)`,
+          rightsOperatorIdentity: 'operator-admin',
         }),
       });
 
@@ -494,7 +497,21 @@ export function BulkQueueSection() {
           </div>
         )}
 
-        {/* Submit Button */}
+        {/* Per-Batch Rights Attestation + Submit Button */}
+        <label className="flex items-start gap-2.5 text-xs text-zinc-200 p-3 rounded-xl bg-zinc-900/70 border border-zinc-800 cursor-pointer">
+          <input
+            type="checkbox"
+            checked={batchConfirmedRights}
+            onChange={(e) => setBatchConfirmedRights(e.target.checked)}
+            disabled={submitting}
+            className="mt-0.5 rounded border-zinc-600 bg-zinc-900 text-cyan-500 focus:ring-cyan-500/40"
+          />
+          <span>
+            <strong className="text-white">Per-Batch Rights Confirmation:</strong>{' '}
+            I confirm I own or hold explicit creator permission for every Reel URL in this batch.
+          </span>
+        </label>
+
         <div className="flex items-center justify-between gap-3 pt-1">
           <p className="text-[11px] text-zinc-500">
             {clientValidation.valid.length} Reel(s) will be added to the queue in original order.
@@ -502,7 +519,7 @@ export function BulkQueueSection() {
 
           <button
             type="submit"
-            disabled={submitting || clientValidation.valid.length === 0}
+            disabled={submitting || clientValidation.valid.length === 0 || !batchConfirmedRights}
             className="inline-flex items-center gap-2 px-5 py-2.5 rounded-xl bg-gradient-to-r from-cyan-600 to-blue-600 hover:from-cyan-500 hover:to-blue-500 text-white font-semibold text-xs shadow-lg shadow-cyan-500/20 transition-all disabled:opacity-50 disabled:cursor-not-allowed cursor-pointer"
           >
             <UploadCloud className={`w-4 h-4 ${submitting ? 'animate-bounce' : ''}`} />
