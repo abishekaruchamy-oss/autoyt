@@ -16,7 +16,7 @@ import {
 } from 'lucide-react';
 import { AutomationBatchProgressResponse, AutomationBatch, AutomationBatchItem } from '@/types';
 import { fetchJsonWithTimeout } from '@/lib/apiClient';
-import { formatRelativeTime } from '@/lib/utils';
+import { formatRelativeTime, formatHumanReadableJobError } from '@/lib/utils';
 
 export function SequentialBatchCard() {
   const [data, setData] = useState<AutomationBatchProgressResponse | null>(null);
@@ -394,7 +394,9 @@ export function SequentialBatchCard() {
                       <p className="text-zinc-400 text-[11px] truncate max-w-md mt-0.5">{item.caption}</p>
                     )}
                     {item.error_details && (
-                      <p className="text-rose-400 text-[11px] mt-0.5">{item.error_details}</p>
+                      <p className="text-rose-400 text-[11px] mt-0.5">
+                        {formatHumanReadableJobError(item.error_details).summary}
+                      </p>
                     )}
                   </div>
                 </div>

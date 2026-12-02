@@ -496,6 +496,8 @@ async function runAuditSuite() {
       status: 'AMBIGUOUS_UPLOAD',
       encrypted_youtube_upload_session_uri: encryptToken('https://upload.youtube.test/ambig_nodrv'),
       rights_confirmed: true,
+      rights_status: 'RIGHTS_CONFIRMED',
+      rights_evidence: 'Global quota dedup test fixture confirmation',
     });
     await assert.rejects(
       () => PipelineService.retryJob(ambigNoDrive.id, { nowMs: istMs('2027-04-21', '12:00') }),
@@ -513,6 +515,8 @@ async function runAuditSuite() {
       drive_file_id: 'drv_race_1',
       status: 'FAILED',
       rights_confirmed: true,
+      rights_status: 'RIGHTS_CONFIRMED',
+      rights_evidence: 'Global quota dedup test fixture confirmation',
     });
     const ytCallsBefore = ytInsertCount;
     await assert.rejects(

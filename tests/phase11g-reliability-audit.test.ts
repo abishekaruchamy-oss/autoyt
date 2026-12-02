@@ -25,6 +25,8 @@ import { CloudNativePublicReelProvider } from '../src/server/media/cloudNativeRe
 import { recordPublicCircuitSuccessD1 } from '../src/server/media/rateLimiter';
 import { inspectMp4TracksFromUrl, MAX_RAM_MUX_BYTES } from '../src/server/media/mp4Inspector';
 import { readBoundedText, MAX_PERMITTED_HTML_BYTES, redactMediaUrl } from '../src/server/media/streamValidation';
+import { formatHumanReadableJobError, formatAcquisitionStatusLabel } from '../src/lib/utils';
+import { UnifiedIngestionService } from '../src/server/ingestion/unifiedIngestion';
 import { encryptToken } from '../src/lib/crypto';
 import { POST as regenerateMetadataPost } from '../src/app/api/uploads/[id]/metadata/regenerate/route';
 
@@ -1235,6 +1237,75 @@ async function runPhase11GAudit() {
           !redacted.includes('ABCD1234'),
         'Test E.3: Bounded HTML (2 MiB + cancel), bounded DASH mux (<= 20 MiB), and CDN signature redaction enforced'
       );
+    }
+
+    // =========================================================================
+    // TEST F — Dashboard Metrics Parity & User-Facing Error Hygiene
+    // =========================================================================
+    console.log('\n[Test F] Dashboard metrics consistency & human-readable error translation...');
+    {
+      const restrictedRaw =
+        '[ACCESS_RESTRICTED] [FALLBACK_FAILED after RATE_LIMITED] Primary IG: Public Instagram endpoint returned HTTP 429 Rate Limit. | Apify Fallback: Restricted access, only partial data available. Reason: This content is age-restricted based on your age or account settings. https://scontent.cdninstagram.com/v.mp4?oh=SECRET_TOK&oe=1234';
+      const formattedRestricted = formatHumanReadableJobError(restrictedRaw);
+      check(
+        !formattedRestricted.summary.includes('[ACCESS_RESTRICTED]') &&
+          !formattedRestricted.summary.includes('[FALLBACK_FAILED') &&
+          !formattedRestricted.summary.includes('SECRET_TOK') &&
+          formattedRestricted.summary.toLowerCase().includes('age-restricted') &&
+          Boolean(formattedRestricted.recoveryAction) &&
+          formatAcquisitionStatusLabel('MEDIA_ARCHIVED_AND_PUBLISHED') === 'Published',
+        'Test F.1: formatHumanReadableJobError strips raw internal enum tags and signed tokens while giving clear recovery hints'
+      );
+
+      const { rawDb } = makeFreshDb();
+      await seedGoogleAndApify({ manualPublishEnabled: false });
+      try {
+        await Repository.addUploadJob({
+          id: 'job_f_pub1',
+          reel_id: 'reel_MetricPub1',
+          shortcode: 'MetricPub1',
+          original_reel_url: 'https://www.instagram.com/reel/MetricPub1/',
+          drive_file_id: 'drv_shared_metric_1',
+          youtube_video_id: 'yt_metric_1',
+          youtube_video_url: 'https://youtube.com/shorts/yt_metric_1',
+          status: 'COMPLETED',
+          rights_confirmed: true,
+          rights_status: 'RIGHTS_CONFIRMED',
+          rights_evidence: 'OK',
+        });
+        // Add a COMPLETED legacy row lacking a YouTube video ID -> must NOT inflate actual published count
+        await Repository.addUploadJob({
+          id: 'job_f_noid',
+          reel_id: 'reel_MetricNoId2',
+          shortcode: 'MetricNoId2',
+          original_reel_url: 'https://www.instagram.com/reel/MetricNoId2/',
+          drive_file_id: 'drv_noid_2',
+          youtube_video_id: null,
+          status: 'COMPLETED',
+          rights_confirmed: true,
+          rights_status: 'RIGHTS_CONFIRMED',
+          rights_evidence: 'OK',
+        });
+        // Add a published drive_video_queue item sharing drv_shared_metric_1 -> Processing Stages must NOT double-count it
+        rawDb
+          .prepare(
+            `INSERT INTO drive_video_queue (id, drive_file_id, drive_filename, drive_created_time, mime_type, size_bytes, position, queue_status)
+             VALUES ('dq_shared_1', 'drv_shared_metric_1', 'reel_MetricPub1.mp4', '2026-12-02T00:00:00Z', 'video/mp4', 1024, 1, 'PUBLISHED')`
+          )
+          .run();
+
+        const [metrics, overview] = await Promise.all([
+          Repository.getDashboardMetrics(),
+          UnifiedIngestionService.getOverview(),
+        ]);
+        check(
+          metrics.total_videos_uploaded === 1 && overview.stages.published === 1,
+          `Test F.2: YouTube Shorts Uploaded (${metrics.total_videos_uploaded}) matches Processing Stages Published (${overview.stages.published}) without inflating shared Drive items`
+        );
+      } finally {
+        rawDb.close();
+        setD1Database(null);
+      }
     }
 
     console.log('\n================================================================');

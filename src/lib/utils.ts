@@ -373,7 +373,7 @@ export function formatHumanReadableJobError(raw?: string | null): {
   if (!raw || !raw.trim()) {
     return { summary: '', recoveryAction: null };
   }
-  const msg = raw.trim();
+  const msg = raw.trim().replace(/(https?:\/\/[^\s?#]+)\?[^\s]+/gi, '$1');
   const lower = msg.toLowerCase();
 
   if (lower.includes('apify_budget_exhausted')) {
@@ -382,7 +382,19 @@ export function formatHumanReadableJobError(raw?: string | null): {
       recoveryAction: 'Wait for monthly reset or supply an authorized direct MP4 URL / Drive File ID in Advanced Settings.',
     };
   }
-  if (msg.includes('[LOGIN_GATED]') || lower.includes('login gate') || lower.includes('session authentication')) {
+  if (
+    msg.includes('[ACCESS_RESTRICTED]') ||
+    msg.includes('[AGE_RESTRICTED]') ||
+    lower.includes('age-restricted') ||
+    lower.includes('restricted access, only partial data')
+  ) {
+    return {
+      summary: 'Instagram restricted automated access to this Reel (age-restricted or gated content).',
+      recoveryAction:
+        'Upload or provide an authorized direct MP4 stream URL or Google Drive File ID via Advanced Settings.',
+    };
+  }
+  if (msg.includes('[LOGIN_GATED]') || lower.includes('login gate') || lower.includes('session authentication') || lower.includes('redirected unauthenticated')) {
     return {
       summary:
         'Instagram redirected unauthenticated direct retrieval to a login screen (this reflects direct-access gating, not account privacy).',
@@ -403,7 +415,7 @@ export function formatHumanReadableJobError(raw?: string | null): {
     };
   }
   if (msg.includes('[AI_METADATA_HOLD]') || msg.includes('[AI_METADATA_REQUIRED]') || lower.includes('originality validation failed')) {
-    const cleaned = msg.replace(/^\[(?:AI_METADATA_HOLD|AI_METADATA_REQUIRED)\]\s*/i, '');
+    const cleaned = msg.replace(/^(?:\[[A-Z0-9_ :.-]+\]\s*)+/i, '');
     return {
       summary: cleaned || 'YouTube upload is held until Gemini generates and validates original video metadata.',
       recoveryAction: 'Open Preview & Publish -> Regenerate Metadata so Gemini analyzes the Drive video.',
@@ -411,7 +423,7 @@ export function formatHumanReadableJobError(raw?: string | null): {
   }
   if (lower.includes('pending_rights_review') || lower.includes('rights_rejected') || lower.includes('rights confirmation')) {
     return {
-      summary: msg.replace(/^Compliance (?:block|requirement):\s*/i, ''),
+      summary: msg.replace(/^(?:\[[A-Z0-9_ :.-]+\]\s*)+/i, '').replace(/^Compliance (?:block|requirement):\s*/i, ''),
       recoveryAction: 'Confirm explicit per-Reel rights with attestation evidence before publishing.',
     };
   }
@@ -428,8 +440,43 @@ export function formatHumanReadableJobError(raw?: string | null): {
     };
   }
 
+  const stripped = msg
+    .replace(/^(?:\[[^\]]+\]\s*)+/, '')
+    .replace(/\bLOGIN_GATED\b/g, 'Instagram login gate')
+    .replace(/\bRATE_LIMITED\b/g, 'Instagram rate limit')
+    .replace(/\bTRANSIENT_ERROR\b/g, 'temporary upstream error')
+    .replace(/\bMEDIA_NOT_FOUND\b/g, 'media not found');
+
   return {
-    summary: msg.replace(/^\[[A-Z0-9_]+\]\s*/, ''),
+    summary: stripped || 'Processing paused or failed; inspect diagnostics or retry recovery.',
     recoveryAction: null,
   };
+}
+
+export function formatAcquisitionStatusLabel(status?: string | null): string {
+  switch (status) {
+    case 'MEDIA_ARCHIVED_AND_PUBLISHED':
+    case 'PUBLISHED_FROM_DRIVE_FIFO':
+      return 'Published';
+    case 'ARCHIVED_IN_DRIVE_READY_FOR_PUBLISH':
+    case 'ARCHIVED_IN_DRIVE_FIFO':
+      return 'Saved in Drive';
+    case 'MEDIA_AVAILABLE_PAUSED_HOLD':
+      return 'Media Ready (Paused)';
+    case 'ACQUISITION_FAILED':
+    case 'DRIVE_FIFO_FAILED':
+      return 'Retrieval Failed';
+    case 'WAITING_FOR_MEDIA_URL':
+      return 'Awaiting Media';
+    case 'RECONCILIATION_REQUIRED':
+      return 'Needs Reconciliation';
+    case 'LOGIN_GATED':
+      return 'Login-Gated (Direct)';
+    case 'RATE_LIMITED':
+      return 'Rate-Limited';
+    case 'TRANSIENT_ERROR':
+      return 'Temporary Error';
+    default:
+      return status ? status.replace(/_/g, ' ').toLowerCase().replace(/\b\w/g, (c) => c.toUpperCase()) : 'Processing';
+  }
 }

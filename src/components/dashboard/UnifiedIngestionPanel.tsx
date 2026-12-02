@@ -26,7 +26,11 @@ import {
   UnifiedIngestionSourceType,
   UnifiedIngestionJob,
 } from '@/types';
-import { formatRelativeTime, formatHumanReadableJobError } from '@/lib/utils';
+import {
+  formatRelativeTime,
+  formatHumanReadableJobError,
+  formatAcquisitionStatusLabel,
+} from '@/lib/utils';
 import { authFetch } from '@/lib/clientAuthFetch';
 import {
   MetadataPreviewTarget,
@@ -498,7 +502,7 @@ export function UnifiedIngestionPanel({
                   </div>
                   {prof.lastProviderError && (
                     <div className="text-amber-300/90 break-words">
-                      Error: {prof.lastProviderError}
+                      Status note: {formatHumanReadableJobError(prof.lastProviderError).summary}
                     </div>
                   )}
                   <div className="flex items-center gap-1.5 pt-0.5">
@@ -735,10 +739,10 @@ export function UnifiedIngestionPanel({
                       </p>
                     )}
                     <p className="text-[11px] text-zinc-400 truncate">
-                      Fingerprint: <span className="font-mono">{job.duplicateFingerprint}</span> •{' '}
-                      {job.acquisitionStatus} • {formatRelativeTime(job.updatedAt || job.submittedAt)}
+                      {formatAcquisitionStatusLabel(job.acquisitionStatus)} •{' '}
+                      {formatRelativeTime(job.updatedAt || job.submittedAt)}
                       {job.fallbackTriggered
-                        ? ` • Fallback after ${job.primaryFailureStatus || 'IG direct gate'}${
+                        ? ` • Fallback after ${formatAcquisitionStatusLabel(job.primaryFailureStatus || 'LOGIN_GATED')}${
                             typeof job.fallbackCostUsd === 'number' ? ` ($${job.fallbackCostUsd.toFixed(3)})` : ''
                           }`
                         : ''}

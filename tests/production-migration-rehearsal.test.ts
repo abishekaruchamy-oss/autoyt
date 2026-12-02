@@ -214,7 +214,14 @@ async function runProductionMigrationRehearsal() {
     .readdirSync(migrationsDir)
     .filter((f) => /^\d{4}_.*\.sql$/.test(f))
     .sort();
-  assert.strictEqual(allMigrationFiles.length, 19, 'Expected exactly migrations 0001..0019');
+  const baselinePrePhase11EMigrations = allMigrationFiles.filter((f) => {
+    const num = Number(f.slice(0, 4));
+    return Number.isFinite(num) && num <= 19;
+  });
+  assert.ok(
+    baselinePrePhase11EMigrations.length === 19 && allMigrationFiles.length >= 19,
+    `Expected baseline migrations 0001..0019 plus any Staging hardening migrations, found ${allMigrationFiles.length}`
+  );
 
   const plainDriveAccess = 'ya29.synthetic_prod_drive_access_tok_do_not_leak';
   const plainDriveRefresh = '1//synthetic_prod_drive_refresh_tok_do_not_leak';
@@ -341,7 +348,7 @@ async function runProductionMigrationRehearsal() {
     // STEP 3: Replay Migrations 0006 -> 0019 IN EXACT ORDER
     // =========================================================================
     console.log('[Step 3] Replaying migrations 0006..0019 in order against baseline copy...');
-    for (const file of allMigrationFiles.slice(5)) {
+    for (const file of baselinePrePhase11EMigrations.slice(5)) {
       const sql = fs.readFileSync(path.join(migrationsDir, file), 'utf8');
       db.exec(sql);
       db.prepare('INSERT INTO d1_migrations (name) VALUES (?)').run(file);

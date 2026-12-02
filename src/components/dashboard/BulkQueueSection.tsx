@@ -29,7 +29,7 @@ import {
   OperatorRightsDeclaration,
 } from '@/types';
 import { fetchJsonWithTimeout } from '@/lib/apiClient';
-import { formatRelativeTime } from '@/lib/utils';
+import { formatRelativeTime, formatHumanReadableJobError } from '@/lib/utils';
 
 export function BulkQueueSection() {
   const [rawUrlsText, setRawUrlsText] = useState('');
@@ -814,7 +814,11 @@ export function BulkQueueSection() {
 
                           {/* Error Details */}
                           <td className="py-3 px-3 font-sans text-rose-400 max-w-xs truncate text-[11px]">
-                            {item.error_details || <span className="text-zinc-600 font-mono">—</span>}
+                            {item.error_details ? (
+                              formatHumanReadableJobError(item.error_details).summary
+                            ) : (
+                              <span className="text-zinc-600 font-mono">—</span>
+                            )}
                           </td>
                         </tr>
                       );

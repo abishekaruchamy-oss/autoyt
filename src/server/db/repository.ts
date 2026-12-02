@@ -3600,7 +3600,7 @@ export class Repository {
           SELECT
             COUNT(*) as total_jobs,
             SUM(CASE WHEN COALESCE(detected_at, created_at) >= ? THEN 1 ELSE 0 END) as today_jobs,
-            SUM(CASE WHEN status = 'COMPLETED' THEN 1 ELSE 0 END) as completed_jobs,
+            COUNT(DISTINCT CASE WHEN status = 'COMPLETED' AND youtube_video_id IS NOT NULL AND TRIM(youtube_video_id) != '' THEN youtube_video_id END) as completed_jobs,
             SUM(CASE WHEN status = 'FAILED' THEN 1 ELSE 0 END) as failed_jobs,
             SUM(CASE WHEN status NOT IN ('COMPLETED', 'FAILED') THEN 1 ELSE 0 END) as in_progress_jobs,
             SUM(CASE WHEN drive_file_id IS NOT NULL AND TRIM(drive_file_id) != '' THEN 1 ELSE 0 END) as drive_archived_jobs
@@ -3625,7 +3625,12 @@ export class Repository {
           return Boolean(ts && ts >= todayStart);
         }).length
       );
-      totalVideosUploaded = jobs.filter((j) => j.status === 'COMPLETED').length;
+      const publishedVideoIds = new Set(
+        jobs
+          .filter((j) => j.status === 'COMPLETED' && typeof j.youtube_video_id === 'string' && j.youtube_video_id.trim().length > 0)
+          .map((j) => j.youtube_video_id!.trim())
+      );
+      totalVideosUploaded = publishedVideoIds.size;
       failedUploads = jobs.filter((j) => j.status === 'FAILED').length;
       inProgressUploads = jobs.filter(
         (j) => j.status !== 'COMPLETED' && j.status !== 'FAILED'

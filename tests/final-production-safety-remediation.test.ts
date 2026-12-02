@@ -393,6 +393,8 @@ async function runTests() {
       drive_file_id: 'drv_vis_1',
       status: 'FAILED',
       rights_confirmed: true,
+      rights_status: 'RIGHTS_CONFIRMED',
+      rights_evidence: 'Legacy safety remediation test fixture confirmation',
     });
     const retried = await PipelineService.retryJob(jobToRetry.id, {
       visibility: 'public',
@@ -558,6 +560,8 @@ async function runTests() {
       status: 'UPLOADING_TO_YOUTUBE',
       encrypted_youtube_upload_session_uri: encryptToken('https://upload.youtube.test/stale_session_uri'),
       rights_confirmed: true,
+      rights_status: 'RIGHTS_CONFIRMED',
+      rights_evidence: 'Legacy safety remediation stale session fixture confirmation',
     });
     await env4.d1
       .prepare(`UPDATE upload_jobs SET updated_at = ? WHERE id = ?`)

@@ -19,7 +19,7 @@ import {
   Lock,
 } from 'lucide-react';
 import { Instagram } from '@/components/ui/Icons';
-import { getJobStatusBadge, formatRelativeTime } from '@/lib/utils';
+import { getJobStatusBadge, formatRelativeTime, formatHumanReadableJobError } from '@/lib/utils';
 import { authFetch } from '@/lib/clientAuthFetch';
 import {
   MetadataPublishModal,
@@ -506,18 +506,21 @@ export function UploadHistoryTable({
                           />
                           {badge.label}
                         </span>
-                        {job.error_details && (
-                          <p
-                            className={`text-[10px] mt-1 max-w-[200px] truncate ${
-                              job.status === 'MEDIA_AVAILABLE'
-                                ? 'text-amber-300/90'
-                                : 'text-rose-400/90'
-                            }`}
-                            title={job.error_details}
-                          >
-                            {job.error_details}
-                          </p>
-                        )}
+                        {job.error_details && (() => {
+                          const readable = formatHumanReadableJobError(job.error_details);
+                          return (
+                            <p
+                              className={`text-[10px] mt-1 max-w-[200px] truncate ${
+                                job.status === 'MEDIA_AVAILABLE'
+                                  ? 'text-amber-300/90'
+                                  : 'text-rose-400/90'
+                              }`}
+                              title={readable.summary}
+                            >
+                              {readable.summary}
+                            </p>
+                          );
+                        })()}
                       </td>
 
                       {/* Google Drive Link */}
@@ -746,9 +749,9 @@ export function UploadHistoryTable({
                     }`}
                   >
                     <span className="font-semibold block">
-                      {job.status === 'MEDIA_AVAILABLE' ? 'Hold Notice:' : 'Error:'}
+                      {job.status === 'MEDIA_AVAILABLE' ? 'Hold Notice:' : 'Issue:'}
                     </span>
-                    <span>{job.error_details}</span>
+                    <span>{formatHumanReadableJobError(job.error_details).summary}</span>
                   </div>
                 )}
 
@@ -1080,16 +1083,24 @@ export function UploadHistoryTable({
                 </div>
               </div>
 
-              {selectedJob.error_details && (
-                <div>
-                  <span className="text-rose-400 block text-[10px] uppercase font-bold">
-                    Failure / Blocking Reason
-                  </span>
-                  <p className="mt-1 bg-rose-500/10 text-rose-300 p-2.5 rounded-xl border border-rose-500/20 font-mono text-[11px] break-words">
-                    {selectedJob.error_details}
-                  </p>
-                </div>
-              )}
+              {selectedJob.error_details && (() => {
+                const readable = formatHumanReadableJobError(selectedJob.error_details);
+                return (
+                  <div>
+                    <span className="text-rose-400 block text-[10px] uppercase font-bold">
+                      Failure / Blocking Reason
+                    </span>
+                    <div className="mt-1 bg-rose-500/10 text-rose-200 p-2.5 rounded-xl border border-rose-500/20 text-[11px] break-words space-y-1">
+                      <p>{readable.summary}</p>
+                      {readable.recoveryAction && (
+                        <p className="text-amber-300/90 text-[10px]">
+                          Next step: {readable.recoveryAction}
+                        </p>
+                      )}
+                    </div>
+                  </div>
+                );
+              })()}
             </div>
 
             <div className="pt-2 border-t border-zinc-800 flex items-center justify-end gap-2">

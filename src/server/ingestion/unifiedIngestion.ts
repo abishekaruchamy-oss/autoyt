@@ -699,6 +699,23 @@ export class UnifiedIngestionService {
       (a, b) => new Date(b.updatedAt || b.submittedAt).getTime() - new Date(a.updatedAt || a.submittedAt).getTime()
     );
 
+    // Deduplicate stageJobs by shared driveFileId & youtubeVideoId so Processing Stages never inflates published count
+    const uploadDriveFileIds = new Set(
+      uploadNormalized.map((j) => j.driveFileId).filter((id): id is string => Boolean(id))
+    );
+    const seenStageYtIds = new Set<string>();
+    const stageJobs = [...uploadNormalized, ...masterNormalized, ...driveNormalized].filter((j) => {
+      if (j.sourceType === 'DRIVE_FIFO' && j.driveFileId && uploadDriveFileIds.has(j.driveFileId)) {
+        return false;
+      }
+      if (j.stage === 'PUBLISHED') {
+        if (!j.youtubeVideoId) return false;
+        if (seenStageYtIds.has(j.youtubeVideoId)) return false;
+        seenStageYtIds.add(j.youtubeVideoId);
+      }
+      return true;
+    });
+
     const directUrlJobs = uploadNormalized.filter((j) => j.sourceType === 'DIRECT_REEL_URL');
     const lastDriveSync = driveQueue.reduce<string | null>((latest, item) => {
       if (!item.discovered_at) return latest;
@@ -810,28 +827,28 @@ export class UnifiedIngestionService {
         },
       },
       stages: {
-        urlAccepted: allJobs.filter((j) => j.stage === 'URL_ACCEPTED').length,
-        metadataExtracted: allJobs.filter((j) => j.stage === 'METADATA_EXTRACTED').length,
-        mediaRetrieved: allJobs.filter((j) => j.stage === 'MEDIA_RETRIEVED').length,
-        videoArchived: allJobs.filter((j) => j.stage === 'VIDEO_ARCHIVED').length,
-        readyForPublishing: allJobs.filter((j) => j.stage === 'READY_FOR_PUBLISHING').length,
-        published: allJobs.filter((j) => j.stage === 'PUBLISHED').length,
-        waitingMedia: allJobs.filter((j) => j.stage === 'BLOCKED_OR_WAITING').length,
+        urlAccepted: stageJobs.filter((j) => j.stage === 'URL_ACCEPTED').length,
+        metadataExtracted: stageJobs.filter((j) => j.stage === 'METADATA_EXTRACTED').length,
+        mediaRetrieved: stageJobs.filter((j) => j.stage === 'MEDIA_RETRIEVED').length,
+        videoArchived: stageJobs.filter((j) => j.stage === 'VIDEO_ARCHIVED').length,
+        readyForPublishing: stageJobs.filter((j) => j.stage === 'READY_FOR_PUBLISHING').length,
+        published: stageJobs.filter((j) => j.stage === 'PUBLISHED' && Boolean(j.youtubeVideoId)).length,
+        waitingMedia: stageJobs.filter((j) => j.stage === 'BLOCKED_OR_WAITING').length,
         duplicateBlocked: duplicatesTotal,
-        failed: allJobs.filter((j) => j.stage === 'FAILED').length,
-        retrying: allJobs.filter((j) => j.retryCount > 0 && !['PUBLISHED', 'SKIPPED'].includes(j.stage)).length,
-        skipped: allJobs.filter((j) => j.stage === 'SKIPPED').length,
-        ambiguous: allJobs.filter((j) => j.stage === 'AMBIGUOUS').length,
+        failed: stageJobs.filter((j) => j.stage === 'FAILED').length,
+        retrying: stageJobs.filter((j) => j.retryCount > 0 && !['PUBLISHED', 'SKIPPED'].includes(j.stage)).length,
+        skipped: stageJobs.filter((j) => j.stage === 'SKIPPED').length,
+        ambiguous: stageJobs.filter((j) => j.stage === 'AMBIGUOUS').length,
       },
       duplicates: {
         totalDetected: duplicatesTotal,
         recentEvents: dedupedEvents,
       },
       failuresAndRetries: {
-        failedCount: allJobs.filter((j) => j.stage === 'FAILED').length,
-        retryingCount: allJobs.filter((j) => j.retryCount > 0 && j.stage !== 'PUBLISHED').length,
-        awaitingMediaCount: allJobs.filter((j) => j.stage === 'BLOCKED_OR_WAITING').length,
-        ambiguousCount: allJobs.filter((j) => j.stage === 'AMBIGUOUS').length,
+        failedCount: stageJobs.filter((j) => j.stage === 'FAILED').length,
+        retryingCount: stageJobs.filter((j) => j.retryCount > 0 && j.stage !== 'PUBLISHED').length,
+        awaitingMediaCount: stageJobs.filter((j) => j.stage === 'BLOCKED_OR_WAITING').length,
+        ambiguousCount: stageJobs.filter((j) => j.stage === 'AMBIGUOUS').length,
       },
       rights: {
         standingActive: rightsActive,

@@ -62,7 +62,9 @@ export default function UploadsPage() {
     fetchData();
   }, [fetchData]);
 
-  const completedCount = jobs.filter((j) => j.status === 'COMPLETED').length;
+  const completedCount = jobs.filter(
+    (j) => j.status === 'COMPLETED' && Boolean(j.youtube_video_id?.trim())
+  ).length;
   const failedCount = jobs.filter((j) => j.status === 'FAILED').length;
   const inProgressCount = jobs.filter(
     (j) => j.status !== 'COMPLETED' && j.status !== 'FAILED'
