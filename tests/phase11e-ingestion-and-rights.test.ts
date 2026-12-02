@@ -31,7 +31,8 @@ import {
   recordPublicCircuitSuccessD1,
 } from '../src/server/media/rateLimiter';
 import { readBoundedText, MAX_PERMITTED_HTML_BYTES } from '../src/server/media/streamValidation';
-import { MAX_RAM_MUX_BYTES } from '../src/server/media/mp4Inspector';
+import { MAX_RAM_MUX_BYTES, inspectMp4TracksFromBytes } from '../src/server/media/mp4Inspector';
+import { YouTubeService } from '../src/server/services/youtubeService';
 import { UnifiedIngestionService, buildSubmissionStageSummary } from '../src/server/ingestion/unifiedIngestion';
 import { StandardPublicProbeProvider } from '../src/server/media/MediaResolver';
 import { formatHumanReadableJobError } from '../src/lib/utils';
@@ -1102,6 +1103,251 @@ async function runPhase11ETests() {
         );
       } finally {
         globalThis.fetch = origPrepFetch;
+        setD1Database(null);
+        rawDb.close();
+      }
+    }
+
+    // -----------------------------------------------------------------------
+    // 7. Phase 11F.1 — Post-Upload Drive MP4 & YouTube Transcoding Verification
+    // -----------------------------------------------------------------------
+    console.log('\n[Section 7] Phase 11F.1 post-upload Drive MP4 & YouTube verification...');
+    {
+      const buildBox = (type: string, payload: Uint8Array): Uint8Array => {
+        const out = new Uint8Array(8 + payload.byteLength);
+        const dv = new DataView(out.buffer);
+        dv.setUint32(0, out.byteLength, false);
+        for (let i = 0; i < 4; i++) out[4 + i] = type.charCodeAt(i);
+        out.set(payload, 8);
+        return out;
+      };
+      const concat = (...parts: Uint8Array[]): Uint8Array => {
+        const total = parts.reduce((s, p) => s + p.byteLength, 0);
+        const out = new Uint8Array(total);
+        let pos = 0;
+        for (const p of parts) {
+          out.set(p, pos);
+          pos += p.byteLength;
+        }
+        return out;
+      };
+      const mkHandler = (h: string) => {
+        const p = new Uint8Array(12);
+        for (let i = 0; i < 4; i++) p[8 + i] = h.charCodeAt(i);
+        return buildBox('hdlr', p);
+      };
+      const mkTkhd = (id: number, w: number, h: number) => {
+        const p = new Uint8Array(84);
+        const dv = new DataView(p.buffer);
+        dv.setUint32(12, id, false);
+        dv.setUint32(76, w << 16, false);
+        dv.setUint32(80, h << 16, false);
+        return buildBox('tkhd', p);
+      };
+      const mkStsdVideo = () => {
+        const entry = buildBox('avc1', new Uint8Array(16));
+        const stsdPayload = concat(new Uint8Array(8), entry);
+        return buildBox('stbl', buildBox('stsd', stsdPayload));
+      };
+      const mkStsdAudio = () => {
+        const aPayload = new Uint8Array(28);
+        const dv = new DataView(aPayload.buffer);
+        dv.setUint16(16, 2, false);
+        dv.setUint32(24, 48000 << 16, false);
+        const entry = buildBox('mp4a', aPayload);
+        const stsdPayload = concat(new Uint8Array(8), entry);
+        return buildBox('stbl', buildBox('stsd', stsdPayload));
+      };
+      const mvhdP = new Uint8Array(20);
+      new DataView(mvhdP.buffer).setUint32(12, 1000, false);
+      new DataView(mvhdP.buffer).setUint32(16, 32000, false);
+      const mdhdP = new Uint8Array(20);
+      new DataView(mdhdP.buffer).setUint32(12, 1000, false);
+      new DataView(mdhdP.buffer).setUint32(16, 32000, false);
+
+      const moov = buildBox(
+        'moov',
+        concat(
+          buildBox('mvhd', mvhdP),
+          buildBox('trak', concat(mkTkhd(1, 1080, 1920), buildBox('mdia', concat(buildBox('mdhd', mdhdP), mkHandler('vide'), buildBox('minf', mkStsdVideo()))))),
+          buildBox('trak', concat(mkTkhd(2, 0, 0), buildBox('mdia', concat(buildBox('mdhd', mdhdP), mkHandler('soun'), buildBox('minf', mkStsdAudio())))))
+        )
+      );
+      const ftyp = buildBox('ftyp', new Uint8Array([0x6d, 0x70, 0x34, 0x32, 0, 0, 0, 0]));
+      const syntheticMp4 = concat(ftyp, moov);
+
+      const inspected = inspectMp4TracksFromBytes(syntheticMp4, { totalBytes: syntheticMp4.byteLength, contentType: 'video/mp4' });
+      check(
+        inspected.valid &&
+          inspected.hasVideoTrack &&
+          inspected.hasAudioTrack &&
+          inspected.videoCodecs.includes('avc1') &&
+          inspected.audioCodecs.includes('mp4a') &&
+          inspected.width === 1080 &&
+          inspected.height === 1920 &&
+          inspected.isVertical === true &&
+          inspected.channelCount === 2 &&
+          inspected.sampleRate === 48000 &&
+          inspected.durationSeconds === 32,
+        'inspectMp4TracksFromBytes extracts vertical dimensions, video/audio codecs, stereo channels, and sample rate'
+      );
+
+      const { rawDb, d1 } = makeFreshSqliteD1();
+      setD1Database(d1);
+      Repository.resetDemo();
+      const origVerifyFetch = globalThis.fetch;
+      let pollCount = 0;
+      let insertCalls = 0;
+      try {
+        const job = await Repository.addUploadJob({
+          id: 'job_verify_11f1',
+          reel_id: 'reel_Verify11F1',
+          shortcode: 'Verify11F1',
+          account_username: 'zackdfilms',
+          caption: 'Original Instagram Caption #11F1',
+          original_caption: 'Original Instagram Caption #11F1',
+          original_reel_url: 'https://www.instagram.com/reel/Verify11F1/',
+          drive_file_id: 'drv_verify_11f1',
+          drive_file_url: 'https://drive.google.com/file/d/drv_verify_11f1/view',
+          youtube_video_id: 'yt_11f1_ok',
+          youtube_video_url: 'https://youtube.com/shorts/yt_11f1_ok',
+          youtube_privacy_status: 'private',
+          status: 'COMPLETED',
+          rights_confirmed: true,
+          rights_status: 'RIGHTS_CONFIRMED',
+          rights_evidence: 'Operator verified',
+          ai_youtube_title: 'Studio Experiment Demonstrating Light Refraction',
+          ai_youtube_description: 'Independent explanation of curved beam optics across a clear vessel. #Shorts #Optics #Physics',
+          ai_hashtags_json: JSON.stringify(['#Shorts', '#Optics', '#Physics']),
+          ai_keywords_json: JSON.stringify(['light refraction', 'optics demo', 'studio physics']),
+          ai_youtube_category: 'Science & Technology',
+          ai_youtube_category_id: '28',
+          ai_model: 'gemini-3.5-flash-lite',
+          ai_generation_status: 'COMPLETED',
+          ai_originality_status: 'PASSED',
+          ai_similarity_score: 0,
+        });
+
+        globalThis.fetch = (async (url: any) => {
+          const u = String(url);
+          if (u.includes('upload/youtube')) {
+            insertCalls++;
+            return new Response('{}', { status: 500 });
+          }
+          if (u.includes('drive/v3/files/drv_verify_11f1?alt=media')) {
+            return new Response(Buffer.from(syntheticMp4), {
+              status: 206,
+              headers: {
+                'Content-Type': 'video/mp4',
+                'Content-Range': `bytes 0-${syntheticMp4.byteLength - 1}/${syntheticMp4.byteLength}`,
+              },
+            });
+          }
+          if (u.includes('youtube/v3/videos')) {
+            pollCount++;
+            if (pollCount === 1) {
+              return new Response(
+                JSON.stringify({
+                  items: [{
+                    id: 'yt_11f1_ok',
+                    snippet: {
+                      title: 'Studio Experiment Demonstrating Light Refraction',
+                      description: 'Independent explanation of curved beam optics across a clear vessel. #Shorts #Optics #Physics',
+                      categoryId: '28',
+                      tags: ['light refraction', 'optics demo', 'studio physics'],
+                    },
+                    status: { privacyStatus: 'private', uploadStatus: 'uploaded' },
+                    processingDetails: { processingStatus: 'processing' },
+                    contentDetails: {},
+                  }],
+                }),
+                { status: 200 }
+              );
+            }
+            return new Response(
+              JSON.stringify({
+                items: [{
+                  id: 'yt_11f1_ok',
+                  snippet: {
+                    title: 'Studio Experiment Demonstrating Light Refraction',
+                    description: 'Independent explanation of curved beam optics across a clear vessel. #Shorts #Optics #Physics',
+                    categoryId: '28',
+                    tags: ['light refraction', 'optics demo', 'studio physics'],
+                  },
+                  status: { privacyStatus: 'private', uploadStatus: 'processed' },
+                  processingDetails: { processingStatus: 'succeeded' },
+                  contentDetails: { duration: 'PT32S' },
+                  fileDetails: {
+                    videoStreams: [{ codec: 'h264', widthPixels: 1080, heightPixels: 1920, frameRateFps: 30 }],
+                    audioStreams: [{ codec: 'aac', channelCount: 2 }],
+                  },
+                  player: { embedHtml: '<iframe width="1080" height="1920" src="https://www.youtube.com/embed/yt_11f1_ok"></iframe>' },
+                }],
+              }),
+              { status: 200 }
+            );
+          }
+          throw new Error(`Unexpected verify fetch URL: ${u}`);
+        }) as any;
+
+        const verifyRes = await PipelineService.verifyPublishedUpload(job.id, {
+          maxPollAttempts: 3,
+          skipDelay: true,
+          driveToken: 'drv_tok',
+          youtubeToken: 'yt_tok',
+        });
+
+        check(
+          pollCount === 2 && insertCalls === 0,
+          'verifyPublishedUpload retries read-only videos.list during processing and never calls videos.insert'
+        );
+        check(
+          verifyRes.driveInspection.hasAudioTrack &&
+            verifyRes.driveInspection.audioCodecs.includes('mp4a') &&
+            verifyRes.youtubeInspection.processingStatus === 'succeeded' &&
+            verifyRes.youtubeInspection.durationSeconds === 32 &&
+            verifyRes.youtubeInspection.isVertical === true &&
+            verifyRes.youtubeInspection.shortsEligible === true &&
+            verifyRes.youtubeInspection.fileAudioStreams[0]?.codec === 'aac',
+          'verifyPublishedUpload verifies Drive audio+video tracks and YouTube post-transcoding Shorts eligibility'
+        );
+        check(
+          verifyRes.metadataComparison.titleMatches === true &&
+            verifyRes.metadataComparison.descriptionMatches === true &&
+            verifyRes.metadataComparison.categoryMatches === true &&
+            verifyRes.metadataComparison.visibilityIsPrivate === true &&
+            verifyRes.metadataComparison.originalCaptionReused === false,
+          'verifyPublishedUpload confirms saved metadata matches YouTube upload with private visibility and 0 caption reuse'
+        );
+
+        // Verify fallback when YouTube rejects fileDetails/processingDetails (403)
+        let fbCalls = 0;
+        globalThis.fetch = (async (url: any) => {
+          fbCalls++;
+          const u = String(url);
+          if (u.includes('processingDetails')) {
+            return new Response('Forbidden', { status: 403 });
+          }
+          return new Response(
+            JSON.stringify({
+              items: [{
+                id: 'yt_11f1_ok',
+                snippet: { title: 'Test', description: 'Desc', categoryId: '28' },
+                status: { privacyStatus: 'private', uploadStatus: 'processed' },
+                contentDetails: { duration: 'PT19S' },
+                player: { embedHtml: '<iframe width="405" height="720"></iframe>' },
+              }],
+            }),
+            { status: 200 }
+          );
+        }) as any;
+        const fbDetails = await YouTubeService.getVideoDetails('yt_11f1_ok', 'yt_tok');
+        check(
+          fbCalls === 2 && fbDetails.durationSeconds === 19 && fbDetails.isVertical === true && fbDetails.shortsEligible === true,
+          'YouTubeService.getVideoDetails gracefully falls back to core parts if fileDetails returns 403'
+        );
+      } finally {
+        globalThis.fetch = origVerifyFetch;
         setD1Database(null);
         rawDb.close();
       }

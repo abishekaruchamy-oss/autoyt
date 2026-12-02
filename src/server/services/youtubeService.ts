@@ -572,13 +572,29 @@ export class YouTubeService {
     embedHtml: string | null;
     privacyStatus: string;
     uploadStatus: string;
+    processingStatus: string | null;
+    processingFailureReason: string | null;
+    width: number | null;
+    height: number | null;
+    isVertical: boolean | null;
+    shortsEligible: boolean | null;
+    fileVideoStreams: Array<{ codec?: string; widthPixels?: number; heightPixels?: number; frameRateFps?: number; bitrateBps?: string }>;
+    fileAudioStreams: Array<{ codec?: string; channelCount?: number; bitrateBps?: string }>;
   }> {
-    const url = `https://www.googleapis.com/youtube/v3/videos?part=snippet,status,contentDetails,player&id=${encodeURIComponent(
+    const fullUrl = `https://www.googleapis.com/youtube/v3/videos?part=snippet,status,contentDetails,player,processingDetails,fileDetails&id=${encodeURIComponent(
       videoId
     )}`;
-    const res = await fetch(url, {
+    let res = await fetch(fullUrl, {
       headers: { Authorization: `Bearer ${accessToken}` },
     });
+    if (!res.ok && (res.status === 400 || res.status === 403)) {
+      const fallbackUrl = `https://www.googleapis.com/youtube/v3/videos?part=snippet,status,contentDetails,player&id=${encodeURIComponent(
+        videoId
+      )}`;
+      res = await fetch(fallbackUrl, {
+        headers: { Authorization: `Bearer ${accessToken}` },
+      });
+    }
     if (!res.ok) {
       const err = await res.text();
       throw new Error(`Failed to fetch YouTube video details: ${err}`);
@@ -599,6 +615,29 @@ export class YouTubeService {
         durationSeconds = Math.round(hrs * 3600 + mins * 60 + secs);
       }
     }
+
+    const fileVideoStreams = Array.isArray(item.fileDetails?.videoStreams) ? item.fileDetails.videoStreams : [];
+    const fileAudioStreams = Array.isArray(item.fileDetails?.audioStreams) ? item.fileDetails.audioStreams : [];
+    const embedHtml: string | null = item.player?.embedHtml || null;
+
+    let width: number | null =
+      typeof fileVideoStreams[0]?.widthPixels === 'number' ? fileVideoStreams[0].widthPixels : null;
+    let height: number | null =
+      typeof fileVideoStreams[0]?.heightPixels === 'number' ? fileVideoStreams[0].heightPixels : null;
+
+    if ((width === null || height === null) && embedHtml) {
+      const wMatch = embedHtml.match(/\bwidth=["'](\d+)["']/i);
+      const hMatch = embedHtml.match(/\bheight=["'](\d+)["']/i);
+      if (wMatch && hMatch) {
+        width = Number(wMatch[1]);
+        height = Number(hMatch[1]);
+      }
+    }
+
+    const isVertical = width !== null && height !== null && width > 0 && height > 0 ? height >= width : null;
+    const shortsEligible =
+      durationSeconds !== null ? durationSeconds > 0 && durationSeconds <= 60 && isVertical !== false : null;
+
     return {
       id: item.id,
       title: item.snippet?.title || '',
@@ -608,9 +647,17 @@ export class YouTubeService {
       tags: Array.isArray(item.snippet?.tags) ? item.snippet.tags : [],
       duration: isoDuration,
       durationSeconds,
-      embedHtml: item.player?.embedHtml || null,
+      embedHtml,
       privacyStatus: item.status?.privacyStatus || '',
       uploadStatus: item.status?.uploadStatus || '',
+      processingStatus: item.processingDetails?.processingStatus || null,
+      processingFailureReason: item.processingDetails?.processingFailureReason || null,
+      width,
+      height,
+      isVertical,
+      shortsEligible,
+      fileVideoStreams,
+      fileAudioStreams,
     };
   }
 

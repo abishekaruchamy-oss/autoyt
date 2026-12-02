@@ -263,6 +263,9 @@ export function UploadHistoryTable({
     if (search.trim()) {
       const q = search.toLowerCase();
       return (
+        (job.ai_youtube_title || '').toLowerCase().includes(q) ||
+        (job.shortcode || '').toLowerCase().includes(q) ||
+        (job.youtube_video_id || '').toLowerCase().includes(q) ||
         job.caption.toLowerCase().includes(q) ||
         job.account_username.toLowerCase().includes(q) ||
         job.reel_id.toLowerCase().includes(q)
@@ -418,6 +421,8 @@ export function UploadHistoryTable({
                 filteredJobs.map((job) => {
                   const badge = getJobStatusBadge(job.status, job.error_details);
                   const isRetrying = retryingId === job.id;
+                  const jobShortcode = job.shortcode || job.reel_id.replace(/^reel_/, '');
+                  const ytVisibility = (job.youtube_privacy_status || '').toUpperCase();
 
                   return (
                     <tr key={job.id} className="hover:bg-zinc-800/30 transition-colors">
@@ -440,6 +445,11 @@ export function UploadHistoryTable({
                               IG: {job.original_caption || job.caption || 'No caption available'}
                             </p>
                             <div className="flex flex-wrap items-center gap-2 mt-1">
+                              {jobShortcode && (
+                                <span className="px-1.5 py-0.5 rounded bg-zinc-800/90 border border-zinc-700 text-zinc-200 font-mono text-[10px] font-semibold">
+                                  #{jobShortcode}
+                                </span>
+                              )}
                               <a
                                 href={job.original_reel_url}
                                 target="_blank"
@@ -531,16 +541,31 @@ export function UploadHistoryTable({
                       {/* YouTube Shorts Link */}
                       <td className="py-4 px-4 whitespace-nowrap">
                         {job.youtube_video_url ? (
-                          <a
-                            href={job.youtube_video_url}
-                            target="_blank"
-                            rel="noreferrer"
-                            className="inline-flex items-center gap-1.5 text-xs text-red-400 hover:text-red-300 font-semibold"
-                          >
-                            <UploadCloud className="w-3.5 h-3.5" />
-                            <span>YouTube Short</span>
-                            <ExternalLink className="w-2.5 h-2.5" />
-                          </a>
+                          <div className="flex flex-wrap items-center gap-1.5">
+                            <a
+                              href={job.youtube_video_url}
+                              target="_blank"
+                              rel="noreferrer"
+                              className="inline-flex items-center gap-1.5 text-xs text-red-400 hover:text-red-300 font-semibold"
+                            >
+                              <UploadCloud className="w-3.5 h-3.5" />
+                              <span>YouTube Short</span>
+                              <ExternalLink className="w-2.5 h-2.5" />
+                            </a>
+                            {ytVisibility && (
+                              <span
+                                className={`px-1.5 py-0.5 rounded border text-[10px] font-bold uppercase ${
+                                  ytVisibility === 'PRIVATE'
+                                    ? 'bg-amber-500/10 border-amber-500/30 text-amber-300'
+                                    : ytVisibility === 'UNLISTED'
+                                    ? 'bg-blue-500/10 border-blue-500/30 text-blue-300'
+                                    : 'bg-emerald-500/10 border-emerald-500/30 text-emerald-300'
+                                }`}
+                              >
+                                {ytVisibility}
+                              </span>
+                            )}
+                          </div>
                         ) : (
                           <span className="text-zinc-500 text-[11px]">Not uploaded</span>
                         )}
@@ -660,6 +685,8 @@ export function UploadHistoryTable({
           filteredJobs.map((job) => {
             const badge = getJobStatusBadge(job.status, job.error_details);
             const isRetrying = retryingId === job.id;
+            const jobShortcode = job.shortcode || job.reel_id.replace(/^reel_/, '');
+            const ytVisibility = (job.youtube_privacy_status || '').toUpperCase();
 
             return (
               <div
@@ -675,19 +702,38 @@ export function UploadHistoryTable({
                   </div>
                   <div className="flex-1 min-w-0">
                     <div className="flex items-center justify-between gap-2 mb-1">
-                      <span className="font-bold text-xs text-white">@{job.account_username}</span>
+                      <div className="flex items-center gap-1.5 min-w-0">
+                        <span className="font-bold text-xs text-white truncate">@{job.account_username}</span>
+                        {jobShortcode && (
+                          <span className="px-1.5 py-0.5 rounded bg-zinc-800 border border-zinc-700 text-zinc-200 font-mono text-[10px]">
+                            #{jobShortcode}
+                          </span>
+                        )}
+                      </div>
                       <span
                         className={`inline-flex items-center px-2 py-0.5 rounded-full text-[10px] font-semibold border ${badge.bg} ${badge.text} ${badge.border}`}
                       >
                         {badge.label}
                       </span>
                     </div>
-                    <p className="text-xs text-zinc-300 line-clamp-2 leading-relaxed">
-                      {job.caption || 'No caption'}
+                    {job.ai_youtube_title && (
+                      <p className="text-xs font-semibold text-white line-clamp-1">
+                        {job.ai_youtube_title}
+                      </p>
+                    )}
+                    <p className="text-[11px] text-zinc-400 line-clamp-2 leading-relaxed">
+                      IG: {job.original_caption || job.caption || 'No caption'}
                     </p>
-                    <span className="text-[10px] text-zinc-400 mt-1 block">
-                      {formatRelativeTime(job.created_at)}
-                    </span>
+                    <div className="flex flex-wrap items-center gap-1.5 mt-1">
+                      <span className="text-[10px] text-zinc-400">
+                        {formatRelativeTime(job.created_at)}
+                      </span>
+                      {ytVisibility && job.youtube_video_url && (
+                        <span className="px-1.5 py-0.5 rounded bg-amber-500/10 border border-amber-500/30 text-amber-300 text-[9px] font-bold uppercase">
+                          {ytVisibility}
+                        </span>
+                      )}
+                    </div>
                   </div>
                 </div>
 

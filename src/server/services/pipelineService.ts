@@ -48,6 +48,7 @@ import {
   AiMetadataCoordinator,
   resolveGeminiApiKey,
 } from './aiMetadataCoordinator';
+import { MetadataOriginalityValidator } from '../metadata/originalityValidator';
 import { GlobalDuplicatePreventionService } from './globalDuplicatePreventionService';
 import { GlobalPublishingGateService } from './globalPublishingGateService';
 import { UnifiedIngestionService } from '../ingestion/unifiedIngestion';
@@ -2922,6 +2923,7 @@ export class PipelineService {
       );
     }
 
+    let inspectedDriveTracks: Awaited<ReturnType<typeof inspectMp4TracksFromUrl>> | null = null;
     try {
       await verifyMp4ContainerSignature(
         GoogleDriveService.getMediaDownloadUrl(driveRes.fileId),
@@ -2931,6 +2933,7 @@ export class PipelineService {
         GoogleDriveService.getMediaDownloadUrl(driveRes.fileId),
         GoogleDriveService.getAuthHeaders(params.driveToken)
       );
+      inspectedDriveTracks = driveTracks;
       if (driveTracks.hasMoov && (!driveTracks.hasVideoTrack || !driveTracks.hasAudioTrack)) {
         throw new Error(
           `[MISSING_AUDIO_TRACK] Archived Drive file ${driveRes.fileId} lacks verified audio+video tracks.`
@@ -2969,6 +2972,14 @@ export class PipelineService {
         sizeBytes: driveMeta.sizeBytes,
         provider: params.usedProvider,
         muxedAudio: Boolean(params.sourceAudioUrlToArchive),
+        alreadyMuxedProgressive: !params.sourceAudioUrlToArchive && Boolean(inspectedDriveTracks?.hasAudioTrack),
+        hasVideoTrack: inspectedDriveTracks?.hasVideoTrack ?? null,
+        hasAudioTrack: inspectedDriveTracks?.hasAudioTrack ?? null,
+        videoCodecs: inspectedDriveTracks?.videoCodecs ?? [],
+        audioCodecs: inspectedDriveTracks?.audioCodecs ?? [],
+        width: inspectedDriveTracks?.width ?? null,
+        height: inspectedDriveTracks?.height ?? null,
+        durationSeconds: inspectedDriveTracks?.durationSeconds ?? null,
         redactedSource: redactMediaUrl(params.sourceUrlToArchive),
       }
     );
@@ -3354,5 +3365,298 @@ export class PipelineService {
         },
       };
     }
+  }
+
+  /**
+   * Read-only post-upload verification of a published UploadJob:
+   * - Performs bounded MP4 container/codec/dimension/audio inspection on the archived Google Drive file (0 local SSD writes).
+   * - Queries YouTube Data API v3 (`videos.list` with bounded backoff retries) — NEVER calls `videos.insert` or re-uploads.
+   * - Compares saved validated metadata (`upload_jobs` + `video_ai_metadata`) with uploaded YouTube metadata and verifies IG caption non-reuse.
+   */
+  static async verifyPublishedUpload(
+    jobId: string,
+    options?: {
+      maxPollAttempts?: number;
+      skipDelay?: boolean;
+      driveToken?: string;
+      youtubeToken?: string;
+    }
+  ): Promise<{
+    jobId: string;
+    shortcode: string;
+    driveFileId: string | null;
+    youtubeVideoId: string | null;
+    youtubeVideoUrl: string | null;
+    driveInspection: {
+      checked: boolean;
+      valid: boolean;
+      hasMoov: boolean;
+      hasVideoTrack: boolean;
+      hasAudioTrack: boolean;
+      videoCodecs: string[];
+      audioCodecs: string[];
+      channelCount: number | null;
+      sampleRate: number | null;
+      width: number | null;
+      height: number | null;
+      aspectRatio: string | null;
+      isVertical: boolean | null;
+      durationSeconds: number | null;
+      totalBytes: number | null;
+      error: string | null;
+    };
+    youtubeInspection: {
+      checked: boolean;
+      pollAttempts: number;
+      processingStatus: string | null;
+      processingFailureReason: string | null;
+      uploadStatus: string | null;
+      privacyStatus: string | null;
+      duration: string | null;
+      durationSeconds: number | null;
+      width: number | null;
+      height: number | null;
+      isVertical: boolean | null;
+      shortsEligible: boolean | null;
+      embedHtmlPresent: boolean;
+      fileVideoStreams: Array<{ codec?: string; widthPixels?: number; heightPixels?: number; frameRateFps?: number; bitrateBps?: string }>;
+      fileAudioStreams: Array<{ codec?: string; channelCount?: number; bitrateBps?: string }>;
+      title: string | null;
+      description: string | null;
+      tags: string[];
+      categoryId: string | null;
+      error: string | null;
+    };
+    metadataComparison: {
+      videoAiMetadataTablePresent: boolean;
+      originalCaption: string | null;
+      savedTitle: string | null;
+      savedDescription: string | null;
+      savedHashtags: string[];
+      savedKeywords: string[];
+      savedCategory: string | null;
+      savedCategoryId: string | null;
+      savedAiModel: string | null;
+      originalityStatus: string | null;
+      similarityScore: number | null;
+      titleMatches: boolean | null;
+      descriptionMatches: boolean | null;
+      categoryMatches: boolean | null;
+      visibilityIsPrivate: boolean | null;
+      originalCaptionReused: boolean;
+      originalityReasons: string[];
+    };
+  }> {
+    const job = await Repository.getUploadJobById(jobId);
+    if (!job) {
+      throw new Error(`Upload job ${jobId} not found.`);
+    }
+    const shortcode = job.shortcode || job.reel_id.replace(/^reel_/, '');
+
+    // 1. Bounded Google Drive MP4 inspection (zero local SSD writes)
+    let driveInspection = {
+      checked: false,
+      valid: false,
+      hasMoov: false,
+      hasVideoTrack: false,
+      hasAudioTrack: false,
+      videoCodecs: [] as string[],
+      audioCodecs: [] as string[],
+      channelCount: null as number | null,
+      sampleRate: null as number | null,
+      width: null as number | null,
+      height: null as number | null,
+      aspectRatio: null as string | null,
+      isVertical: null as boolean | null,
+      durationSeconds: null as number | null,
+      totalBytes: null as number | null,
+      error: null as string | null,
+    };
+
+    if (job.drive_file_id) {
+      try {
+        const driveToken = options?.driveToken || (await getValidDriveAccessToken());
+        const tracks = await inspectMp4TracksFromUrl(
+          GoogleDriveService.getMediaDownloadUrl(job.drive_file_id),
+          GoogleDriveService.getAuthHeaders(driveToken)
+        );
+        driveInspection = {
+          checked: true,
+          valid: tracks.valid,
+          hasMoov: tracks.hasMoov,
+          hasVideoTrack: tracks.hasVideoTrack,
+          hasAudioTrack: tracks.hasAudioTrack,
+          videoCodecs: tracks.videoCodecs,
+          audioCodecs: tracks.audioCodecs,
+          channelCount: tracks.channelCount ?? null,
+          sampleRate: tracks.sampleRate ?? null,
+          width: tracks.width ?? null,
+          height: tracks.height ?? null,
+          aspectRatio: tracks.aspectRatio ?? null,
+          isVertical: tracks.isVertical ?? null,
+          durationSeconds: tracks.durationSeconds ?? null,
+          totalBytes: tracks.totalBytes ?? null,
+          error: tracks.error ?? null,
+        };
+      } catch (err) {
+        driveInspection.checked = true;
+        driveInspection.error = (err as Error).message || 'Failed to inspect Drive MP4.';
+      }
+    }
+
+    // 2. Bounded backoff YouTube Data API v3 read-only inspection (NEVER calls videos.insert)
+    const maxAttempts = Math.min(Math.max(options?.maxPollAttempts ?? 3, 1), 4);
+    const backoffDelays = [0, 1500, 2500, 3500];
+    let ytDetails: Awaited<ReturnType<typeof YouTubeService.getVideoDetails>> | null = null;
+    let ytPollAttempts = 0;
+    let ytError: string | null = null;
+
+    if (job.youtube_video_id) {
+      try {
+        const ytToken = options?.youtubeToken || (await getValidYouTubeAccessToken());
+        for (let attempt = 0; attempt < maxAttempts; attempt++) {
+          const waitMs = options?.skipDelay ? 0 : (backoffDelays[attempt] ?? 2000);
+          if (waitMs > 0) {
+            await new Promise((r) => setTimeout(r, waitMs));
+          }
+          ytPollAttempts++;
+          ytDetails = await YouTubeService.getVideoDetails(job.youtube_video_id, ytToken);
+          const stillProcessing =
+            ytDetails.processingStatus === 'processing' || ytDetails.durationSeconds === null;
+          if (!stillProcessing) {
+            break;
+          }
+        }
+      } catch (err) {
+        ytError = (err as Error).message || 'Failed to inspect YouTube video details.';
+      }
+    }
+
+    const youtubeInspection = {
+      checked: Boolean(job.youtube_video_id),
+      pollAttempts: ytPollAttempts,
+      processingStatus: ytDetails?.processingStatus ?? null,
+      processingFailureReason: ytDetails?.processingFailureReason ?? null,
+      uploadStatus: ytDetails?.uploadStatus ?? null,
+      privacyStatus: ytDetails?.privacyStatus ?? null,
+      duration: ytDetails?.duration ?? null,
+      durationSeconds: ytDetails?.durationSeconds ?? null,
+      width: ytDetails?.width ?? null,
+      height: ytDetails?.height ?? null,
+      isVertical: ytDetails?.isVertical ?? null,
+      shortsEligible: ytDetails?.shortsEligible ?? null,
+      embedHtmlPresent: Boolean(ytDetails?.embedHtml),
+      fileVideoStreams: ytDetails?.fileVideoStreams ?? [],
+      fileAudioStreams: ytDetails?.fileAudioStreams ?? [],
+      title: ytDetails?.title ?? null,
+      description: ytDetails?.description ?? null,
+      tags: ytDetails?.tags ?? [],
+      categoryId: ytDetails?.categoryId ?? null,
+      error: ytError,
+    };
+
+    // 3. Compare saved metadata (`video_ai_metadata` / `upload_jobs`) vs actual YouTube metadata
+    const videoAiRow = job.drive_file_id
+      ? await Repository.getVideoAiMetadata(job.drive_file_id).catch(() => null)
+      : null;
+    const savedHashtags = AiMetadataCoordinator.parseStringArray(
+      videoAiRow?.hashtags_json ?? job.ai_hashtags_json
+    );
+    const savedKeywords = AiMetadataCoordinator.parseStringArray(
+      videoAiRow?.keywords_json ?? job.ai_keywords_json
+    );
+    const savedTitle = videoAiRow?.title ?? job.ai_youtube_title ?? null;
+    const savedDescription = videoAiRow?.description ?? job.ai_youtube_description ?? null;
+    const savedCategory = videoAiRow?.youtube_category ?? job.ai_youtube_category ?? null;
+    const savedCategoryId = videoAiRow?.youtube_category_id ?? job.ai_youtube_category_id ?? null;
+    const savedAiModel = videoAiRow?.ai_model ?? job.ai_model ?? null;
+    const originalCaption =
+      videoAiRow?.original_caption ?? job.original_caption ?? job.caption ?? null;
+
+    const origCheck = MetadataOriginalityValidator.validate({
+      originalCaption,
+      title: savedTitle || '',
+      description: savedDescription || '',
+      hashtags: savedHashtags.length >= 3 ? savedHashtags : ['#shorts', '#painting', '#creativity'],
+      keywords: savedKeywords,
+    });
+
+    const normalizeText = (s?: string | null) => (s || '').trim().replace(/\r\n/g, '\n');
+    const titleMatches =
+      ytDetails && savedTitle ? normalizeText(ytDetails.title) === normalizeText(savedTitle) : null;
+    const descriptionMatches =
+      ytDetails && savedDescription
+        ? normalizeText(ytDetails.description) === normalizeText(savedDescription)
+        : null;
+    const categoryMatches =
+      ytDetails && savedCategoryId ? ytDetails.categoryId === savedCategoryId : null;
+
+    // Persist non-destructive telemetry updates when verified
+    const telemetryUpdates: Record<string, any> = {};
+    if (ytDetails?.privacyStatus) {
+      telemetryUpdates.youtube_privacy_status = ytDetails.privacyStatus;
+    }
+    const verifiedDuration = ytDetails?.durationSeconds ?? driveInspection.durationSeconds;
+    if (verifiedDuration && !job.media_duration_seconds) {
+      telemetryUpdates.media_duration_seconds = verifiedDuration;
+    }
+    if (Object.keys(telemetryUpdates).length > 0) {
+      await Repository.updateUploadJob(job.id, telemetryUpdates).catch(() => null);
+    }
+
+    await Repository.logActivity(
+      'JOB_DIAGNOSED',
+      `Post-upload verification for Reel #${shortcode}: Drive audio=${driveInspection.hasAudioTrack}, YouTube status=${youtubeInspection.processingStatus || youtubeInspection.uploadStatus || 'checked'}, duration=${youtubeInspection.durationSeconds ?? driveInspection.durationSeconds ?? 'unknown'}s, shortsEligible=${youtubeInspection.shortsEligible}, privacy=${youtubeInspection.privacyStatus || job.youtube_privacy_status || 'unknown'}`,
+      job.account_username,
+      {
+        jobId: job.id,
+        shortcode,
+        driveFileId: job.drive_file_id,
+        youtubeVideoId: job.youtube_video_id,
+        driveAudioTrack: driveInspection.hasAudioTrack,
+        driveVideoCodecs: driveInspection.videoCodecs,
+        driveAudioCodecs: driveInspection.audioCodecs,
+        driveDimensions:
+          driveInspection.width && driveInspection.height
+            ? `${driveInspection.width}x${driveInspection.height}`
+            : null,
+        youtubeProcessingStatus: youtubeInspection.processingStatus,
+        youtubeUploadStatus: youtubeInspection.uploadStatus,
+        youtubeDurationSeconds: youtubeInspection.durationSeconds,
+        youtubeShortsEligible: youtubeInspection.shortsEligible,
+        youtubePrivacyStatus: youtubeInspection.privacyStatus,
+        titleMatches,
+        descriptionMatches,
+      }
+    );
+
+    return {
+      jobId: job.id,
+      shortcode,
+      driveFileId: job.drive_file_id,
+      youtubeVideoId: job.youtube_video_id,
+      youtubeVideoUrl: job.youtube_video_url,
+      driveInspection,
+      youtubeInspection,
+      metadataComparison: {
+        videoAiMetadataTablePresent: Boolean(videoAiRow),
+        originalCaption,
+        savedTitle,
+        savedDescription,
+        savedHashtags,
+        savedKeywords,
+        savedCategory,
+        savedCategoryId,
+        savedAiModel,
+        originalityStatus: videoAiRow?.originality_status ?? job.ai_originality_status ?? null,
+        similarityScore: videoAiRow?.similarity_score ?? job.ai_similarity_score ?? origCheck.similarityScore,
+        titleMatches,
+        descriptionMatches,
+        categoryMatches,
+        visibilityIsPrivate: ytDetails ? ytDetails.privacyStatus === 'private' : null,
+        originalCaptionReused: !origCheck.passed,
+        originalityReasons: origCheck.reasons,
+      },
+    };
   }
 }

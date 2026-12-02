@@ -38,6 +38,10 @@ export interface Mp4TrackSummary {
   codecs: string[];
   timescale: number;
   duration: number;
+  width?: number;
+  height?: number;
+  channelCount?: number;
+  sampleRate?: number;
 }
 
 export interface Mp4TrackInspectionResult {
@@ -52,6 +56,12 @@ export interface Mp4TrackInspectionResult {
   videoCodecs: string[];
   audioCodecs: string[];
   tracks: Mp4TrackSummary[];
+  width?: number;
+  height?: number;
+  aspectRatio?: string | null;
+  isVertical?: boolean | null;
+  channelCount?: number;
+  sampleRate?: number;
   isFragmentedDash: boolean;
   totalBytes?: number;
   durationSeconds?: number;
@@ -90,6 +100,10 @@ function readUInt32BE(buf: Uint8Array, offset: number): number {
       buf[offset + 3]) >>>
     0
   );
+}
+
+function readUInt16BE(buf: Uint8Array, offset: number): number {
+  return ((buf[offset] << 8) | buf[offset + 1]) >>> 0;
 }
 
 function writeUInt32BE(buf: Uint8Array, offset: number, value: number): void {
@@ -448,17 +462,39 @@ function parseMoovBoxResult(
   const audioTrackIds: number[] = [];
   const videoCodecs: string[] = [];
   const audioCodecs: string[] = [];
+  let primaryWidth: number | undefined;
+  let primaryHeight: number | undefined;
+  let primaryChannelCount: number | undefined;
+  let primarySampleRate: number | undefined;
 
   for (const trakBox of moovChildren.filter((b) => b.type === 'trak')) {
     const trakChildren = parseBoxesInRange(buf, trakBox.payloadStart, trakBox.end);
     const tkhd = trakChildren.find((b) => b.type === 'tkhd');
     let trackId = 0;
+    let tkWidth: number | undefined;
+    let tkHeight: number | undefined;
     if (tkhd && tkhd.end - tkhd.payloadStart >= 16) {
       const version = buf[tkhd.payloadStart];
       if (version === 0 && tkhd.end - tkhd.payloadStart >= 16) {
         trackId = readUInt32BE(buf, tkhd.payloadStart + 12);
+        if (tkhd.end - tkhd.payloadStart >= 84) {
+          const w = readUInt32BE(buf, tkhd.payloadStart + 76) >>> 16;
+          const h = readUInt32BE(buf, tkhd.payloadStart + 80) >>> 16;
+          if (w > 0 && h > 0) {
+            tkWidth = w;
+            tkHeight = h;
+          }
+        }
       } else if (version === 1 && tkhd.end - tkhd.payloadStart >= 24) {
         trackId = readUInt32BE(buf, tkhd.payloadStart + 20);
+        if (tkhd.end - tkhd.payloadStart >= 96) {
+          const w = readUInt32BE(buf, tkhd.payloadStart + 88) >>> 16;
+          const h = readUInt32BE(buf, tkhd.payloadStart + 92) >>> 16;
+          if (w > 0 && h > 0) {
+            tkWidth = w;
+            tkHeight = h;
+          }
+        }
       }
     }
 
@@ -487,6 +523,8 @@ function parseMoovBoxResult(
     }
 
     const codecs: string[] = [];
+    let channelCount: number | undefined;
+    let sampleRate: number | undefined;
     const minf = mdiaChildren.find((b) => b.type === 'minf');
     if (minf) {
       const minfChildren = parseBoxesInRange(buf, minf.payloadStart, minf.end);
@@ -498,20 +536,48 @@ function parseMoovBoxResult(
           const entryBoxes = parseBoxesInRange(buf, stsd.payloadStart + 8, stsd.end);
           for (const entry of entryBoxes) {
             if (entry.type) codecs.push(entry.type);
+            if (handlerType === 'soun' && entry.end - entry.payloadStart >= 28 && !sampleRate) {
+              const ch = readUInt16BE(buf, entry.payloadStart + 16);
+              const sr = readUInt32BE(buf, entry.payloadStart + 24) >>> 16;
+              if (ch > 0 && ch <= 16) channelCount = ch;
+              if (sr >= 8000 && sr <= 192000) sampleRate = sr;
+            }
           }
         }
       }
     }
 
-    tracks.push({ trackId, handlerType, codecs, timescale, duration });
+    tracks.push({
+      trackId,
+      handlerType,
+      codecs,
+      timescale,
+      duration,
+      ...(handlerType === 'vide' && tkWidth && tkHeight ? { width: tkWidth, height: tkHeight } : {}),
+      ...(handlerType === 'soun' && channelCount ? { channelCount } : {}),
+      ...(handlerType === 'soun' && sampleRate ? { sampleRate } : {}),
+    });
     if (handlerType === 'vide') {
       videoTrackIds.push(trackId);
+      if (tkWidth && tkHeight && !primaryWidth) {
+        primaryWidth = tkWidth;
+        primaryHeight = tkHeight;
+      }
       for (const c of codecs) if (!videoCodecs.includes(c)) videoCodecs.push(c);
     } else if (handlerType === 'soun') {
       audioTrackIds.push(trackId);
+      if (channelCount && !primaryChannelCount) primaryChannelCount = channelCount;
+      if (sampleRate && !primarySampleRate) primarySampleRate = sampleRate;
       for (const c of codecs) if (!audioCodecs.includes(c)) audioCodecs.push(c);
     }
   }
+
+  const aspectRatio =
+    primaryWidth && primaryHeight
+      ? `${primaryWidth}x${primaryHeight} (${(primaryWidth / primaryHeight).toFixed(2)})`
+      : null;
+  const isVertical =
+    primaryWidth && primaryHeight ? primaryHeight >= primaryWidth : null;
 
   return {
     valid: true,
@@ -525,6 +591,12 @@ function parseMoovBoxResult(
     videoCodecs,
     audioCodecs,
     tracks,
+    width: primaryWidth,
+    height: primaryHeight,
+    aspectRatio,
+    isVertical,
+    channelCount: primaryChannelCount,
+    sampleRate: primarySampleRate,
     isFragmentedDash: meta.isFragmentedDash || Boolean(mvexBox),
     totalBytes: meta.totalBytes,
     durationSeconds: movieDurationSeconds,
