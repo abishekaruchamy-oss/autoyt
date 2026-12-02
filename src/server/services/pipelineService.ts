@@ -80,6 +80,7 @@ export interface PipelineSyncResult {
 
 export class PipelineService {
   private static manualPublishInFlightIds = new Set<string>();
+  private static submissionInFlightByShortcode = new Map<string, Promise<UploadJob>>();
 
   /**
    * Shared metadata preparation used across Automated Scheduled Publishing and Manual Publish Now.
@@ -200,18 +201,22 @@ export class PipelineService {
       throw new Error('Explicit user confirmation is required on the final preview before Publish Now.');
     }
 
-    const automationLockState = await Repository.getAutomationSettings();
-    if (!automationLockState.manual_publish_enabled) {
-      throw new Error(
-        'MANUAL_PUBLISH_AUTHORIZATION_REQUIRED: Manual Immediate Publishing (Publish Now) authorization is OFF. Explicitly authorize manual publishing before initiating Publish Now.'
-      );
-    }
-
     if (this.manualPublishInFlightIds.has(jobId)) {
       throw new Error('CONCURRENT_PUBLISH_LOCKED: Manual immediate publishing is already in progress for this Reel.');
     }
 
     this.manualPublishInFlightIds.add(jobId);
+
+    const automationLockState = await Repository.getAutomationSettings().catch((err) => {
+      this.manualPublishInFlightIds.delete(jobId);
+      throw err;
+    });
+    if (!automationLockState.manual_publish_enabled) {
+      this.manualPublishInFlightIds.delete(jobId);
+      throw new Error(
+        'MANUAL_PUBLISH_AUTHORIZATION_REQUIRED: Manual Immediate Publishing (Publish Now) authorization is OFF. Explicitly authorize manual publishing before initiating Publish Now.'
+      );
+    }
 
     let activeReservationId: string | undefined;
     let reservationSettled = false;
@@ -332,6 +337,47 @@ export class PipelineService {
         ? 'private'
         : options.visibility || automation.default_visibility || 'private';
 
+      let currentSessionUri: string | undefined;
+      if (job.encrypted_youtube_upload_session_uri) {
+        try {
+          currentSessionUri = decryptToken(job.encrypted_youtube_upload_session_uri);
+        } catch {
+          currentSessionUri = undefined;
+        }
+      }
+
+      if (job.status === 'AMBIGUOUS_UPLOAD') {
+        const minPublishedAtMs = Date.parse(job.created_at || '') || undefined;
+        const recon = await YouTubeService.reconcilePublishedVideoOnChannel(youtubeToken, {
+          expectedTitle: validatedMeta.title,
+          expectedDescription: validatedMeta.description,
+          shortcode,
+          minPublishedAtMs,
+        });
+        if (recon.status === 'FOUND_PUBLISHED' && recon.videoId) {
+          const synced = await this.completeReconciledUpload({
+            job,
+            videoId: recon.videoId,
+            videoUrl: recon.videoUrl,
+            privacyStatus: recon.privacyStatus,
+            authorUsername,
+            reasonNote: `Manual Publish Now reconciled existing channel upload (${recon.videoId}) without duplicate.`,
+            nowMs: options.nowMs,
+          });
+          return {
+            success: true,
+            mode: 'MANUAL_IMMEDIATE',
+            duplicatePrevented: true,
+            job: synced,
+          };
+        }
+        if (!currentSessionUri) {
+          throw new Error(
+            `RECONCILIATION_REQUIRED: Job for Reel #${shortcode} is in AMBIGUOUS_UPLOAD without a resumable session URI and was not found on channel (${recon.status}); refusing blind re-upload.`
+          );
+        }
+      }
+
       // 7. Reserve quota slot in global gate with controlledPauseOverride (bypasses paused schedule & slot clock, still enforces daily/weekly cap & duplicate reel reservation)
       const gate = await GlobalPublishingGateService.evaluateAndReservePublishGate({
         nowMs: options.nowMs,
@@ -375,50 +421,6 @@ export class PipelineService {
         throw new Error(claim.error || `Publish Now blocked by registry lock (${claim.status}).`);
       }
 
-      let currentSessionUri: string | undefined;
-      if (job.encrypted_youtube_upload_session_uri) {
-        try {
-          currentSessionUri = decryptToken(job.encrypted_youtube_upload_session_uri);
-        } catch {
-          currentSessionUri = undefined;
-        }
-      }
-
-      if (job.status === 'AMBIGUOUS_UPLOAD' && !currentSessionUri) {
-        const minPublishedAtMs = Date.parse(job.created_at || '') || undefined;
-        const recon = await YouTubeService.reconcilePublishedVideoOnChannel(youtubeToken, {
-          expectedTitle: validatedMeta.title,
-          expectedDescription: validatedMeta.description,
-          shortcode,
-          minPublishedAtMs,
-        });
-        if (recon.status === 'FOUND_PUBLISHED' && recon.videoId) {
-          await GlobalPublishingGateService.confirmPublishReservation(activeReservationId, {
-            youtubeVideoId: recon.videoId,
-            shortcode,
-            reelId: job.reel_id,
-            driveFileId: job.drive_file_id,
-            confirmedAtMs: options.nowMs,
-          });
-          reservationSettled = true;
-          const synced = await this.completeReconciledUpload({
-            job,
-            videoId: recon.videoId,
-            videoUrl: recon.videoUrl,
-            privacyStatus: recon.privacyStatus,
-            authorUsername,
-            reasonNote: `Manual Publish Now reconciled existing channel upload (${recon.videoId}) without duplicate.`,
-            nowMs: options.nowMs,
-          });
-          return {
-            success: true,
-            mode: 'MANUAL_IMMEDIATE',
-            duplicatePrevented: true,
-            job: synced,
-          };
-        }
-      }
-
       await Repository.updateUploadJob(job.id, {
         status: 'UPLOADING_TO_YOUTUBE',
         publishing_mode: 'MANUAL_IMMEDIATE',
@@ -442,6 +444,8 @@ export class PipelineService {
         }
       );
 
+      let committedYoutubeVideoId: string | null = null;
+      let committedYoutubeVideoUrl: string | null = null;
       try {
         const driveStreamUrl = GoogleDriveService.getMediaDownloadUrl(job.drive_file_id);
         const driveHeaders = GoogleDriveService.getAuthHeaders(driveToken);
@@ -474,6 +478,8 @@ export class PipelineService {
             },
           }
         );
+        committedYoutubeVideoId = ytResult.videoId;
+        committedYoutubeVideoUrl = ytResult.videoUrl;
 
         await Repository.updateUploadJob(job.id, { status: 'VERIFYING_YOUTUBE_PUBLICATION' });
         let verifiedPrivacy = targetVisibility;
@@ -576,15 +582,17 @@ export class PipelineService {
       } catch (uploadErr: any) {
         const errMsg = uploadErr?.message || String(uploadErr);
         const sessionUri = uploadErr?.sessionUri || currentSessionUri;
-        const newStatus = sessionUri ? 'AMBIGUOUS_UPLOAD' : 'FAILED';
+        const newStatus = committedYoutubeVideoId || sessionUri ? 'AMBIGUOUS_UPLOAD' : 'FAILED';
         const enc = sessionUri ? encryptToken(sessionUri) : null;
 
         await Repository.updateUploadJob(job.id, {
           status: newStatus,
           publishing_mode: 'MANUAL_IMMEDIATE',
+          ...(committedYoutubeVideoId ? { youtube_video_id: committedYoutubeVideoId } : {}),
+          ...(committedYoutubeVideoUrl ? { youtube_video_url: committedYoutubeVideoUrl } : {}),
           encrypted_youtube_upload_session_uri: enc,
           error_details: errMsg,
-        });
+        }).catch(() => null);
 
         if (newStatus === 'AMBIGUOUS_UPLOAD') {
           await GlobalDuplicatePreventionService.markReconciliationRequired(
@@ -599,7 +607,7 @@ export class PipelineService {
             reelId: job.reel_id,
             driveFileId: job.drive_file_id,
             nowMs: options.nowMs,
-          });
+          }).catch(() => null);
           reservationSettled = true;
         } else {
           await releaseReservationIfNeeded();
@@ -616,7 +624,7 @@ export class PipelineService {
           `Manual Publish Now failed (${newStatus}) for Reel #${shortcode}: ${errMsg}`,
           authorUsername,
           { jobId: job.id, shortcode, error: errMsg, mode: 'MANUAL_IMMEDIATE' }
-        );
+        ).catch(() => null);
 
         throw uploadErr;
       }
@@ -2111,8 +2119,36 @@ export class PipelineService {
       }
     }
 
-    // 3. Global Deduplication Check across upload_registry, master_reels, and upload_jobs
-    const globalDup = await GlobalDuplicatePreventionService.checkGlobalDuplicate(shortcode);
+    // 3. Serialize concurrent submissions of the same shortcode (same isolate + cross-isolate D1 lease)
+    const inFlightSameReel = this.submissionInFlightByShortcode.get(shortcode);
+    if (inFlightSameReel) {
+      return inFlightSameReel;
+    }
+
+    const executeLocked = async (): Promise<UploadJob> => {
+      const leaseToken = crypto.randomUUID();
+      let acquiredLease = await Repository.tryAcquireSubmissionLease(shortcode, leaseToken, 60000);
+      if (!acquiredLease) {
+        for (let attempt = 0; attempt < 5; attempt++) {
+          await new Promise((r) => setTimeout(r, 100));
+          const winner = await Repository.getUploadJobByShortcode(shortcode);
+          if (winner && winner.status !== 'FAILED') {
+            return winner;
+          }
+        }
+        acquiredLease = await Repository.tryAcquireSubmissionLease(shortcode, leaseToken, 60000);
+        if (!acquiredLease) {
+          const winner = await Repository.getUploadJobByShortcode(shortcode);
+          if (winner && winner.status !== 'FAILED') {
+            return winner;
+          }
+          throw new Error(`Concurrent submission already active for Reel #${shortcode}. Please retry shortly.`);
+        }
+      }
+
+      try {
+        // 3a. Global Deduplication Check across upload_registry, master_reels, and upload_jobs
+        const globalDup = await GlobalDuplicatePreventionService.checkGlobalDuplicate(shortcode);
     if (globalDup.isDuplicate) {
       if (globalDup.status === 'DUPLICATE_ALREADY_PUBLISHED' && globalDup.youtubeVideoId) {
         const existingJob = await Repository.getUploadJobByShortcode(shortcode);
@@ -2546,17 +2582,33 @@ export class PipelineService {
               // Manual-first preparation when schedule is paused:
               // Archive to Google Drive, verify MP4 audio/video, and generate + validate Gemini metadata
               // while strictly blocking any YouTube upload.
-              const archived = await this.archiveVerifiedMediaForJob({
-                jobId: job.id,
-                shortcode,
-                sourceUrlToArchive: resolution.mediaUrl,
-                sourceAudioUrlToArchive: resolution.audioUrl,
-                folderName,
-                driveToken,
-                resolvedUsername,
-                resolvedCaption: cleanCaption,
-                usedProvider: payload.directVideoUrl ? 'USER_DIRECT_STREAM' : resolution.provider,
-              });
+              let archived: { driveFileId: string; driveFileUrl: string; sizeBytes: number };
+              try {
+                archived = await this.archiveVerifiedMediaForJob({
+                  jobId: job.id,
+                  shortcode,
+                  sourceUrlToArchive: resolution.mediaUrl,
+                  sourceAudioUrlToArchive: resolution.audioUrl,
+                  folderName,
+                  driveToken,
+                  resolvedUsername,
+                  resolvedCaption: cleanCaption,
+                  usedProvider: payload.directVideoUrl ? 'USER_DIRECT_STREAM' : resolution.provider,
+                });
+              } catch (prepErr: any) {
+                const prepMsg = prepErr?.message || String(prepErr);
+                const failedPrepJob = await Repository.updateUploadJob(job.id, {
+                  status: 'FAILED',
+                  error_details: prepMsg,
+                });
+                await Repository.logActivity(
+                  'UPLOAD_FAILED',
+                  `Google Drive preparation failed for Reel #${shortcode}: ${prepMsg}`,
+                  resolvedUsername,
+                  { jobId: job.id, shortcode, error: prepMsg }
+                ).catch(() => null);
+                return failedPrepJob || job;
+              }
               await Repository.updateUploadJob(job.id, {
                 original_caption: cleanCaption,
                 media_size_bytes: archived.sizeBytes,
@@ -2873,8 +2925,20 @@ export class PipelineService {
 
         return failedJob!;
       }
+      } finally {
+        await releaseSubReservationIfNeeded();
+      }
+      } finally {
+        await Repository.releaseSubmissionLease(shortcode, leaseToken).catch(() => null);
+      }
+    };
+
+    const runPromise = executeLocked();
+    this.submissionInFlightByShortcode.set(shortcode, runPromise);
+    try {
+      return await runPromise;
     } finally {
-      await releaseSubReservationIfNeeded();
+      this.submissionInFlightByShortcode.delete(shortcode);
     }
   }
 

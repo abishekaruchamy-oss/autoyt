@@ -605,6 +605,52 @@ function parseMoovBoxResult(
 }
 
 /**
+ * Reads at most `maxBytes` from a streaming Range response, immediately canceling
+ * any remainder if an upstream server ignores `Range` and streams more than requested.
+ */
+async function readBoundedRangePrefix(res: Response, maxBytes: number): Promise<Uint8Array> {
+  if (!res.body) {
+    const ab = await res.arrayBuffer();
+    return ab.byteLength > maxBytes ? new Uint8Array(ab.slice(0, maxBytes)) : new Uint8Array(ab);
+  }
+  const reader = res.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  let reachedDone = false;
+  try {
+    while (total < maxBytes) {
+      const { done, value } = await reader.read();
+      if (done) {
+        reachedDone = true;
+        break;
+      }
+      if (!value || value.byteLength === 0) continue;
+      if (total + value.byteLength > maxBytes) {
+        chunks.push(value.subarray(0, maxBytes - total));
+        total = maxBytes;
+        break;
+      }
+      chunks.push(value);
+      total += value.byteLength;
+    }
+    if (!reachedDone) {
+      await reader.cancel().catch(() => {});
+    }
+  } finally {
+    try {
+      reader.releaseLock();
+    } catch {}
+  }
+  const out = new Uint8Array(total);
+  let pos = 0;
+  for (const c of chunks) {
+    out.set(c, pos);
+    pos += c.byteLength;
+  }
+  return out;
+}
+
+/**
  * Inspects MP4 tracks and audio/video presence cleanly from a URL via bounded HTTP Range requests
  * (`<= 320 KB` RAM total, zero full-file downloads, works when `moov` is at head OR tail of the MP4).
  */
@@ -676,7 +722,7 @@ export async function inspectMp4TracksFromUrl(
     };
   }
 
-  const headBytes = new Uint8Array(await headChunkRes.arrayBuffer());
+  const headBytes = await readBoundedRangePrefix(headChunkRes, 262144);
   const totalBytes =
     parseTotalBytesFromContentRange(headChunkRes.headers.get('content-range')) ||
     parseInt(headChunkRes.headers.get('content-length') || '0', 10) ||
@@ -719,7 +765,7 @@ export async function inspectMp4TracksFromUrl(
         signal: AbortSignal.timeout(8000),
       });
       if (!hdrRes.ok) break;
-      const h = new Uint8Array(await hdrRes.arrayBuffer());
+      const h = await readBoundedRangePrefix(hdrRes, 1024);
       if (h.byteLength < 8) break;
       const sz = readUInt32BE(h, 0);
       const tp = readAscii(h, 4, 4);
@@ -745,7 +791,7 @@ export async function inspectMp4TracksFromUrl(
       signal: AbortSignal.timeout(10000),
     });
     if (moovRes.ok) {
-      const moovBytes = new Uint8Array(await moovRes.arrayBuffer());
+      const moovBytes = await readBoundedRangePrefix(moovRes, 1048576);
       const boxes = parseBoxesInRange(moovBytes, 0, moovBytes.byteLength);
       const moovBox = boxes.find((b) => b.type === 'moov');
       if (moovBox && moovBox.end <= moovBytes.byteLength) {
@@ -769,7 +815,7 @@ export async function inspectMp4TracksFromUrl(
       signal: AbortSignal.timeout(10000),
     });
     if (tailRes.ok) {
-      const tailBytes = new Uint8Array(await tailRes.arrayBuffer());
+      const tailBytes = await readBoundedRangePrefix(tailRes, 1048576);
       // Scan tail buffer for valid 'moov' atom alignment
       for (let i = 0; i + 16 < tailBytes.byteLength; i++) {
         if (

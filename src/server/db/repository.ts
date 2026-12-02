@@ -9940,5 +9940,92 @@ export class Repository {
 
     return { state: nextState, consecutiveFailures: nextFailures, openUntilAt };
   }
+
+  /**
+   * Acquires a short cross-isolate lease for a Reel shortcode during submission creation
+   * so concurrent /api/reels/submit requests cannot create duplicate upload_jobs rows.
+   */
+  static async tryAcquireSubmissionLease(
+    shortcode: string,
+    ownerToken: string,
+    ttlMs: number = 60000
+  ): Promise<boolean> {
+    const key = `sub_lock:${shortcode}`;
+    const nowMs = Date.now();
+    const nowIso = new Date(nowMs).toISOString();
+    const openUntilIso = new Date(nowMs + ttlMs).toISOString();
+    const d1 = getD1Database();
+    if (d1) {
+      try {
+        const row = await d1
+          .prepare(`
+            INSERT INTO provider_circuit_breakers (
+              provider_name, state, consecutive_failures, open_until_at,
+              last_failure_type, last_reason, half_open_probe_token, updated_at
+            ) VALUES (?, 'OPEN', 0, ?, 'SUBMISSION_LEASE', 'Concurrent submission lock', ?, ?)
+            ON CONFLICT(provider_name) DO UPDATE SET
+              state = 'OPEN',
+              open_until_at = excluded.open_until_at,
+              half_open_probe_token = excluded.half_open_probe_token,
+              updated_at = excluded.updated_at
+            WHERE provider_circuit_breakers.state = 'CLOSED'
+               OR provider_circuit_breakers.open_until_at IS NULL
+               OR provider_circuit_breakers.open_until_at <= ?
+               OR provider_circuit_breakers.half_open_probe_token = excluded.half_open_probe_token
+            RETURNING half_open_probe_token
+          `)
+          .bind(key, openUntilIso, ownerToken, nowIso, nowIso)
+          .first<{ half_open_probe_token: string }>();
+        return Boolean(row && row.half_open_probe_token === ownerToken);
+      } catch {
+        return true; // Fail open only if circuit table is unavailable in legacy test fixtures
+      }
+    }
+
+    const existing = store.providerCircuitBreakers.get(key);
+    if (
+      !existing ||
+      existing.state === 'CLOSED' ||
+      !existing.open_until_at ||
+      existing.open_until_at <= nowIso ||
+      existing.half_open_probe_token === ownerToken
+    ) {
+      store.providerCircuitBreakers.set(key, {
+        provider_name: key,
+        state: 'OPEN',
+        consecutive_failures: 0,
+        open_until_at: openUntilIso,
+        last_failure_type: 'SUBMISSION_LEASE',
+        last_reason: 'Concurrent submission lock',
+        half_open_probe_token: ownerToken,
+        updated_at: nowIso,
+      });
+      return true;
+    }
+    return false;
+  }
+
+  static async releaseSubmissionLease(shortcode: string, ownerToken: string): Promise<void> {
+    const key = `sub_lock:${shortcode}`;
+    const nowIso = new Date().toISOString();
+    const d1 = getD1Database();
+    if (d1) {
+      try {
+        await d1
+          .prepare(`
+            UPDATE provider_circuit_breakers
+            SET state = 'CLOSED', open_until_at = NULL, half_open_probe_token = NULL, updated_at = ?
+            WHERE provider_name = ? AND half_open_probe_token = ?
+          `)
+          .bind(nowIso, key, ownerToken)
+          .run();
+      } catch {}
+    } else {
+      const existing = store.providerCircuitBreakers.get(key);
+      if (existing && existing.half_open_probe_token === ownerToken) {
+        store.providerCircuitBreakers.delete(key);
+      }
+    }
+  }
 }
 
