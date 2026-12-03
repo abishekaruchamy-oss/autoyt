@@ -1,5 +1,6 @@
 import { NextResponse } from 'next/server';
 import { SequentialSchedulerService } from '@/server/queue/SequentialSchedulerService';
+import { AutomaticPipelineService } from '@/server/services/automaticPipelineService';
 import { requireSchedulerApi } from '@/lib/auth';
 import { NO_STORE_HEADERS } from '@/lib/security';
 
@@ -16,8 +17,11 @@ export async function POST(req: Request) {
     const isTest = process.env.NODE_ENV === 'test';
     const options = isTest ? body.options : undefined;
 
-    const result = await SequentialSchedulerService.processBatchTick(body.batchId, options);
-    return NextResponse.json(result, { headers: NO_STORE_HEADERS });
+    const [result, pipelineTick] = await Promise.all([
+      SequentialSchedulerService.processBatchTick(body.batchId, options),
+      AutomaticPipelineService.processScheduledTick(options),
+    ]);
+    return NextResponse.json({ ...result, pipelineTick }, { headers: NO_STORE_HEADERS });
   } catch (err) {
     return NextResponse.json(
       { success: false, error: err instanceof Error ? err.message : String(err) },

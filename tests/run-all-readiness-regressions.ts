@@ -35,6 +35,10 @@ const suites = [
   'tests/mp4-audio-inspector-and-muxer.test.ts',
   'tests/production-recovery-and-oauth-renewal.test.ts',
   'tests/phase9-ai-metadata-and-manual-publish.test.ts',
+  'tests/phase11e-ingestion-and-rights.test.ts',
+  'tests/phase11g-reliability-audit.test.ts',
+  'tests/phase11i1-rights-migration-and-enforcement.test.ts',
+  'tests/phase11i2-zero-manual-workflow.test.ts',
 ];
 
 async function runCommand(file: string): Promise<{ file: string; code: number; stdout: string; stderr: string }> {

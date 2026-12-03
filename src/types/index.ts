@@ -24,8 +24,48 @@ export type PerReelRightsStatus =
 // Retained for backward compatibility during migration
 export type AccountStatus = 'ACTIVE' | 'EXPIRED' | 'DISCONNECTED' | 'ERROR';
 
+export type SourceAuthorizationScope =
+  | 'CREATOR_CATALOG'
+  | 'EXPLICIT_SOURCE_HANDLE'
+  | 'LICENSED_CATALOG';
+
+export type SourceAuthorizationMethod =
+  | 'CREATOR_OWNED_CHANNEL'
+  | 'WRITTEN_CREATOR_AGREEMENT'
+  | 'LICENSE_CONTRACT'
+  | 'OPERATOR_ATTESTED_CATALOG_SCOPE';
+
+export interface SourceAuthorization {
+  id: string;
+  source_handle: string;
+  source_id?: string | null;
+  profile_url: string;
+  authorization_scope: SourceAuthorizationScope;
+  authorization_method: SourceAuthorizationMethod;
+  operator_identity: string;
+  audit_evidence: string;
+  status: 'ACTIVE' | 'REVOKED';
+  expires_at?: string | null;
+  created_at: string;
+  revoked_at?: string | null;
+  updated_at: string;
+}
+
 export type JobStatus =
-  // Phase 11.0 Durable Stage-Based Pipeline
+  // Phase 11I.2 Complete Automatic State Machine
+  | 'SUBMITTED'
+  | 'RIGHTS_VALIDATED'
+  | 'WAITING_FOR_AUTHORIZATION'
+  | 'MEDIA_RETRIEVED'
+  | 'DRIVE_ARCHIVED'
+  | 'METADATA_VALIDATED'
+  | 'QUEUED_FOR_UPLOAD'
+  | 'UPLOADING'
+  | 'YOUTUBE_PROCESSING'
+  | 'COMPLETED'
+  | 'FAILED_RETRYING'
+  | 'PERMANENTLY_FAILED'
+  // Phase 11.0 / 11E Durable Stage-Based Pipeline
   | 'RECEIVED'
   | 'VALIDATING_URL'
   | 'CHECKING_RIGHTS_POLICY'
@@ -39,12 +79,10 @@ export type JobStatus =
   | 'PREPARING_YOUTUBE_METADATA'
   | 'UPLOADING_TO_YOUTUBE'
   | 'VERIFYING_YOUTUBE_PUBLICATION'
-  | 'COMPLETED'
   | 'FAILED'
   | 'AMBIGUOUS_UPLOAD'
   | 'WAITING_FOR_AUTHORIZED_MEDIA'
   // Legacy aliases retained for compatibility
-  | 'SUBMITTED'
   | 'VALIDATING'
   | 'VERIFYING_UPLOAD'
   | 'DETECTED'
@@ -65,7 +103,9 @@ export interface ReelSubmissionPayload {
   confirmedRights?: boolean;
   rightsEvidence?: string;
   rightsOperatorIdentity?: string;
+  sourceHandle?: string;
   prepareForManualPublish?: boolean;
+  autoQueueWhenScheduleActive?: boolean;
   sandbox?: boolean;
 }
 
@@ -186,6 +226,14 @@ export interface UploadJob {
   rights_decided_at?: string | null;
   rights_operator_identity?: string | null;
   rights_evidence?: string | null;
+  source_authorization_id?: string | null;
+  next_retry_at?: string | null;
+  last_error_code?: string | null;
+  last_error_message?: string | null;
+  permanent_failure_reason?: string | null;
+  auto_recovered?: boolean;
+  processing_lease_token?: string | null;
+  processing_lease_expires_at?: number | null;
   media_source_type?: string;
   resolved_provider?: string | null;
   media_duration_seconds?: number | null;
@@ -317,6 +365,17 @@ export interface DashboardMetrics {
   failed_uploads: number;
   in_progress_uploads: number;
   success_rate: number | null;
+  pipeline_metrics?: {
+    reels_submitted: number;
+    archived_in_drive: number;
+    metadata_generated: number;
+    uploads_in_progress: number;
+    youtube_processing: number;
+    shorts_completed: number;
+    auto_recovered_failures: number;
+    requiring_authorization: number;
+    permanently_failed: number;
+  };
   generated_at: string;
   data_source: 'cloudflare_d1' | 'local_memory';
   is_production: boolean;

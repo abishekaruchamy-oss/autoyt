@@ -57,13 +57,17 @@ export async function POST(request: NextRequest) {
       );
     }
 
-    // 2. Mandatory Explicit Per-Reel Rights Confirmation Check (standing policy does NOT bypass)
-    if (!confirmedRights) {
+    const prepareForManualPublish = Boolean(body.prepareForManualPublish);
+
+    // Explicit rejection (`confirmedRights: false`) always fails closed at submission.
+    // When `confirmedRights` is omitted (normal zero-checkbox UI), backend resolves creator source
+    // and either auto-confirms via active scoped `source_authorizations` OR holds cleanly in `WAITING_FOR_AUTHORIZATION`.
+    if (confirmedRights === false) {
       return NextResponse.json(
         {
           success: false,
           error:
-            'Compliance requirement: Explicit per-Reel copyright or distribution rights confirmation is required before processing (standing declaration alone does not authorize third-party Reels).',
+            'Compliance requirement: Explicit per-Reel copyright or distribution rights confirmation was declined.',
         },
         { status: 400, headers: NO_STORE_HEADERS }
       );
@@ -77,10 +81,11 @@ export async function POST(request: NextRequest) {
       idempotencyKey: idempotencyKey || undefined,
       captionOverride: captionOverride || undefined,
       visibility: visibility || undefined,
-      confirmedRights: true,
+      ...(confirmedRights === true ? { confirmedRights: true } : {}),
       rightsEvidence: rightsEvidence || undefined,
       rightsOperatorIdentity: rightsOperatorIdentity || undefined,
-      prepareForManualPublish: Boolean(body.prepareForManualPublish),
+      prepareForManualPublish,
+      autoQueueWhenScheduleActive: body.autoQueueWhenScheduleActive ?? true,
     };
 
     const [preDup, existingPreJob] = await Promise.all([
@@ -94,6 +99,7 @@ export async function POST(request: NextRequest) {
     const job = await PipelineService.processSubmission(payload, {
       sandbox: Boolean(sandbox),
       requireAiMetadata: !sandbox,
+      holdUnauthorizedSubmission: confirmedRights === undefined,
     });
 
     let fallbackMeta: {
@@ -114,7 +120,16 @@ export async function POST(request: NextRequest) {
         job.status === 'COMPLETED' &&
         (job.id.startsWith('dup_') || wasAlreadyPublished)
     );
+    const isWaitingForAuthorization = job.status === 'WAITING_FOR_AUTHORIZATION';
+    const isQueuedForUpload =
+      job.status === 'QUEUED_FOR_UPLOAD' ||
+      job.status === 'METADATA_VALIDATED' ||
+      job.status === 'DRIVE_ARCHIVED';
+    const isYoutubeProcessing =
+      job.status === 'YOUTUBE_PROCESSING' || job.status === 'VERIFYING_YOUTUBE_PUBLICATION';
+    const isRetryScheduled = job.status === 'FAILED_RETRYING';
     const isPaused =
+      !isWaitingForAuthorization &&
       (job.status === 'MEDIA_AVAILABLE' || job.status === 'STORED_IN_DRIVE') &&
       Boolean(
         job.error_details?.includes('Publishing schedule is currently paused') ||
@@ -122,7 +137,7 @@ export async function POST(request: NextRequest) {
       );
     const isWaitingForMedia = job.status === 'WAITING_FOR_AUTHORIZED_MEDIA';
     const isBudgetExhausted = Boolean(job.error_details?.includes('APIFY_BUDGET_EXHAUSTED'));
-    const isFailed = job.status === 'FAILED';
+    const isFailed = job.status === 'FAILED' || job.status === 'PERMANENTLY_FAILED';
     const fallbackTriggered = Boolean(
       job.resolved_provider === 'APIFY_FALLBACK' || fallbackMeta.fallback_triggered
     );
@@ -133,10 +148,18 @@ export async function POST(request: NextRequest) {
       ? `Reel #${extraction.shortcode} was already published to YouTube (Video ID: ${job.youtube_video_id}). Duplicate upload prevented.`
       : isBudgetExhausted
       ? job.error_details || 'Monthly Apify $5.00 budget limit reached (APIFY_BUDGET_EXHAUSTED).'
+      : isWaitingForAuthorization
+      ? job.error_details || `Reel #${extraction.shortcode} from @${job.account_username} is held in WAITING_FOR_AUTHORIZATION until its source is authorized in Settings or approved below.`
       : isFailed
-      ? job.error_details || `Reel #${extraction.shortcode} processing failed.`
+      ? job.permanent_failure_reason || job.error_details || `Reel #${extraction.shortcode} processing failed.`
+      : isRetryScheduled
+      ? job.error_details || `Reel #${extraction.shortcode} encountered a temporary error and is scheduled for automatic retry.`
+      : isQueuedForUpload
+      ? `Reel #${extraction.shortcode} archived to Google Drive and AI metadata validated. Queued automatically for YouTube Shorts upload.`
+      : isYoutubeProcessing
+      ? `Reel #${extraction.shortcode} uploaded to YouTube (${job.youtube_video_id}); verifying processing and Shorts eligibility.`
       : job.status === 'STORED_IN_DRIVE' && !job.youtube_video_id
-      ? `Reel #${extraction.shortcode} archived to Google Drive and prepared for preview${fallbackTriggered ? ' (via Automatic Apify Fallback)' : ''}. Scheduled publishing is paused; review metadata and trigger Publish Now when ready.`
+      ? `Reel #${extraction.shortcode} archived to Google Drive and validated${fallbackTriggered ? ' (via Automatic Apify Fallback)' : ''}. Scheduled auto-publishing is paused in Settings.`
       : isPaused
       ? `Reel #${extraction.shortcode} received and media verified${fallbackTriggered ? ' (via Automatic Apify Fallback)' : ''}. Publishing schedule is currently paused (is_enabled = 0). Held ready without publishing.`
       : isWaitingForMedia
@@ -148,6 +171,10 @@ export async function POST(request: NextRequest) {
         success: !isFailed,
         duplicate: isDuplicate,
         paused: isPaused,
+        waitingForAuthorization: isWaitingForAuthorization,
+        queuedForUpload: isQueuedForUpload,
+        youtubeProcessing: isYoutubeProcessing,
+        retryScheduled: isRetryScheduled,
         budgetExhausted: isBudgetExhausted,
         fallbackTriggered,
         provider: job.resolved_provider || null,
@@ -155,7 +182,7 @@ export async function POST(request: NextRequest) {
         apifyRunId: fallbackMeta.apify_run_id || null,
         fallbackCostUsd: fallbackMeta.fallback_cost_usd ?? null,
         apifyBudget,
-        requiresManualMedia: stageSummary.requiresManualAction,
+        requiresManualMedia: stageSummary.requiresManualAction || isWaitingForAuthorization,
         mediaRetrieved: stageSummary.mediaRetrieved,
         stage: stageSummary.currentStage,
         stageSummary,

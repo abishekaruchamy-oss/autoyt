@@ -85,6 +85,7 @@ CREATE TABLE IF NOT EXISTS upload_jobs (
     rights_decided_at TEXT,
     rights_operator_identity TEXT,
     rights_evidence TEXT,
+    source_authorization_id TEXT,
     drive_file_id TEXT,
     drive_file_url TEXT,
     youtube_video_id TEXT,
@@ -115,19 +116,30 @@ CREATE TABLE IF NOT EXISTS upload_jobs (
     bulk_batch_id TEXT,
     bulk_item_id TEXT,
     status TEXT NOT NULL DEFAULT 'RECEIVED' CHECK (status IN (
+        'SUBMITTED', 'RIGHTS_VALIDATED', 'WAITING_FOR_AUTHORIZATION',
+        'MEDIA_RETRIEVED', 'DRIVE_ARCHIVED', 'METADATA_VALIDATED',
+        'QUEUED_FOR_UPLOAD', 'UPLOADING', 'YOUTUBE_PROCESSING', 'COMPLETED',
+        'FAILED_RETRYING', 'PERMANENTLY_FAILED',
         'RECEIVED', 'VALIDATING_URL', 'CHECKING_RIGHTS_POLICY', 'RESOLVING_CREATOR',
         'RESOLVING_MEDIA', 'VALIDATING_MEDIA', 'MEDIA_AVAILABLE',
         'ARCHIVING_TO_DRIVE', 'VERIFYING_DRIVE_ARCHIVE', 'STORED_IN_DRIVE',
         'PREPARING_YOUTUBE_METADATA', 'UPLOADING_TO_YOUTUBE',
-        'VERIFYING_YOUTUBE_PUBLICATION', 'COMPLETED', 'FAILED',
+        'VERIFYING_YOUTUBE_PUBLICATION', 'FAILED',
         'AMBIGUOUS_UPLOAD', 'WAITING_FOR_AUTHORIZED_MEDIA',
         -- Legacy status aliases
-        'SUBMITTED', 'VALIDATING', 'VERIFYING_UPLOAD',
+        'VALIDATING', 'VERIFYING_UPLOAD',
         'DETECTED', 'DOWNLOADING', 'STORED_DRIVE', 'RETRYING'
     )),
     error_details TEXT,
     retry_count INTEGER NOT NULL DEFAULT 0,
     max_retries INTEGER NOT NULL DEFAULT 3,
+    next_retry_at TEXT,
+    last_error_code TEXT,
+    last_error_message TEXT,
+    permanent_failure_reason TEXT,
+    auto_recovered INTEGER NOT NULL DEFAULT 0,
+    processing_lease_token TEXT,
+    processing_lease_expires_at INTEGER,
     detected_at TEXT NOT NULL,
     completed_at TEXT,
     created_at TEXT NOT NULL DEFAULT (datetime('now')),
@@ -138,6 +150,7 @@ CREATE INDEX IF NOT EXISTS idx_upload_jobs_status ON upload_jobs(status);
 CREATE INDEX IF NOT EXISTS idx_upload_jobs_profile ON upload_jobs(profile_id);
 CREATE UNIQUE INDEX IF NOT EXISTS idx_upload_jobs_unique_shortcode ON upload_jobs(shortcode) WHERE shortcode IS NOT NULL;
 CREATE UNIQUE INDEX IF NOT EXISTS idx_upload_jobs_unique_reel_id ON upload_jobs(reel_id);
+CREATE INDEX IF NOT EXISTS idx_upload_jobs_next_retry ON upload_jobs(status, next_retry_at);
 
 -- 5. Chronological Activity Logs
 CREATE TABLE IF NOT EXISTS activity_logs (
@@ -796,6 +809,7 @@ CREATE TABLE IF NOT EXISTS master_reels (
     rights_decided_at TEXT,
     rights_operator_identity TEXT,
     rights_evidence TEXT,
+    source_authorization_id TEXT,
     retry_count INTEGER NOT NULL DEFAULT 0,
     max_retries INTEGER NOT NULL DEFAULT 3,
     lease_token TEXT,
@@ -1012,6 +1026,33 @@ CREATE TABLE IF NOT EXISTS provider_circuit_breakers (
     half_open_probe_token TEXT,
     updated_at TEXT NOT NULL DEFAULT (datetime('now'))
 );
+
+-- ============================================================================
+-- 18. Scoped Source Authorizations (Migration 0023 — Phase 11I.2)
+-- ============================================================================
+
+CREATE TABLE IF NOT EXISTS source_authorizations (
+    id TEXT PRIMARY KEY,
+    source_handle TEXT NOT NULL,
+    source_id TEXT,
+    profile_url TEXT NOT NULL,
+    authorization_scope TEXT NOT NULL CHECK (authorization_scope IN (
+        'CREATOR_CATALOG', 'EXPLICIT_SOURCE_HANDLE', 'LICENSED_CATALOG'
+    )),
+    authorization_method TEXT NOT NULL CHECK (authorization_method IN (
+        'CREATOR_OWNED_CHANNEL', 'WRITTEN_CREATOR_AGREEMENT', 'LICENSE_CONTRACT', 'OPERATOR_ATTESTED_CATALOG_SCOPE'
+    )),
+    operator_identity TEXT NOT NULL,
+    audit_evidence TEXT NOT NULL,
+    status TEXT NOT NULL DEFAULT 'ACTIVE' CHECK (status IN ('ACTIVE', 'REVOKED')),
+    expires_at TEXT,
+    created_at TEXT NOT NULL DEFAULT (datetime('now')),
+    revoked_at TEXT,
+    updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+);
+
+CREATE INDEX IF NOT EXISTS idx_source_auth_handle ON source_authorizations(source_handle, status);
+CREATE INDEX IF NOT EXISTS idx_source_auth_source_id ON source_authorizations(source_id, status);
 
 
 

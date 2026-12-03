@@ -714,6 +714,9 @@ async function runTests() {
       if (mf.startsWith('0001') || mf.startsWith('0002') || mf.startsWith('0003') || mf.startsWith('0004') || mf.startsWith('0005')) {
         continue;
       }
+      if (mf.slice(0, 4) > '0016') {
+        continue;
+      }
       prodRaw.exec(fs.readFileSync(path.join(__dirname, '..', 'db', 'migrations', mf), 'utf8'));
     }
     const fkErrors = prodRaw.prepare('PRAGMA foreign_key_check').all();

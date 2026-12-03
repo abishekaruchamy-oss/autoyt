@@ -218,16 +218,18 @@ export function getJobStatusBadge(status: string, errorDetails?: string | null):
         bg: 'bg-emerald-500/10',
         text: 'text-emerald-400',
         border: 'border-emerald-500/20',
-        label: 'Live on Shorts',
+        label: 'Completed (Live on Shorts)',
       };
+    case 'YOUTUBE_PROCESSING':
     case 'VERIFYING_YOUTUBE_PUBLICATION':
     case 'VERIFYING_UPLOAD':
       return {
         bg: 'bg-teal-500/10',
         text: 'text-teal-400',
         border: 'border-teal-500/20',
-        label: 'Verifying Upload',
+        label: 'YouTube Processing',
       };
+    case 'UPLOADING':
     case 'UPLOADING_TO_YOUTUBE':
     case 'UPLOADING_YOUTUBE':
       return {
@@ -236,20 +238,35 @@ export function getJobStatusBadge(status: string, errorDetails?: string | null):
         border: 'border-blue-500/20',
         label: 'Uploading to YouTube',
       };
+    case 'QUEUED_FOR_UPLOAD':
+      return {
+        bg: 'bg-indigo-500/10',
+        text: 'text-indigo-300',
+        border: 'border-indigo-500/20',
+        label: 'Queued for Upload',
+      };
+    case 'METADATA_VALIDATED':
+      return {
+        bg: 'bg-cyan-500/10',
+        text: 'text-cyan-300',
+        border: 'border-cyan-500/20',
+        label: 'Metadata Validated',
+      };
     case 'PREPARING_YOUTUBE_METADATA':
       return {
         bg: 'bg-blue-500/10',
         text: 'text-blue-300',
         border: 'border-blue-500/20',
-        label: 'Preparing Metadata',
+        label: 'Generating AI Metadata',
       };
+    case 'DRIVE_ARCHIVED':
     case 'STORED_IN_DRIVE':
     case 'STORED_DRIVE':
       return {
         bg: 'bg-cyan-500/10',
         text: 'text-cyan-400',
         border: 'border-cyan-500/20',
-        label: 'Saved to Drive',
+        label: 'Archived in Drive',
       };
     case 'VERIFYING_DRIVE_ARCHIVE':
       return {
@@ -265,12 +282,42 @@ export function getJobStatusBadge(status: string, errorDetails?: string | null):
         border: 'border-indigo-500/20',
         label: 'Archiving to Drive',
       };
+    case 'MEDIA_RETRIEVED':
     case 'MEDIA_AVAILABLE':
       return {
         bg: 'bg-emerald-500/10',
         text: 'text-emerald-300',
         border: 'border-emerald-500/20',
-        label: 'Media Ready',
+        label: 'Media Retrieved',
+      };
+    case 'RIGHTS_VALIDATED':
+      return {
+        bg: 'bg-emerald-500/10',
+        text: 'text-emerald-300',
+        border: 'border-emerald-500/20',
+        label: 'Rights Validated',
+      };
+    case 'WAITING_FOR_AUTHORIZATION':
+      return {
+        bg: 'bg-amber-500/10',
+        text: 'text-amber-300',
+        border: 'border-amber-500/25',
+        label: 'Authorization Required',
+      };
+    case 'FAILED_RETRYING':
+    case 'RETRYING':
+      return {
+        bg: 'bg-amber-500/10',
+        text: 'text-amber-400',
+        border: 'border-amber-500/20',
+        label: 'Failed (Auto-Retrying)',
+      };
+    case 'PERMANENTLY_FAILED':
+      return {
+        bg: 'bg-rose-500/10',
+        text: 'text-rose-400',
+        border: 'border-rose-500/25',
+        label: 'Permanently Failed',
       };
     case 'VALIDATING_MEDIA':
       return {
@@ -421,10 +468,21 @@ export function formatHumanReadableJobError(raw?: string | null): {
       recoveryAction: 'Open Preview & Publish -> Regenerate Metadata so Gemini analyzes the Drive video.',
     };
   }
+  if (
+    lower.includes('waiting_for_authorization') ||
+    lower.includes('does not have an active rights authorization') ||
+    lower.includes('authorization') && lower.includes('revoked') ||
+    lower.includes('authorization') && lower.includes('expired')
+  ) {
+    return {
+      summary: msg.replace(/^(?:\[[A-Z0-9_ :.-]+\]\s*)+/i, ''),
+      recoveryAction: 'Authorize this source once in Settings or click Approve Source below.',
+    };
+  }
   if (lower.includes('pending_rights_review') || lower.includes('rights_rejected') || lower.includes('rights confirmation')) {
     return {
       summary: msg.replace(/^(?:\[[A-Z0-9_ :.-]+\]\s*)+/i, '').replace(/^Compliance (?:block|requirement):\s*/i, ''),
-      recoveryAction: 'Confirm explicit per-Reel rights with attestation evidence before publishing.',
+      recoveryAction: 'Authorize the creator source in Settings or approve this specific Reel.',
     };
   }
   if (lower.includes('publishing schedule is currently paused')) {

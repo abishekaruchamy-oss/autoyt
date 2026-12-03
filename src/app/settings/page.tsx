@@ -10,6 +10,7 @@ import {
 } from '@/types';
 import { IntegrationsPanel } from '@/components/settings/IntegrationsPanel';
 import { ApifyAccountsSection } from '@/components/settings/ApifyAccountsSection';
+import { SourceAuthorizationsSection } from '@/components/settings/SourceAuthorizationsSection';
 import { authFetch, redirectToPath } from '@/lib/clientAuthFetch';
 import { fetchJsonWithTimeout } from '@/lib/apiClient';
 import { resolveOAuthBannerFeedback } from '@/lib/oauthFeedback';
@@ -191,6 +192,9 @@ function SettingsContent() {
           <span>Sign Out</span>
         </button>
       </div>
+
+      {/* Scoped Source Authorizations (Zero-Manual-Work Rights Setup) */}
+      <SourceAuthorizationsSection />
 
       {/* Apify Multi-Account Integration */}
       <ApifyAccountsSection />

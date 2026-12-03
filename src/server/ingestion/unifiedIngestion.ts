@@ -90,14 +90,34 @@ function mapUploadJobStage(job: UploadJob): {
       acquisitionStatus: 'METADATA_ONLY_MEDIA_GATED',
     };
   }
-  if (job.status === 'FAILED') {
+  if (job.status === 'WAITING_FOR_AUTHORIZATION') {
+    return {
+      stage: 'BLOCKED_OR_WAITING',
+      processingStatus: 'WAITING_MEDIA',
+      acquisitionStatus: 'WAITING_FOR_AUTHORIZATION',
+    };
+  }
+  if (job.status === 'FAILED' || job.status === 'PERMANENTLY_FAILED') {
     return {
       stage: 'FAILED',
       processingStatus: errLower.includes('duplicate') ? 'DUPLICATE_BLOCKED' : 'FAILED',
       acquisitionStatus: hasDrive ? 'MEDIA_ARCHIVED_UPLOAD_FAILED' : 'ACQUISITION_FAILED',
     };
   }
-  if (job.status === 'STORED_IN_DRIVE' || job.status === 'STORED_DRIVE') {
+  if (job.status === 'FAILED_RETRYING' || job.status === 'RETRYING') {
+    return {
+      stage: 'READY_FOR_PUBLISHING',
+      processingStatus: 'QUEUED',
+      acquisitionStatus: 'AUTOMATIC_RETRY_SCHEDULED',
+    };
+  }
+  if (
+    job.status === 'STORED_IN_DRIVE' ||
+    job.status === 'STORED_DRIVE' ||
+    job.status === 'DRIVE_ARCHIVED' ||
+    job.status === 'METADATA_VALIDATED' ||
+    job.status === 'QUEUED_FOR_UPLOAD'
+  ) {
     return {
       stage: 'READY_FOR_PUBLISHING',
       processingStatus: 'ARCHIVED_DRIVE',
@@ -106,7 +126,9 @@ function mapUploadJobStage(job: UploadJob): {
   }
   if (
     job.status === 'PREPARING_YOUTUBE_METADATA' ||
+    job.status === 'UPLOADING' ||
     job.status === 'UPLOADING_TO_YOUTUBE' ||
+    job.status === 'YOUTUBE_PROCESSING' ||
     job.status === 'VERIFYING_YOUTUBE_PUBLICATION' ||
     job.status === 'VERIFYING_UPLOAD'
   ) {
@@ -123,7 +145,7 @@ function mapUploadJobStage(job: UploadJob): {
       acquisitionStatus: 'STREAMING_TO_DRIVE',
     };
   }
-  if (job.status === 'MEDIA_AVAILABLE') {
+  if (job.status === 'MEDIA_AVAILABLE' || job.status === 'MEDIA_RETRIEVED') {
     return {
       stage: hasDrive ? 'READY_FOR_PUBLISHING' : 'MEDIA_RETRIEVED',
       processingStatus: hasDrive ? 'ARCHIVED_DRIVE' : 'QUEUED',
@@ -151,27 +173,35 @@ function mapUploadJobStage(job: UploadJob): {
 export function buildSubmissionStageSummary(job: UploadJob): SubmissionStageSummary {
   const mapped = mapUploadJobStage(job);
   const urlAccepted = true;
-  const isWaiting = job.status === 'WAITING_FOR_AUTHORIZED_MEDIA';
+  const isWaiting =
+    job.status === 'WAITING_FOR_AUTHORIZED_MEDIA' ||
+    job.status === 'WAITING_FOR_AUTHORIZATION';
   const isFailedBeforeMedia =
-    job.status === 'FAILED' &&
+    (job.status === 'FAILED' || job.status === 'PERMANENTLY_FAILED') &&
     !job.drive_file_id &&
-    !['MEDIA_AVAILABLE', 'VALIDATING_MEDIA', 'ARCHIVING_TO_DRIVE'].includes(String(job.status));
+    !['MEDIA_AVAILABLE', 'MEDIA_RETRIEVED', 'VALIDATING_MEDIA', 'ARCHIVING_TO_DRIVE'].includes(String(job.status));
 
   const metadataExtracted =
     Boolean(job.caption && !job.caption.startsWith('Reel #')) ||
     Boolean(job.resolved_provider) ||
-    !['RECEIVED', 'VALIDATING_URL'].includes(job.status);
+    !['RECEIVED', 'SUBMITTED', 'VALIDATING_URL'].includes(job.status);
 
   const mediaRetrieved =
     Boolean(job.drive_file_id) ||
     [
       'MEDIA_AVAILABLE',
+      'MEDIA_RETRIEVED',
       'ARCHIVING_TO_DRIVE',
       'VERIFYING_DRIVE_ARCHIVE',
       'STORED_IN_DRIVE',
       'STORED_DRIVE',
+      'DRIVE_ARCHIVED',
       'PREPARING_YOUTUBE_METADATA',
+      'METADATA_VALIDATED',
+      'QUEUED_FOR_UPLOAD',
+      'UPLOADING',
       'UPLOADING_TO_YOUTUBE',
+      'YOUTUBE_PROCESSING',
       'VERIFYING_YOUTUBE_PUBLICATION',
       'COMPLETED',
     ].includes(job.status);
@@ -181,8 +211,13 @@ export function buildSubmissionStageSummary(job: UploadJob): SubmissionStageSumm
     [
       'STORED_IN_DRIVE',
       'STORED_DRIVE',
+      'DRIVE_ARCHIVED',
       'PREPARING_YOUTUBE_METADATA',
+      'METADATA_VALIDATED',
+      'QUEUED_FOR_UPLOAD',
+      'UPLOADING',
       'UPLOADING_TO_YOUTUBE',
+      'YOUTUBE_PROCESSING',
       'VERIFYING_YOUTUBE_PUBLICATION',
       'COMPLETED',
     ].includes(job.status);
@@ -193,8 +228,13 @@ export function buildSubmissionStageSummary(job: UploadJob): SubmissionStageSumm
       (job.status === 'MEDIA_AVAILABLE' ||
         job.status === 'STORED_IN_DRIVE' ||
         job.status === 'STORED_DRIVE' ||
+        job.status === 'DRIVE_ARCHIVED' ||
         job.status === 'PREPARING_YOUTUBE_METADATA' ||
-        job.status === 'UPLOADING_TO_YOUTUBE'));
+        job.status === 'METADATA_VALIDATED' ||
+        job.status === 'QUEUED_FOR_UPLOAD' ||
+        job.status === 'UPLOADING' ||
+        job.status === 'UPLOADING_TO_YOUTUBE' ||
+        job.status === 'YOUTUBE_PROCESSING'));
 
   const published = job.status === 'COMPLETED' && Boolean(job.youtube_video_id);
   const rightsVerified = evaluatePerReelRights(job).allowed;

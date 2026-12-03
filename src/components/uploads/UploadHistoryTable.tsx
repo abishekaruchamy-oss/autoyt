@@ -577,52 +577,69 @@ export function UploadHistoryTable({
                       {/* Actions */}
                       <td className="py-4 px-4 whitespace-nowrap text-right">
                         <div className="flex items-center justify-end gap-1.5">
-                          <button
-                            type="button"
-                            onClick={() =>
-                              setMetadataModalState({
-                                target: toPreviewTarget(job),
-                                initialMode: 'preview',
-                              })
-                            }
-                            aria-label="Preview AI metadata"
-                            className="px-2 py-1 text-cyan-300 hover:bg-cyan-500/15 border border-cyan-500/25 rounded-lg text-[11px] font-semibold flex items-center gap-1 transition-colors"
-                            title="Preview / Regenerate AI YouTube Metadata"
-                          >
-                            <Sparkles className="w-3 h-3" />
-                            <span>Metadata</span>
-                          </button>
-                          {Boolean(job.drive_file_id) &&
-                            job.status !== 'COMPLETED' &&
-                            !job.youtube_video_id && (
+                          {job.status === 'WAITING_FOR_AUTHORIZATION' && (
+                            <>
                               <button
                                 type="button"
-                                disabled={!manualPublishEnabled}
-                                onClick={() =>
-                                  setMetadataModalState({
-                                    target: toPreviewTarget(job),
-                                    initialMode: 'confirm_publish',
-                                  })
-                                }
-                                className={`px-2.5 py-1 border rounded-lg text-xs font-semibold flex items-center gap-1 transition-colors ${
-                                  manualPublishEnabled
-                                    ? 'bg-emerald-600/20 hover:bg-emerald-600/30 text-emerald-300 border-emerald-500/35'
-                                    : 'bg-zinc-900 text-zinc-500 border-zinc-800 cursor-not-allowed opacity-60'
-                                }`}
-                                title={
-                                  manualPublishEnabled
-                                    ? 'Manual Immediate Publishing without modifying schedule'
-                                    : 'Manual Publishing Authorization is LOCKED (OFF) on the server'
-                                }
+                                disabled={isRetrying}
+                                onClick={async () => {
+                                  setRetryingId(job.id);
+                                  try {
+                                    const res = await authFetch('/api/sources/authorizations', {
+                                      method: 'PATCH',
+                                      headers: { 'Content-Type': 'application/json' },
+                                      body: JSON.stringify({
+                                        jobId: job.id,
+                                        action:
+                                          job.account_username && job.account_username !== 'creator'
+                                            ? 'APPROVE_JOB_AND_SOURCE'
+                                            : 'APPROVE_JOB_ONLY',
+                                        autoAdvance: false,
+                                      }),
+                                    });
+                                    const data = (await res.json().catch(() => ({}))) as any;
+                                    if (res.ok && data.success) {
+                                      onNotice?.({
+                                        type: 'success',
+                                        message: data.message || 'Authorization approved and queued.',
+                                      });
+                                      onJobRetried();
+                                    } else {
+                                      onNotice?.({
+                                        type: 'error',
+                                        message: data.error || 'Failed to authorize source.',
+                                      });
+                                    }
+                                  } finally {
+                                    setRetryingId(null);
+                                  }
+                                }}
+                                className="px-2.5 py-1 bg-emerald-600/20 hover:bg-emerald-600/30 text-emerald-300 border border-emerald-500/35 rounded-lg text-[11px] font-semibold transition-colors disabled:opacity-50"
                               >
-                                {manualPublishEnabled ? (
-                                  <Rocket className="w-3 h-3" />
-                                ) : (
-                                  <Lock className="w-3 h-3" />
-                                )}
-                                <span>{manualPublishEnabled ? 'Publish Now' : 'Publish Locked'}</span>
+                                Approve Source
                               </button>
-                            )}
+                              <button
+                                type="button"
+                                disabled={isRetrying}
+                                onClick={async () => {
+                                  setRetryingId(job.id);
+                                  try {
+                                    const res = await authFetch('/api/sources/authorizations', {
+                                      method: 'PATCH',
+                                      headers: { 'Content-Type': 'application/json' },
+                                      body: JSON.stringify({ jobId: job.id, action: 'REJECT_JOB' }),
+                                    });
+                                    if (res.ok) onJobRetried();
+                                  } finally {
+                                    setRetryingId(null);
+                                  }
+                                }}
+                                className="px-2 py-1 bg-rose-500/15 hover:bg-rose-500/25 text-rose-300 border border-rose-500/30 rounded-lg text-[11px] font-semibold transition-colors disabled:opacity-50"
+                              >
+                                Reject
+                              </button>
+                            </>
+                          )}
                           <button
                             type="button"
                             onClick={() => setSelectedJob(job)}
@@ -632,41 +649,88 @@ export function UploadHistoryTable({
                           >
                             <Info className="w-4 h-4" />
                           </button>
-                          {(job.status === 'WAITING_FOR_AUTHORIZED_MEDIA' ||
-                            job.status === 'MEDIA_AVAILABLE' ||
-                            job.status === 'FAILED') && (
-                            <button
-                              type="button"
-                              onClick={() => handleRecoverMedia(job.id)}
-                              disabled={isRetrying}
-                              title="Diagnose media & recover verified audio+video into Drive without publishing"
-                              className="px-2.5 py-1 bg-cyan-600/15 hover:bg-cyan-600/25 text-cyan-300 border border-cyan-500/30 rounded-lg text-xs font-semibold transition-colors disabled:opacity-50"
-                            >
-                              {isRetrying ? 'Checking...' : 'Recover'}
-                            </button>
-                          )}
-                          {(job.status === 'WAITING_FOR_AUTHORIZED_MEDIA' ||
-                            job.status === 'MEDIA_AVAILABLE' ||
-                            job.status === 'FAILED' ||
-                            job.status === 'AMBIGUOUS_UPLOAD') && (
-                            <button
-                              type="button"
-                              onClick={() => handleRetry(job.id, job.status === 'MEDIA_AVAILABLE')}
-                              disabled={isRetrying}
-                              className="px-2.5 py-1 bg-rose-600/20 hover:bg-rose-600/30 text-rose-300 border border-rose-500/30 rounded-lg text-xs font-semibold flex items-center gap-1 transition-colors disabled:opacity-50"
-                            >
-                              <RotateCcw className={`w-3 h-3 ${isRetrying ? 'animate-spin' : ''}`} />
-                              <span>
-                                {isRetrying
-                                  ? 'Processing...'
-                                  : job.status === 'MEDIA_AVAILABLE'
-                                  ? 'Continue Upload'
-                                  : job.status === 'AMBIGUOUS_UPLOAD'
-                                  ? 'Reconcile'
-                                  : 'Retry Auto'}
-                              </span>
-                            </button>
-                          )}
+                          <details className="relative text-left">
+                            <summary className="list-none cursor-pointer px-2 py-1 rounded-lg bg-zinc-900 hover:bg-zinc-800 border border-zinc-700 text-[11px] font-medium text-zinc-300">
+                              Tools
+                            </summary>
+                            <div className="absolute right-0 mt-1 z-20 w-44 rounded-xl bg-zinc-950 border border-zinc-800 p-2 shadow-xl space-y-1.5">
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  setMetadataModalState({
+                                    target: toPreviewTarget(job),
+                                    initialMode: 'preview',
+                                  })
+                                }
+                                aria-label="Preview AI metadata"
+                                className="w-full px-2 py-1.5 text-cyan-300 hover:bg-cyan-500/15 border border-cyan-500/25 rounded-lg text-[11px] font-semibold flex items-center gap-1.5 transition-colors"
+                              >
+                                <Sparkles className="w-3 h-3" />
+                                <span>Preview Metadata</span>
+                              </button>
+                              {Boolean(job.drive_file_id) &&
+                                job.status !== 'COMPLETED' &&
+                                !job.youtube_video_id && (
+                                  <button
+                                    type="button"
+                                    disabled={!manualPublishEnabled}
+                                    onClick={() =>
+                                      setMetadataModalState({
+                                        target: toPreviewTarget(job),
+                                        initialMode: 'confirm_publish',
+                                      })
+                                    }
+                                    className={`w-full px-2 py-1.5 border rounded-lg text-[11px] font-semibold flex items-center gap-1.5 transition-colors ${
+                                      manualPublishEnabled
+                                        ? 'bg-emerald-600/20 hover:bg-emerald-600/30 text-emerald-300 border-emerald-500/35'
+                                        : 'bg-zinc-900 text-zinc-500 border-zinc-800 cursor-not-allowed opacity-60'
+                                    }`}
+                                  >
+                                    {manualPublishEnabled ? (
+                                      <Rocket className="w-3 h-3" />
+                                    ) : (
+                                      <Lock className="w-3 h-3" />
+                                    )}
+                                    <span>{manualPublishEnabled ? 'Manual Publish' : 'Publish Locked'}</span>
+                                  </button>
+                                )}
+                              {(job.status === 'WAITING_FOR_AUTHORIZED_MEDIA' ||
+                                job.status === 'MEDIA_AVAILABLE' ||
+                                job.status === 'FAILED' ||
+                                job.status === 'FAILED_RETRYING') && (
+                                <button
+                                  type="button"
+                                  onClick={() => handleRecoverMedia(job.id)}
+                                  disabled={isRetrying}
+                                  className="w-full px-2 py-1.5 bg-cyan-600/15 hover:bg-cyan-600/25 text-cyan-300 border border-cyan-500/30 rounded-lg text-[11px] font-semibold transition-colors disabled:opacity-50"
+                                >
+                                  {isRetrying ? 'Checking...' : 'Recover Media'}
+                                </button>
+                              )}
+                              {(job.status === 'WAITING_FOR_AUTHORIZED_MEDIA' ||
+                                job.status === 'MEDIA_AVAILABLE' ||
+                                job.status === 'FAILED' ||
+                                job.status === 'FAILED_RETRYING' ||
+                                job.status === 'PERMANENTLY_FAILED' ||
+                                job.status === 'AMBIGUOUS_UPLOAD') && (
+                                <button
+                                  type="button"
+                                  onClick={() => handleRetry(job.id, job.status === 'MEDIA_AVAILABLE')}
+                                  disabled={isRetrying}
+                                  className="w-full px-2 py-1.5 bg-rose-600/20 hover:bg-rose-600/30 text-rose-300 border border-rose-500/30 rounded-lg text-[11px] font-semibold flex items-center justify-center gap-1 transition-colors disabled:opacity-50"
+                                >
+                                  <RotateCcw className={`w-3 h-3 ${isRetrying ? 'animate-spin' : ''}`} />
+                                  <span>
+                                    {isRetrying
+                                      ? 'Processing...'
+                                      : job.status === 'AMBIGUOUS_UPLOAD'
+                                      ? 'Reconcile'
+                                      : 'Manual Retry'}
+                                  </span>
+                                </button>
+                              )}
+                            </div>
+                          </details>
                         </div>
                       </td>
                     </tr>

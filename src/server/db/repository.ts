@@ -89,8 +89,15 @@ import {
   AccountPrivacyStatus,
   ProviderAccessStatus,
   PerReelRightsStatus,
+  SourceAuthorization,
+  SourceAuthorizationScope,
+  SourceAuthorizationMethod,
 } from '@/types';
-import { buildPerReelRightsDecisionUpdate } from '../services/rightsPolicyService';
+import {
+  buildPerReelRightsDecisionUpdate,
+  validateSourceAuthorizationInput,
+  normalizeSourceHandle,
+} from '../services/rightsPolicyService';
 import {
   createInitialMonitoredProfiles,
   createInitialMockAccounts,
@@ -157,6 +164,7 @@ class DataStore {
   oauthStates: Map<string, OAuthStateRecord> = new Map();
   recordedReels: Set<string> = new Set();
   rightsDeclaration: OperatorRightsDeclaration | null = null;
+  sourceAuthorizations: SourceAuthorization[] = [];
   bulkBatches: BulkBatch[] = [];
   bulkQueueItems: BulkQueueItem[] = [];
   automationBatches: AutomationBatch[] = [];
@@ -231,6 +239,7 @@ class DataStore {
     this.oauthStates.clear();
     this.recordedReels.clear();
     this.rightsDeclaration = null;
+    this.sourceAuthorizations = [];
     this.bulkBatches = [];
     this.bulkQueueItems = [];
     this.automationBatches = [];
@@ -1500,6 +1509,17 @@ export class Repository {
       rights_decided_at: r.rights_decided_at ?? null,
       rights_operator_identity: r.rights_operator_identity ?? null,
       rights_evidence: r.rights_evidence ?? null,
+      source_authorization_id: r.source_authorization_id ?? null,
+      next_retry_at: r.next_retry_at ?? null,
+      last_error_code: r.last_error_code ?? null,
+      last_error_message: r.last_error_message ?? null,
+      permanent_failure_reason: r.permanent_failure_reason ?? null,
+      auto_recovered: Boolean(r.auto_recovered),
+      processing_lease_token: r.processing_lease_token ?? null,
+      processing_lease_expires_at:
+        r.processing_lease_expires_at !== undefined && r.processing_lease_expires_at !== null
+          ? Number(r.processing_lease_expires_at)
+          : null,
       media_source_type: r.media_source_type,
       resolved_provider: r.resolved_provider ?? null,
       media_duration_seconds:
@@ -1850,6 +1870,14 @@ export class Repository {
       rights_decided_at: job.rights_decided_at ?? (job.rights_confirmed ? now : null),
       rights_operator_identity: job.rights_operator_identity ?? null,
       rights_evidence: job.rights_evidence ?? null,
+      source_authorization_id: job.source_authorization_id ?? null,
+      next_retry_at: job.next_retry_at ?? null,
+      last_error_code: job.last_error_code ?? null,
+      last_error_message: job.last_error_message ?? null,
+      permanent_failure_reason: job.permanent_failure_reason ?? null,
+      auto_recovered: Boolean(job.auto_recovered),
+      processing_lease_token: job.processing_lease_token ?? null,
+      processing_lease_expires_at: job.processing_lease_expires_at ?? null,
       media_source_type: job.media_source_type || 'PUBLIC_PROBE',
       original_caption: job.original_caption ?? (job.caption || null),
       ai_youtube_title: job.ai_youtube_title ?? null,
@@ -1872,6 +1900,78 @@ export class Repository {
     const d1 = getD1Database();
     if (d1) {
       let res: any;
+      try {
+        res = await d1
+          .prepare(`
+            INSERT OR IGNORE INTO upload_jobs (
+              id, reel_id, profile_id, account_username, caption,
+              thumbnail_url, original_reel_url, shortcode, media_source_type,
+              rights_confirmed, rights_status, rights_decided_at, rights_operator_identity, rights_evidence,
+              source_authorization_id,
+              drive_file_id, drive_file_url, youtube_video_id,
+              youtube_video_url, encrypted_youtube_upload_session_uri, status, error_details, retry_count, max_retries,
+              next_retry_at, last_error_code, last_error_message, permanent_failure_reason, auto_recovered,
+              processing_lease_token, processing_lease_expires_at,
+              original_caption, ai_youtube_title, ai_youtube_description, ai_hashtags_json,
+              ai_keywords_json, ai_youtube_category, ai_youtube_category_id, ai_model,
+              ai_generated_at, ai_generation_status, ai_originality_status, ai_originality_reason,
+              ai_similarity_score, publishing_mode,
+              detected_at, completed_at, created_at, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+          `)
+          .bind(
+            newJob.id,
+            newJob.reel_id,
+            newJob.instagram_account_id || null,
+            newJob.account_username,
+            newJob.caption,
+            newJob.thumbnail_url,
+            newJob.original_reel_url,
+            newJob.shortcode || null,
+            newJob.media_source_type || 'PUBLIC_PROBE',
+            newJob.rights_confirmed ? 1 : 0,
+            newJob.rights_status || 'PENDING_RIGHTS_REVIEW',
+            newJob.rights_decided_at ?? null,
+            newJob.rights_operator_identity ?? null,
+            newJob.rights_evidence ?? null,
+            newJob.source_authorization_id ?? null,
+            newJob.drive_file_id,
+            newJob.drive_file_url,
+            newJob.youtube_video_id,
+            newJob.youtube_video_url,
+            newJob.encrypted_youtube_upload_session_uri || null,
+            newJob.status,
+            newJob.error_details,
+            newJob.retry_count,
+            newJob.max_retries,
+            newJob.next_retry_at ?? null,
+            newJob.last_error_code ?? null,
+            newJob.last_error_message ?? null,
+            newJob.permanent_failure_reason ?? null,
+            newJob.auto_recovered ? 1 : 0,
+            newJob.processing_lease_token ?? null,
+            newJob.processing_lease_expires_at ?? null,
+            newJob.original_caption ?? null,
+            newJob.ai_youtube_title ?? null,
+            newJob.ai_youtube_description ?? null,
+            newJob.ai_hashtags_json ?? null,
+            newJob.ai_keywords_json ?? null,
+            newJob.ai_youtube_category ?? null,
+            newJob.ai_youtube_category_id ?? null,
+            newJob.ai_model ?? null,
+            newJob.ai_generated_at ?? null,
+            newJob.ai_generation_status ?? null,
+            newJob.ai_originality_status ?? null,
+            newJob.ai_originality_reason ?? null,
+            newJob.ai_similarity_score ?? null,
+            newJob.publishing_mode ?? null,
+            newJob.detected_at,
+            newJob.completed_at,
+            newJob.created_at,
+            newJob.updated_at
+          )
+          .run();
+      } catch {
       try {
         res = await d1
           .prepare(`
@@ -2027,6 +2127,7 @@ export class Repository {
           .run();
         }
       }
+      }
 
       // If an existing record was not inserted due to unique constraint, retrieve and return canonical job
       if ((res.meta.changes || 0) === 0) {
@@ -2069,6 +2170,84 @@ export class Repository {
 
     const d1 = getD1Database();
     if (d1) {
+      try {
+        await d1
+          .prepare(`
+            UPDATE upload_jobs
+            SET caption = ?, thumbnail_url = ?, status = ?, drive_file_id = ?,
+                drive_file_url = ?, youtube_video_id = ?, youtube_video_url = ?,
+                encrypted_youtube_upload_session_uri = ?, error_details = ?, retry_count = ?,
+                completed_at = ?, account_username = ?, media_source_type = ?,
+                rights_confirmed = ?, rights_status = ?, rights_decided_at = ?,
+                rights_operator_identity = ?, rights_evidence = ?, source_authorization_id = ?,
+                next_retry_at = ?, last_error_code = ?, last_error_message = ?,
+                permanent_failure_reason = ?, auto_recovered = ?,
+                processing_lease_token = ?, processing_lease_expires_at = ?,
+                resolved_provider = ?, media_duration_seconds = ?,
+                media_size_bytes = ?, youtube_privacy_status = ?, stage_retries_json = ?,
+                youtube_title = ?, youtube_description = ?, youtube_tags_json = ?,
+                original_caption = ?, ai_youtube_title = ?, ai_youtube_description = ?,
+                ai_hashtags_json = ?, ai_keywords_json = ?, ai_youtube_category = ?,
+                ai_youtube_category_id = ?, ai_model = ?, ai_generated_at = ?,
+                ai_generation_status = ?, ai_originality_status = ?, ai_originality_reason = ?,
+                ai_similarity_score = ?, publishing_mode = ?,
+                updated_at = ?
+            WHERE id = ?
+          `)
+          .bind(
+            updated.caption,
+            updated.thumbnail_url,
+            updated.status,
+            updated.drive_file_id,
+            updated.drive_file_url,
+            updated.youtube_video_id,
+            updated.youtube_video_url,
+            updated.encrypted_youtube_upload_session_uri || null,
+            updated.error_details,
+            updated.retry_count,
+            updated.completed_at,
+            updated.account_username,
+            updated.media_source_type || 'PUBLIC_PROBE',
+            updated.rights_confirmed ? 1 : 0,
+            updated.rights_status || (updated.rights_confirmed ? 'RIGHTS_CONFIRMED' : 'PENDING_RIGHTS_REVIEW'),
+            updated.rights_decided_at ?? null,
+            updated.rights_operator_identity ?? null,
+            updated.rights_evidence ?? null,
+            updated.source_authorization_id ?? null,
+            updated.next_retry_at ?? null,
+            updated.last_error_code ?? null,
+            updated.last_error_message ?? null,
+            updated.permanent_failure_reason ?? null,
+            updated.auto_recovered ? 1 : 0,
+            updated.processing_lease_token ?? null,
+            updated.processing_lease_expires_at ?? null,
+            updated.resolved_provider ?? null,
+            updated.media_duration_seconds ?? null,
+            updated.media_size_bytes ?? null,
+            updated.youtube_privacy_status ?? null,
+            updated.stage_retries_json ?? null,
+            updated.youtube_title ?? null,
+            updated.youtube_description ?? null,
+            updated.youtube_tags_json ?? null,
+            updated.original_caption ?? null,
+            updated.ai_youtube_title ?? null,
+            updated.ai_youtube_description ?? null,
+            updated.ai_hashtags_json ?? null,
+            updated.ai_keywords_json ?? null,
+            updated.ai_youtube_category ?? null,
+            updated.ai_youtube_category_id ?? null,
+            updated.ai_model ?? null,
+            updated.ai_generated_at ?? null,
+            updated.ai_generation_status ?? null,
+            updated.ai_originality_status ?? null,
+            updated.ai_originality_reason ?? null,
+            updated.ai_similarity_score ?? null,
+            updated.publishing_mode ?? null,
+            now,
+            id
+          )
+          .run();
+      } catch {
       try {
         await d1
           .prepare(`
@@ -2305,6 +2484,7 @@ export class Repository {
               id
             )
             .run();
+        }
         }
         }
         }
@@ -3593,28 +3773,63 @@ export class Repository {
     let failedUploads = 0;
     let inProgressUploads = 0;
     let archivedDriveCount = 0;
+    let metadataGeneratedCount = 0;
+    let youtubeProcessingCount = 0;
+    let autoRecoveredCount = 0;
+    let requiringAuthCount = 0;
+    let permanentlyFailedCount = 0;
 
     if (d1) {
-      const stats = await d1
-        .prepare(`
-          SELECT
-            COUNT(*) as total_jobs,
-            SUM(CASE WHEN COALESCE(detected_at, created_at) >= ? THEN 1 ELSE 0 END) as today_jobs,
-            COUNT(DISTINCT CASE WHEN status = 'COMPLETED' AND youtube_video_id IS NOT NULL AND TRIM(youtube_video_id) != '' THEN youtube_video_id END) as completed_jobs,
-            SUM(CASE WHEN status = 'FAILED' THEN 1 ELSE 0 END) as failed_jobs,
-            SUM(CASE WHEN status NOT IN ('COMPLETED', 'FAILED') THEN 1 ELSE 0 END) as in_progress_jobs,
-            SUM(CASE WHEN drive_file_id IS NOT NULL AND TRIM(drive_file_id) != '' THEN 1 ELSE 0 END) as drive_archived_jobs
-          FROM upload_jobs
-        `)
-        .bind(todayStart)
-        .first<any>();
+      let stats: any = null;
+      try {
+        stats = await d1
+          .prepare(`
+            SELECT
+              COUNT(*) as total_jobs,
+              SUM(CASE WHEN COALESCE(detected_at, created_at) >= ? THEN 1 ELSE 0 END) as today_jobs,
+              COUNT(DISTINCT CASE WHEN status = 'COMPLETED' AND youtube_video_id IS NOT NULL AND TRIM(youtube_video_id) != '' THEN youtube_video_id END) as completed_jobs,
+              SUM(CASE WHEN status IN ('FAILED', 'PERMANENTLY_FAILED') THEN 1 ELSE 0 END) as failed_jobs,
+              SUM(CASE WHEN status NOT IN ('COMPLETED', 'FAILED', 'PERMANENTLY_FAILED', 'WAITING_FOR_AUTHORIZATION') THEN 1 ELSE 0 END) as in_progress_jobs,
+              SUM(CASE WHEN drive_file_id IS NOT NULL AND TRIM(drive_file_id) != '' THEN 1 ELSE 0 END) as drive_archived_jobs,
+              SUM(CASE WHEN ai_generation_status = 'COMPLETED' OR (ai_youtube_title IS NOT NULL AND TRIM(ai_youtube_title) != '') THEN 1 ELSE 0 END) as metadata_generated_jobs,
+              SUM(CASE WHEN status IN ('YOUTUBE_PROCESSING', 'VERIFYING_YOUTUBE_PUBLICATION', 'VERIFYING_UPLOAD') THEN 1 ELSE 0 END) as yt_processing_jobs,
+              SUM(CASE WHEN COALESCE(auto_recovered, 0) = 1 THEN 1 ELSE 0 END) as auto_recovered_jobs,
+              SUM(CASE WHEN status = 'WAITING_FOR_AUTHORIZATION' OR (rights_status = 'PENDING_RIGHTS_REVIEW' AND status NOT IN ('COMPLETED', 'FAILED', 'PERMANENTLY_FAILED')) THEN 1 ELSE 0 END) as requiring_auth_jobs
+            FROM upload_jobs
+          `)
+          .bind(todayStart)
+          .first<any>();
+      } catch {
+        stats = await d1
+          .prepare(`
+            SELECT
+              COUNT(*) as total_jobs,
+              SUM(CASE WHEN COALESCE(detected_at, created_at) >= ? THEN 1 ELSE 0 END) as today_jobs,
+              COUNT(DISTINCT CASE WHEN status = 'COMPLETED' AND youtube_video_id IS NOT NULL AND TRIM(youtube_video_id) != '' THEN youtube_video_id END) as completed_jobs,
+              SUM(CASE WHEN status = 'FAILED' THEN 1 ELSE 0 END) as failed_jobs,
+              SUM(CASE WHEN status NOT IN ('COMPLETED', 'FAILED') THEN 1 ELSE 0 END) as in_progress_jobs,
+              SUM(CASE WHEN drive_file_id IS NOT NULL AND TRIM(drive_file_id) != '' THEN 1 ELSE 0 END) as drive_archived_jobs,
+              SUM(CASE WHEN ai_generation_status = 'COMPLETED' OR (ai_youtube_title IS NOT NULL AND TRIM(ai_youtube_title) != '') THEN 1 ELSE 0 END) as metadata_generated_jobs,
+              SUM(CASE WHEN status IN ('VERIFYING_YOUTUBE_PUBLICATION', 'VERIFYING_UPLOAD') THEN 1 ELSE 0 END) as yt_processing_jobs,
+              0 as auto_recovered_jobs,
+              SUM(CASE WHEN rights_status = 'PENDING_RIGHTS_REVIEW' AND status NOT IN ('COMPLETED', 'FAILED') THEN 1 ELSE 0 END) as requiring_auth_jobs
+            FROM upload_jobs
+          `)
+          .bind(todayStart)
+          .first<any>();
+      }
 
       totalReelsDetected = Number(stats?.total_jobs || 0);
       reelsDetectedToday = Math.min(totalReelsDetected, Number(stats?.today_jobs || 0));
       totalVideosUploaded = Number(stats?.completed_jobs || 0);
       failedUploads = Number(stats?.failed_jobs || 0);
+      permanentlyFailedCount = failedUploads;
       inProgressUploads = Number(stats?.in_progress_jobs || 0);
       archivedDriveCount = Number(stats?.drive_archived_jobs || 0);
+      metadataGeneratedCount = Number(stats?.metadata_generated_jobs || 0);
+      youtubeProcessingCount = Number(stats?.yt_processing_jobs || 0);
+      autoRecoveredCount = Number(stats?.auto_recovered_jobs || 0);
+      requiringAuthCount = Number(stats?.requiring_auth_jobs || 0);
     } else {
       const jobs = store.uploadJobs;
       totalReelsDetected = jobs.length;
@@ -3631,12 +3846,37 @@ export class Repository {
           .map((j) => j.youtube_video_id!.trim())
       );
       totalVideosUploaded = publishedVideoIds.size;
-      failedUploads = jobs.filter((j) => j.status === 'FAILED').length;
+      failedUploads = jobs.filter((j) => j.status === 'FAILED' || j.status === 'PERMANENTLY_FAILED').length;
+      permanentlyFailedCount = failedUploads;
       inProgressUploads = jobs.filter(
-        (j) => j.status !== 'COMPLETED' && j.status !== 'FAILED'
+        (j) =>
+          j.status !== 'COMPLETED' &&
+          j.status !== 'FAILED' &&
+          j.status !== 'PERMANENTLY_FAILED' &&
+          j.status !== 'WAITING_FOR_AUTHORIZATION'
       ).length;
       archivedDriveCount = jobs.filter(
         (j) => typeof j.drive_file_id === 'string' && j.drive_file_id.trim().length > 0
+      ).length;
+      metadataGeneratedCount = jobs.filter(
+        (j) =>
+          j.ai_generation_status === 'COMPLETED' ||
+          (typeof j.ai_youtube_title === 'string' && j.ai_youtube_title.trim().length > 0)
+      ).length;
+      youtubeProcessingCount = jobs.filter(
+        (j) =>
+          j.status === 'YOUTUBE_PROCESSING' ||
+          j.status === 'VERIFYING_YOUTUBE_PUBLICATION' ||
+          j.status === 'VERIFYING_UPLOAD'
+      ).length;
+      autoRecoveredCount = jobs.filter((j) => Boolean(j.auto_recovered)).length;
+      requiringAuthCount = jobs.filter(
+        (j) =>
+          j.status === 'WAITING_FOR_AUTHORIZATION' ||
+          (j.rights_status === 'PENDING_RIGHTS_REVIEW' &&
+            j.status !== 'COMPLETED' &&
+            j.status !== 'FAILED' &&
+            j.status !== 'PERMANENTLY_FAILED')
       ).length;
     }
 
@@ -3664,6 +3904,17 @@ export class Repository {
       failed_uploads: failedUploads,
       in_progress_uploads: inProgressUploads,
       success_rate: successRate,
+      pipeline_metrics: {
+        reels_submitted: totalReelsDetected,
+        archived_in_drive: archivedDriveCount,
+        metadata_generated: metadataGeneratedCount,
+        uploads_in_progress: inProgressUploads,
+        youtube_processing: youtubeProcessingCount,
+        shorts_completed: totalVideosUploaded,
+        auto_recovered_failures: autoRecoveredCount,
+        requiring_authorization: requiringAuthCount,
+        permanently_failed: permanentlyFailedCount,
+      },
       generated_at: new Date().toISOString(),
       data_source: d1 ? 'cloudflare_d1' : 'local_memory',
       is_production: process.env.NODE_ENV === 'production',
@@ -10033,6 +10284,296 @@ export class Repository {
       const existing = store.providerCircuitBreakers.get(key);
       if (existing && existing.half_open_probe_token === ownerToken) {
         store.providerCircuitBreakers.delete(key);
+      }
+    }
+  }
+
+  // ============================================================================
+  // Scoped Source Authorizations (Phase 11I.2) & Atomic Job Leases
+  // ============================================================================
+
+  static async listSourceAuthorizations(): Promise<SourceAuthorization[]> {
+    const d1 = getD1Database();
+    if (d1) {
+      try {
+        const res = await d1
+          .prepare('SELECT * FROM source_authorizations ORDER BY created_at DESC')
+          .all<any>();
+        return (res.results || []).map((r) => ({
+          id: String(r.id),
+          source_handle: String(r.source_handle),
+          source_id: r.source_id ?? null,
+          profile_url: String(r.profile_url),
+          authorization_scope: r.authorization_scope as SourceAuthorizationScope,
+          authorization_method: r.authorization_method as SourceAuthorizationMethod,
+          operator_identity: String(r.operator_identity),
+          audit_evidence: String(r.audit_evidence),
+          status: (r.status === 'REVOKED' ? 'REVOKED' : 'ACTIVE') as 'ACTIVE' | 'REVOKED',
+          expires_at: r.expires_at ?? null,
+          created_at: String(r.created_at),
+          revoked_at: r.revoked_at ?? null,
+          updated_at: String(r.updated_at),
+        }));
+      } catch (err) {
+        if (err instanceof Error && err.message.includes('no such table')) {
+          return [];
+        }
+        throw err;
+      }
+    }
+    return [...store.sourceAuthorizations].sort(
+      (a, b) => Date.parse(b.created_at) - Date.parse(a.created_at)
+    );
+  }
+
+  static async getSourceAuthorizationById(id: string): Promise<SourceAuthorization | null> {
+    const d1 = getD1Database();
+    if (d1) {
+      try {
+        const r = await d1
+          .prepare('SELECT * FROM source_authorizations WHERE id = ? LIMIT 1')
+          .bind(id)
+          .first<any>();
+        if (!r) return null;
+        return {
+          id: String(r.id),
+          source_handle: String(r.source_handle),
+          source_id: r.source_id ?? null,
+          profile_url: String(r.profile_url),
+          authorization_scope: r.authorization_scope as SourceAuthorizationScope,
+          authorization_method: r.authorization_method as SourceAuthorizationMethod,
+          operator_identity: String(r.operator_identity),
+          audit_evidence: String(r.audit_evidence),
+          status: (r.status === 'REVOKED' ? 'REVOKED' : 'ACTIVE') as 'ACTIVE' | 'REVOKED',
+          expires_at: r.expires_at ?? null,
+          created_at: String(r.created_at),
+          revoked_at: r.revoked_at ?? null,
+          updated_at: String(r.updated_at),
+        };
+      } catch {
+        return null;
+      }
+    }
+    return store.sourceAuthorizations.find((a) => a.id === id) || null;
+  }
+
+  static async upsertSourceAuthorization(input: {
+    id?: string;
+    sourceHandleOrUrl: string;
+    sourceId?: string | null;
+    profileUrl?: string | null;
+    authorizationScope: SourceAuthorizationScope;
+    authorizationMethod: SourceAuthorizationMethod;
+    operatorIdentity: string;
+    auditEvidence: string;
+    expiresAt?: string | null;
+  }): Promise<SourceAuthorization> {
+    const validated = validateSourceAuthorizationInput(input);
+    const nowIso = new Date().toISOString();
+
+    const existingList = await this.listSourceAuthorizations();
+    const existingActive = existingList.find(
+      (a) =>
+        (input.id && a.id === input.id) ||
+        (a.status === 'ACTIVE' &&
+          normalizeSourceHandle(a.source_handle) === validated.source_handle &&
+          a.authorization_scope === validated.authorization_scope)
+    );
+
+    const record: SourceAuthorization = {
+      id: existingActive?.id || input.id || `srcauth_${crypto.randomUUID()}`,
+      source_handle: validated.source_handle,
+      source_id: validated.source_id ?? existingActive?.source_id ?? null,
+      profile_url: validated.profile_url,
+      authorization_scope: validated.authorization_scope,
+      authorization_method: validated.authorization_method,
+      operator_identity: validated.operator_identity,
+      audit_evidence: validated.audit_evidence,
+      status: 'ACTIVE',
+      expires_at: validated.expires_at,
+      created_at: existingActive?.created_at || nowIso,
+      revoked_at: null,
+      updated_at: nowIso,
+    };
+
+    const d1 = getD1Database();
+    if (d1) {
+      await d1
+        .prepare(`
+          INSERT INTO source_authorizations (
+            id, source_handle, source_id, profile_url, authorization_scope,
+            authorization_method, operator_identity, audit_evidence, status,
+            expires_at, created_at, revoked_at, updated_at
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'ACTIVE', ?, ?, NULL, ?)
+          ON CONFLICT(id) DO UPDATE SET
+            source_handle = excluded.source_handle,
+            source_id = excluded.source_id,
+            profile_url = excluded.profile_url,
+            authorization_scope = excluded.authorization_scope,
+            authorization_method = excluded.authorization_method,
+            operator_identity = excluded.operator_identity,
+            audit_evidence = excluded.audit_evidence,
+            status = 'ACTIVE',
+            expires_at = excluded.expires_at,
+            revoked_at = NULL,
+            updated_at = excluded.updated_at
+        `)
+        .bind(
+          record.id,
+          record.source_handle,
+          record.source_id,
+          record.profile_url,
+          record.authorization_scope,
+          record.authorization_method,
+          record.operator_identity,
+          record.audit_evidence,
+          record.expires_at,
+          record.created_at,
+          record.updated_at
+        )
+        .run();
+    } else {
+      const idx = store.sourceAuthorizations.findIndex((a) => a.id === record.id);
+      if (idx >= 0) {
+        store.sourceAuthorizations[idx] = record;
+      } else {
+        store.sourceAuthorizations.unshift(record);
+      }
+    }
+
+    await this.logActivity(
+      'RIGHTS_DECISION_RECORDED',
+      `Source authorization ACTIVE for @${record.source_handle} (${record.authorization_method}, scope=${record.authorization_scope})`,
+      record.operator_identity,
+      {
+        sourceAuthorizationId: record.id,
+        sourceHandle: record.source_handle,
+        scope: record.authorization_scope,
+        method: record.authorization_method,
+        expiresAt: record.expires_at,
+      }
+    );
+
+    return record;
+  }
+
+  static async revokeSourceAuthorization(params: {
+    id: string;
+    operatorIdentity?: string;
+    reason?: string;
+  }): Promise<SourceAuthorization | null> {
+    const existing = await this.getSourceAuthorizationById(params.id);
+    if (!existing) return null;
+
+    const nowIso = new Date().toISOString();
+    const updated: SourceAuthorization = {
+      ...existing,
+      status: 'REVOKED',
+      revoked_at: nowIso,
+      updated_at: nowIso,
+    };
+
+    const d1 = getD1Database();
+    if (d1) {
+      await d1
+        .prepare(`
+          UPDATE source_authorizations
+          SET status = 'REVOKED', revoked_at = ?, updated_at = ?
+          WHERE id = ?
+        `)
+        .bind(nowIso, nowIso, params.id)
+        .run();
+    } else {
+      const idx = store.sourceAuthorizations.findIndex((a) => a.id === params.id);
+      if (idx >= 0) {
+        store.sourceAuthorizations[idx] = updated;
+      }
+    }
+
+    await this.logActivity(
+      'RIGHTS_DECISION_RECORDED',
+      `Source authorization REVOKED for @${existing.source_handle} (${params.reason || 'Operator revoked'})`,
+      params.operatorIdentity || 'operator-admin',
+      {
+        sourceAuthorizationId: existing.id,
+        sourceHandle: existing.source_handle,
+        reason: params.reason || null,
+      }
+    );
+
+    return updated;
+  }
+
+  static async tryAcquireJobProcessingLease(
+    jobId: string,
+    leaseToken: string,
+    ttlMs: number = 120000,
+    nowMs: number = Date.now()
+  ): Promise<boolean> {
+    const expiresAt = nowMs + ttlMs;
+    const nowIso = new Date(nowMs).toISOString();
+    const d1 = getD1Database();
+    if (d1) {
+      try {
+        const row = await d1
+          .prepare(`
+            UPDATE upload_jobs
+            SET processing_lease_token = ?, processing_lease_expires_at = ?, updated_at = ?
+            WHERE id = ?
+              AND (
+                processing_lease_token IS NULL
+                OR processing_lease_expires_at IS NULL
+                OR processing_lease_expires_at <= ?
+                OR processing_lease_token = ?
+              )
+            RETURNING processing_lease_token
+          `)
+          .bind(leaseToken, expiresAt, nowIso, jobId, nowMs, leaseToken)
+          .first<{ processing_lease_token: string }>();
+        return Boolean(row && row.processing_lease_token === leaseToken);
+      } catch {
+        // Fallback if pre-0023 schema
+        const job = await this.getUploadJobById(jobId);
+        return Boolean(job);
+      }
+    }
+
+    const job = store.uploadJobs.find((j) => j.id === jobId);
+    if (!job) return false;
+    if (
+      !job.processing_lease_token ||
+      !job.processing_lease_expires_at ||
+      job.processing_lease_expires_at <= nowMs ||
+      job.processing_lease_token === leaseToken
+    ) {
+      job.processing_lease_token = leaseToken;
+      job.processing_lease_expires_at = expiresAt;
+      job.updated_at = nowIso;
+      return true;
+    }
+    return false;
+  }
+
+  static async releaseJobProcessingLease(jobId: string, leaseToken: string): Promise<void> {
+    const nowIso = new Date().toISOString();
+    const d1 = getD1Database();
+    if (d1) {
+      try {
+        await d1
+          .prepare(`
+            UPDATE upload_jobs
+            SET processing_lease_token = NULL, processing_lease_expires_at = NULL, updated_at = ?
+            WHERE id = ? AND processing_lease_token = ?
+          `)
+          .bind(nowIso, jobId, leaseToken)
+          .run();
+      } catch {}
+    } else {
+      const job = store.uploadJobs.find((j) => j.id === jobId);
+      if (job && job.processing_lease_token === leaseToken) {
+        job.processing_lease_token = null;
+        job.processing_lease_expires_at = null;
+        job.updated_at = nowIso;
       }
     }
   }

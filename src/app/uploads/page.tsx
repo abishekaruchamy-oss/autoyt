@@ -62,12 +62,23 @@ export default function UploadsPage() {
     fetchData();
   }, [fetchData]);
 
-  const completedCount = jobs.filter(
-    (j) => j.status === 'COMPLETED' && Boolean(j.youtube_video_id?.trim())
+  const completedCount = new Set(
+    jobs
+      .filter((j) => j.status === 'COMPLETED' && Boolean(j.youtube_video_id?.trim()))
+      .map((j) => j.youtube_video_id!.trim())
+  ).size;
+  const failedCount = jobs.filter(
+    (j) => j.status === 'FAILED' || j.status === 'PERMANENTLY_FAILED'
   ).length;
-  const failedCount = jobs.filter((j) => j.status === 'FAILED').length;
+  const waitingAuthCount = jobs.filter(
+    (j) => j.status === 'WAITING_FOR_AUTHORIZATION'
+  ).length;
   const inProgressCount = jobs.filter(
-    (j) => j.status !== 'COMPLETED' && j.status !== 'FAILED'
+    (j) =>
+      j.status !== 'COMPLETED' &&
+      j.status !== 'FAILED' &&
+      j.status !== 'PERMANENTLY_FAILED' &&
+      j.status !== 'WAITING_FOR_AUTHORIZATION'
   ).length;
 
   if (loading) {
@@ -130,6 +141,12 @@ export default function UploadsPage() {
             <span className="px-3 py-1.5 rounded-xl bg-blue-500/10 text-blue-400 border border-blue-500/20 font-semibold flex items-center gap-1.5">
               <Clock className="w-3.5 h-3.5" />
               <span>{inProgressCount} Processing</span>
+            </span>
+          )}
+          {waitingAuthCount > 0 && (
+            <span className="px-3 py-1.5 rounded-xl bg-amber-500/10 text-amber-300 border border-amber-500/25 font-semibold flex items-center gap-1.5">
+              <AlertTriangle className="w-3.5 h-3.5" />
+              <span>{waitingAuthCount} Needs Auth</span>
             </span>
           )}
           {failedCount > 0 && (

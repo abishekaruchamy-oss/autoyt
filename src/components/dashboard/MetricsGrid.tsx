@@ -247,6 +247,43 @@ export function MetricsGrid({ metrics }: MetricsGridProps) {
           </span>
         </div>
       </div>
+
+      {/* 7. End-to-End Automated Pipeline Breakdown (Phase 11I.2) */}
+      {metrics.pipeline_metrics && (
+        <div className="sm:col-span-2 lg:col-span-3 bg-zinc-900/60 border border-zinc-800 rounded-2xl p-4">
+          <div className="flex items-center justify-between mb-3">
+            <span className="text-xs font-semibold uppercase tracking-wider text-zinc-400">
+              End-to-End Pipeline Breakdown
+            </span>
+            <Link
+              href="/uploads"
+              className="text-xs text-cyan-400 hover:text-cyan-300 font-medium flex items-center gap-0.5"
+            >
+              Inspect All Jobs <ArrowUpRight className="w-3.5 h-3.5" />
+            </Link>
+          </div>
+          <div className="grid grid-cols-2 sm:grid-cols-4 lg:grid-cols-8 gap-2.5 text-xs">
+            {[
+              { label: 'Submitted', value: metrics.pipeline_metrics.reels_submitted, color: 'text-white' },
+              { label: 'Drive Archived', value: metrics.pipeline_metrics.archived_in_drive, color: 'text-cyan-300' },
+              { label: 'AI Metadata', value: metrics.pipeline_metrics.metadata_generated, color: 'text-purple-300' },
+              { label: 'In Progress', value: metrics.pipeline_metrics.uploads_in_progress, color: 'text-blue-300' },
+              { label: 'YT Processing', value: metrics.pipeline_metrics.youtube_processing, color: 'text-teal-300' },
+              { label: 'Shorts Done', value: metrics.pipeline_metrics.shorts_completed, color: 'text-emerald-400' },
+              { label: 'Auto-Recovered', value: metrics.pipeline_metrics.auto_recovered_failures, color: 'text-emerald-300' },
+              { label: 'Needs Auth', value: metrics.pipeline_metrics.requiring_authorization, color: 'text-amber-300' },
+            ].map((item) => (
+              <div
+                key={item.label}
+                className="bg-zinc-950/60 border border-zinc-800/80 rounded-xl px-3 py-2 flex flex-col"
+              >
+                <span className="text-[10px] text-zinc-400 font-medium truncate">{item.label}</span>
+                <span className={`text-lg font-bold mt-0.5 ${item.color}`}>{item.value}</span>
+              </div>
+            ))}
+          </div>
+        </div>
+      )}
     </div>
   );
 }

@@ -767,7 +767,21 @@ export default {
           }
 
           if (isStagingPassive) {
-            if (enableDriveShortsScheduler) {
+            const disableAutoUploads =
+              env.DISABLE_AUTOMATIC_UPLOADS === 'true' ||
+              process.env.DISABLE_AUTOMATIC_UPLOADS === 'true';
+
+            if (!disableAutoUploads) {
+              const { AutomaticPipelineService } = await import(
+                '../src/server/services/automaticPipelineService'
+              );
+              const autoTick = await AutomaticPipelineService.processScheduledTick({ nowMs });
+              console.log(
+                `[Cloudflare Cron] Staging auto-pipeline tick (${cronExpr}): ${autoTick.status} (${autoTick.advancedCount} advanced, ${autoTick.completedCount} completed)`
+              );
+            }
+
+            if (enableDriveShortsScheduler && !disableAutoUploads) {
               const driveResult = await DriveShortsSchedulerService.processSchedulerTick({ nowMs });
               console.log(
                 `[Cloudflare Cron] Staging Drive Shorts tick (${cronExpr}): ${driveResult.status} (${driveResult.message})`
@@ -775,7 +789,7 @@ export default {
               return;
             }
 
-            if (enableStagingScheduler && cronExpr !== '*/30 * * * *') {
+            if (enableStagingScheduler && cronExpr !== '*/30 * * * *' && !disableAutoUploads) {
               const schedulerResult = await SequentialSchedulerService.processBatchTick(undefined, { nowMs });
               console.log(
                 `[Cloudflare Cron] Staging sequential tick (${cronExpr}): ${schedulerResult.status} (${schedulerResult.message})`
@@ -783,11 +797,20 @@ export default {
               return;
             }
 
-            console.log(`[Cloudflare Cron] Staging passive mode active; skipping cron "${cronExpr}".`);
+            console.log(`[Cloudflare Cron] Staging passive/safe-hold mode active; skipping live upload cron "${cronExpr}".`);
             return;
           }
 
-          // Production scheduled execution: only publish inside due approved slots
+          // Production / Active Environment scheduled execution:
+          // Advance queued/archived/retryable Reel upload_jobs + Drive FIFO + profile discovery
+          const { AutomaticPipelineService } = await import(
+            '../src/server/services/automaticPipelineService'
+          );
+          const autoTick = await AutomaticPipelineService.processScheduledTick({ nowMs });
+          console.log(
+            `[Cloudflare Cron] Auto-pipeline tick (${cronExpr}): ${autoTick.status} (${autoTick.advancedCount} advanced, ${autoTick.completedCount} completed, ${autoTick.recoveredCount} auto-recovered)`
+          );
+
           if (enableDriveShortsScheduler) {
             const driveResult = await DriveShortsSchedulerService.processSchedulerTick({ nowMs });
             console.log(

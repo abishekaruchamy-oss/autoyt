@@ -45,7 +45,10 @@ import {
 } from '../metadata/TopicMetadataService';
 import {
   evaluatePerReelRights,
+  evaluateSourceAuthorizationMatch,
+  buildSourceAuthorizedRightsDecision,
   isSyntheticOrStandingRightsEvidence,
+  normalizeSourceHandle,
 } from './rightsPolicyService';
 import {
   AiMetadataCoordinator,
@@ -953,6 +956,27 @@ export class PipelineService {
             });
             result.details.push(`Job ${job.id} queued. Awaiting ${missing} authorization.`);
           }
+        }
+      }
+
+      // Advance any queued/archived/due-retry upload jobs automatically inside active schedule
+      if (!options?.sandbox) {
+        try {
+          const { AutomaticPipelineService } = await import('./automaticPipelineService');
+          const autoRes = await AutomaticPipelineService.processScheduledTick({
+            nowMs: options?.nowMs,
+          });
+          result.jobsProcessed += autoRes.advancedCount;
+          result.jobsSucceeded += autoRes.completedCount;
+          if (autoRes.advancedCount > 0) {
+            result.details.push(
+              `Auto-pipeline tick: ${autoRes.advancedCount} advanced, ${autoRes.completedCount} completed.`
+            );
+          }
+        } catch (autoErr) {
+          result.details.push(
+            `Auto-pipeline tick warning: ${autoErr instanceof Error ? autoErr.message : String(autoErr)}`
+          );
         }
       }
 
@@ -2068,6 +2092,8 @@ export class PipelineService {
       existingReservationId?: string;
       requireAiMetadata?: boolean;
       geminiApiKey?: string;
+      holdUnauthorizedSubmission?: boolean;
+      sourceHandle?: string;
       queueContext?: { itemId: string; leaseToken: string };
     }
   ): Promise<UploadJob> {
@@ -2079,8 +2105,12 @@ export class PipelineService {
       throw new Error('[PRODUCTION_GUARD] Sandbox execution bypass is strictly forbidden in production.');
     }
 
-    // 1. Mandatory Explicit Per-Reel Rights Confirmation Check (standing policy does NOT bypass)
-    if (!payload.confirmedRights) {
+    // 1. Rights Verification Policy:
+    // - Explicit rejection (`confirmedRights: false`) always fails closed.
+    // - Explicit `confirmedRights: true` verifies non-empty, non-synthetic per-Reel evidence.
+    // - Omitted `confirmedRights` resolves via active scoped `source_authorizations` (never standing wildcard bypasses);
+    //   when `holdUnauthorizedSubmission` is true, unknown/revoked/expired sources hold cleanly in WAITING_FOR_AUTHORIZATION.
+    if (payload.confirmedRights === false) {
       throw new Error(
         'Compliance requirement: Explicit per-Reel copyright or distribution rights confirmation is required before processing (standing declaration alone does not authorize third-party Reels).'
       );
@@ -2090,11 +2120,48 @@ export class PipelineService {
         'Compliance requirement: rights_evidence cannot be empty when confirming rights for a specific Reel.'
       );
     }
+    if (
+      payload.rightsEvidence &&
+      isSyntheticOrStandingRightsEvidence(payload.rightsEvidence, payload.rightsOperatorIdentity)
+    ) {
+      throw new Error(
+        'Compliance requirement: standing declarations or synthetic historical labels cannot authorize individual Reels.'
+      );
+    }
+
+    const hintHandle =
+      normalizeSourceHandle(options?.sourceHandle || payload.sourceHandle) ||
+      normalizeSourceHandle(payload.captionOverride?.match(/@([A-Za-z0-9_.]{1,30})/)?.[1] || null);
+
+    let preMatchedSourceAuth: import('@/types').SourceAuthorization | null = null;
+    if (payload.confirmedRights !== true && hintHandle) {
+      const authList = await Repository.listSourceAuthorizations();
+      const preMatch = evaluateSourceAuthorizationMatch({
+        authorizations: authList,
+        handle: hintHandle,
+        nowMs: options?.nowMs,
+      });
+      if (preMatch.authorized && preMatch.matchedAuthorization) {
+        preMatchedSourceAuth = preMatch.matchedAuthorization;
+      }
+    }
+
+    const rightsResolutionDeferred =
+      payload.confirmedRights !== true && preMatchedSourceAuth === null;
+
+    if (rightsResolutionDeferred && !options?.holdUnauthorizedSubmission) {
+      throw new Error(
+        'Compliance requirement: Explicit per-Reel copyright or distribution rights confirmation or an active scoped source authorization is required before processing (standing declaration alone does not authorize third-party Reels).'
+      );
+    }
+
     const submissionRightsDecidedAt = new Date().toISOString();
-    const submissionRightsOperator =
-      payload.rightsOperatorIdentity?.trim() || 'operator-admin';
-    const submissionRightsEvidence =
-      payload.rightsEvidence?.trim() || 'Operator explicit per-Reel submission confirmation';
+    const submissionRightsOperator = preMatchedSourceAuth
+      ? preMatchedSourceAuth.operator_identity
+      : payload.rightsOperatorIdentity?.trim() || 'operator-admin';
+    const submissionRightsEvidence = preMatchedSourceAuth
+      ? ''
+      : payload.rightsEvidence?.trim() || 'Operator explicit per-Reel submission confirmation';
 
     // 2. Validate URL and extract shortcode
     const extraction = extractReelShortcode(payload.reelUrl);
@@ -2278,6 +2345,26 @@ export class PipelineService {
       requested_provider: payload.acquisitionProvider || 'AUTO',
     };
 
+    const initialRightsUpdate = preMatchedSourceAuth
+      ? buildSourceAuthorizedRightsDecision(preMatchedSourceAuth, shortcode, submissionRightsDecidedAt)
+      : payload.confirmedRights === true
+      ? {
+          rights_confirmed: true,
+          rights_status: 'RIGHTS_CONFIRMED' as const,
+          rights_decided_at: submissionRightsDecidedAt,
+          rights_operator_identity: submissionRightsOperator,
+          rights_evidence: submissionRightsEvidence,
+          source_authorization_id: null,
+        }
+      : {
+          rights_confirmed: false,
+          rights_status: 'PENDING_RIGHTS_REVIEW' as const,
+          rights_decided_at: null,
+          rights_operator_identity: null,
+          rights_evidence: null,
+          source_authorization_id: null,
+        };
+
     let job: UploadJob;
     if (existing) {
       if (existing.rights_status === 'RIGHTS_REJECTED') {
@@ -2286,6 +2373,8 @@ export class PipelineService {
         );
       }
       const existingEvidenceIsUsable =
+        Boolean(existing.rights_confirmed) &&
+        existing.rights_status === 'RIGHTS_CONFIRMED' &&
         Boolean(existing.rights_evidence?.trim()) &&
         !isSyntheticOrStandingRightsEvidence(
           existing.rights_evidence,
@@ -2295,17 +2384,20 @@ export class PipelineService {
         status: 'RECEIVED',
         caption: payload.captionOverride || existing.caption,
         account_username: initialUsername,
-        rights_confirmed: true,
-        rights_status: 'RIGHTS_CONFIRMED',
+        rights_confirmed: existingEvidenceIsUsable ? true : initialRightsUpdate.rights_confirmed,
+        rights_status: existingEvidenceIsUsable ? 'RIGHTS_CONFIRMED' : initialRightsUpdate.rights_status,
         rights_decided_at: existingEvidenceIsUsable
           ? existing.rights_decided_at || submissionRightsDecidedAt
-          : submissionRightsDecidedAt,
+          : initialRightsUpdate.rights_decided_at,
         rights_operator_identity: existingEvidenceIsUsable
           ? existing.rights_operator_identity || submissionRightsOperator
-          : submissionRightsOperator,
+          : initialRightsUpdate.rights_operator_identity,
         rights_evidence: existingEvidenceIsUsable
           ? existing.rights_evidence!
-          : submissionRightsEvidence,
+          : initialRightsUpdate.rights_evidence,
+        source_authorization_id: existingEvidenceIsUsable
+          ? existing.source_authorization_id ?? initialRightsUpdate.source_authorization_id
+          : initialRightsUpdate.source_authorization_id,
         media_source_type: requestedMediaSourceType,
         stage_retries_json: JSON.stringify(idempotencyMeta),
         error_details: null,
@@ -2318,11 +2410,12 @@ export class PipelineService {
         caption: payload.captionOverride || `Reel #${shortcode}`,
         account_username: initialUsername,
         status: 'RECEIVED',
-        rights_confirmed: true,
-        rights_status: 'RIGHTS_CONFIRMED',
-        rights_decided_at: submissionRightsDecidedAt,
-        rights_operator_identity: submissionRightsOperator,
-        rights_evidence: submissionRightsEvidence,
+        rights_confirmed: initialRightsUpdate.rights_confirmed,
+        rights_status: initialRightsUpdate.rights_status,
+        rights_decided_at: initialRightsUpdate.rights_decided_at,
+        rights_operator_identity: initialRightsUpdate.rights_operator_identity,
+        rights_evidence: initialRightsUpdate.rights_evidence,
+        source_authorization_id: initialRightsUpdate.source_authorization_id,
         media_source_type: requestedMediaSourceType,
         stage_retries_json: JSON.stringify(idempotencyMeta),
       });
@@ -2453,6 +2546,62 @@ export class PipelineService {
       payload.captionOverride || resolution.caption || job.caption,
       shortcode
     );
+
+    // 6a-rights: Evaluate scoped source_authorizations once creator handle is resolved if per-Reel rights were deferred
+    if (
+      !evaluatePerReelRights(job).allowed &&
+      job.rights_status !== 'RIGHTS_CONFIRMED'
+    ) {
+      const authList = await Repository.listSourceAuthorizations();
+      const sourceMatch = evaluateSourceAuthorizationMatch({
+        authorizations: authList,
+        handle: resolvedUsername,
+        nowMs: options?.nowMs,
+      });
+
+      if (!sourceMatch.authorized || !sourceMatch.matchedAuthorization) {
+        const heldJob = await Repository.updateUploadJob(job.id, {
+          status: 'WAITING_FOR_AUTHORIZATION',
+          account_username: resolvedUsername,
+          caption: cleanCaption,
+          thumbnail_url: resolution.thumbnailUrl || job.thumbnail_url,
+          resolved_provider: resolution.provider,
+          media_source_type: payload.directVideoUrl ? 'USER_DIRECT_STREAM' : resolution.provider,
+          rights_confirmed: false,
+          rights_status: 'PENDING_RIGHTS_REVIEW',
+          error_details: sourceMatch.reason,
+          last_error_code: sourceMatch.code,
+          last_error_message: sourceMatch.reason,
+        });
+
+        await Repository.logActivity(
+          'RIGHTS_DECISION_RECORDED',
+          `Held Reel #${shortcode} (@${resolvedUsername}) in WAITING_FOR_AUTHORIZATION (${sourceMatch.code})`,
+          resolvedUsername,
+          { shortcode, code: sourceMatch.code, reason: sourceMatch.reason }
+        );
+
+        return heldJob || job;
+      }
+
+      const authDecision = buildSourceAuthorizedRightsDecision(
+        sourceMatch.matchedAuthorization,
+        shortcode
+      );
+      job = (await Repository.updateUploadJob(job.id, {
+        ...authDecision,
+        status: 'RIGHTS_VALIDATED',
+        account_username: resolvedUsername,
+        error_details: null,
+      })) || job;
+
+      await Repository.logActivity(
+        'RIGHTS_DECISION_RECORDED',
+        `Auto-authorized Reel #${shortcode} (@${resolvedUsername}) via source authorization ${sourceMatch.matchedAuthorization.id}`,
+        sourceMatch.matchedAuthorization.operator_identity,
+        { shortcode, sourceAuthorizationId: sourceMatch.matchedAuthorization.id }
+      );
+    }
 
     // 6b. Stage: VALIDATING_MEDIA (strict upstream HTTP 200/206, Content-Type, size, and MP4 ftyp verification in live mode)
     await Repository.updateUploadJob(job.id, {
@@ -2593,10 +2742,13 @@ export class PipelineService {
             driveFileId: payload.driveFileId,
           });
           if (!gate.allowed) {
-            if (gate.code === 'PAUSED' && payload.prepareForManualPublish) {
-              // Manual-first preparation when schedule is paused:
+            const shouldPrepareDriveAndQueue =
+              (gate.code === 'PAUSED' && payload.prepareForManualPublish) ||
+              (gate.code !== 'PAUSED' &&
+                (payload.prepareForManualPublish || payload.autoQueueWhenScheduleActive));
+            if (shouldPrepareDriveAndQueue) {
               // Archive to Google Drive, verify MP4 audio/video, and generate + validate Gemini metadata
-              // while strictly blocking any YouTube upload.
+              // while honoring global publishing gate (paused -> STORED_IN_DRIVE, slot/cap -> QUEUED_FOR_UPLOAD).
               let archived: { driveFileId: string; driveFileUrl: string; sizeBytes: number };
               try {
                 archived = await this.archiveVerifiedMediaForJob({
@@ -2638,20 +2790,26 @@ export class PipelineService {
                     holdJobStatusOnFailure: true,
                   });
                 } catch (aiErr: any) {
-                  aiHoldError = aiErr?.message || 'Gemini metadata generation failed; job held in STORED_IN_DRIVE.';
+                  aiHoldError = aiErr?.message || 'Gemini metadata generation failed; job held for metadata retry.';
                 }
               }
 
+              const nextHeldStatus =
+                gate.code === 'PAUSED' ? 'STORED_IN_DRIVE' : 'QUEUED_FOR_UPLOAD';
               const preparedJob = await Repository.updateUploadJob(job.id, {
-                status: 'STORED_IN_DRIVE',
+                status: nextHeldStatus,
                 error_details:
                   aiHoldError ||
-                  'Publishing schedule is currently paused (is_enabled = 0). Drive archive & validated preview prepared with 0 YouTube uploads.',
+                  (gate.code === 'PAUSED'
+                    ? 'Publishing schedule is currently paused (is_enabled = 0). Drive archive & validated preview prepared with 0 YouTube uploads.'
+                    : `Queued automatically for YouTube upload (${gate.reason}).`),
               });
 
               await Repository.logActivity(
-                'PIPELINE_PAUSED',
-                `Publishing schedule is paused (is_enabled = 0). Prepared Reel #${shortcode} in Drive (${archived.driveFileId}) without YouTube upload.`,
+                gate.code === 'PAUSED' ? 'PIPELINE_PAUSED' : 'DRIVE_UPLOAD',
+                gate.code === 'PAUSED'
+                  ? `Publishing schedule is paused (is_enabled = 0). Prepared Reel #${shortcode} in Drive (${archived.driveFileId}) without YouTube upload.`
+                  : `Archived Reel #${shortcode} in Drive (${archived.driveFileId}) & validated metadata; queued in QUEUED_FOR_UPLOAD (${gate.code}).`,
                 resolvedUsername
               );
 

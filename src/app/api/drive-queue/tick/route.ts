@@ -2,6 +2,7 @@ import { NextRequest, NextResponse } from 'next/server';
 import { requireAdminApi } from '@/lib/auth';
 import { NO_STORE_HEADERS, isProductionRuntime, sanitizeErrorMessage } from '@/lib/security';
 import { DriveShortsSchedulerService } from '@/server/queue/DriveShortsSchedulerService';
+import { AutomaticPipelineService } from '@/server/services/automaticPipelineService';
 
 export const runtime = 'nodejs';
 export const dynamic = 'force-dynamic';
@@ -25,16 +26,22 @@ export async function POST(req: NextRequest) {
       );
     }
 
-    const result = await DriveShortsSchedulerService.processSchedulerTick({
-      forceSlot,
-      mock,
-      skipDriveSync: false,
-    });
+    const [result, pipelineTick] = await Promise.all([
+      DriveShortsSchedulerService.processSchedulerTick({
+        forceSlot,
+        mock,
+        skipDriveSync: false,
+      }),
+      AutomaticPipelineService.processScheduledTick({
+        ignoreScheduleGateForApprovedManualTest: forceSlot && !isProductionRuntime(),
+      }),
+    ]);
 
     return NextResponse.json(
       {
         success: true,
         result,
+        pipelineTick,
       },
       { headers: NO_STORE_HEADERS }
     );
