@@ -8,6 +8,32 @@ export interface ReelRightsRecord {
   rights_evidence?: string | null;
 }
 
+const SYNTHETIC_RIGHTS_EVIDENCE_PATTERNS: RegExp[] = [
+  /^Historical pre-0020\b/i,
+  /\bhistorical-migration-0020\b/i,
+  /\bstanding(?:\s+operator)?\s+(?:content[- ])?rights\s+declaration\b/i,
+  /\baccount-wide\s+rights\b/i,
+];
+
+/**
+ * Returns true if a stored rights evidence string or operator identity represents
+ * synthetic migration data or an account-wide standing declaration rather than
+ * verifiable per-Reel operator confirmation.
+ */
+export function isSyntheticOrStandingRightsEvidence(
+  evidence?: string | null,
+  operatorIdentity?: string | null
+): boolean {
+  if (operatorIdentity && operatorIdentity.trim() === 'historical-migration-0020') {
+    return true;
+  }
+  const trimmed = typeof evidence === 'string' ? evidence.trim() : '';
+  if (!trimmed) {
+    return false;
+  }
+  return SYNTHETIC_RIGHTS_EVIDENCE_PATTERNS.some((pattern) => pattern.test(trimmed));
+}
+
 export interface RightsEvaluationResult {
   allowed: boolean;
   effectiveStatus: PerReelRightsStatus;
@@ -21,7 +47,7 @@ export interface RightsEvaluationResult {
 
 /**
  * Evaluates whether a specific Reel / job has explicit per-Reel publishing rights approval.
- * A standing operator declaration never substitutes for per-Reel confirmation.
+ * A standing operator declaration or synthetic migration text never substitutes for per-Reel confirmation.
  */
 export function evaluatePerReelRights(
   record: ReelRightsRecord | null | undefined,
@@ -55,25 +81,26 @@ export function evaluatePerReelRights(
     };
   }
 
-  if (!record.rights_confirmed && rawStatus !== 'RIGHTS_CONFIRMED') {
+  if (rawStatus !== 'RIGHTS_CONFIRMED' || !record.rights_confirmed) {
     return {
       allowed: false,
       effectiveStatus: 'PENDING_RIGHTS_REVIEW',
       code: 'PENDING_RIGHTS_REVIEW',
-      reason: 'Publishing blocked: explicit per-Reel rights confirmation is required.',
+      reason: 'Publishing blocked: explicit per-Reel rights confirmation (RIGHTS_CONFIRMED) is required.',
     };
   }
 
-  if (rawStatus === 'RIGHTS_CONFIRMED' && !record.rights_confirmed) {
+  if (isSyntheticOrStandingRightsEvidence(record.rights_evidence, record.rights_operator_identity)) {
     return {
       allowed: false,
       effectiveStatus: 'PENDING_RIGHTS_REVIEW',
-      code: 'PENDING_RIGHTS_REVIEW',
-      reason: 'Publishing blocked: rights confirmation flag is false.',
+      code: 'MISSING_RIGHTS_EVIDENCE',
+      reason:
+        'Publishing blocked: synthetic historical or standing-declaration text is not valid per-Reel rights evidence. Fresh per-Reel confirmation is required.',
     };
   }
 
-  const requireEvidence = options.requireEvidence ?? rawStatus === 'RIGHTS_CONFIRMED';
+  const requireEvidence = options.requireEvidence ?? true;
   const trimmedEvidence =
     typeof record.rights_evidence === 'string' ? record.rights_evidence.trim() : '';
 
@@ -117,6 +144,11 @@ export function buildPerReelRightsDecisionUpdate(input: {
   if (!evidence) {
     throw new Error(
       'Compliance requirement: rights_evidence reference or ownership note is required for a per-Reel rights decision.'
+    );
+  }
+  if (isSyntheticOrStandingRightsEvidence(evidence, operator)) {
+    throw new Error(
+      'Compliance requirement: synthetic historical labels or standing declarations cannot be used as per-Reel rights evidence.'
     );
   }
 

@@ -126,7 +126,10 @@ export class DriveShortsPipeline {
         Repository.getMasterReelByShortcode(derivedShortcode),
         Repository.getUploadJobByShortcode(derivedShortcode),
       ]);
-      const rightsRecord = uploadJob || masterReel;
+      const rightsRecord =
+        masterReel?.rights_status === 'RIGHTS_REJECTED'
+          ? masterReel
+          : uploadJob || masterReel;
       if (rightsRecord) {
         const rightsEval = evaluatePerReelRights(rightsRecord);
         if (!rightsEval.allowed) {

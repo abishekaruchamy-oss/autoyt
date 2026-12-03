@@ -43,7 +43,10 @@ import {
   stripCreatorAttribution,
   validateAndSanitizeYouTubeMetadata,
 } from '../metadata/TopicMetadataService';
-import { evaluatePerReelRights } from './rightsPolicyService';
+import {
+  evaluatePerReelRights,
+  isSyntheticOrStandingRightsEvidence,
+} from './rightsPolicyService';
 import {
   AiMetadataCoordinator,
   resolveGeminiApiKey,
@@ -460,7 +463,7 @@ export class PipelineService {
             requireValidatedMetadata: true,
             requireValidatedRights: true,
             rightsConfirmed: Boolean(job.rights_confirmed),
-            rightsStatus: job.rights_status || 'RIGHTS_CONFIRMED',
+            rightsStatus: job.rights_status || 'PENDING_RIGHTS_REVIEW',
             rightsEvidence: job.rights_evidence || undefined,
             username: authorUsername,
             privacyStatus: targetVisibility,
@@ -2282,15 +2285,27 @@ export class PipelineService {
           'Publishing blocked: per-Reel content rights were previously rejected (RIGHTS_REJECTED) and cannot be overwritten by re-submission.'
         );
       }
+      const existingEvidenceIsUsable =
+        Boolean(existing.rights_evidence?.trim()) &&
+        !isSyntheticOrStandingRightsEvidence(
+          existing.rights_evidence,
+          existing.rights_operator_identity
+        );
       job = (await Repository.updateUploadJob(existing.id, {
         status: 'RECEIVED',
         caption: payload.captionOverride || existing.caption,
         account_username: initialUsername,
         rights_confirmed: true,
         rights_status: 'RIGHTS_CONFIRMED',
-        rights_decided_at: existing.rights_decided_at || submissionRightsDecidedAt,
-        rights_operator_identity: existing.rights_operator_identity || submissionRightsOperator,
-        rights_evidence: existing.rights_evidence || submissionRightsEvidence,
+        rights_decided_at: existingEvidenceIsUsable
+          ? existing.rights_decided_at || submissionRightsDecidedAt
+          : submissionRightsDecidedAt,
+        rights_operator_identity: existingEvidenceIsUsable
+          ? existing.rights_operator_identity || submissionRightsOperator
+          : submissionRightsOperator,
+        rights_evidence: existingEvidenceIsUsable
+          ? existing.rights_evidence!
+          : submissionRightsEvidence,
         media_source_type: requestedMediaSourceType,
         stage_retries_json: JSON.stringify(idempotencyMeta),
         error_details: null,

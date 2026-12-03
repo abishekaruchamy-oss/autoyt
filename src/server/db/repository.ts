@@ -3720,6 +3720,10 @@ export class Repository {
     return store.rightsDeclaration;
   }
 
+  /**
+   * @deprecated Legacy standing declaration status reader (display/telemetry only).
+   * Standing declarations MUST NEVER authorize or bypass per-Reel rights checks.
+   */
   static async hasActiveRightsDeclaration(): Promise<boolean> {
     const decl = await this.getRightsDeclaration();
     return Boolean(decl && decl.status === 'ACTIVE');

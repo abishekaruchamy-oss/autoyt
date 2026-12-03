@@ -259,14 +259,18 @@ async function runPhase11ETests() {
         'Migration 0020 classifies login-gated @zackdfilms as account_privacy=PUBLIC + provider_access_status=LOGIN_GATED'
       );
       const unpubRow = preDb.prepare(`SELECT rights_confirmed, rights_status FROM master_reels WHERE id = 'mr_unpub'`).get() as any;
-      const pubRow = preDb.prepare(`SELECT rights_confirmed, rights_status FROM master_reels WHERE id = 'mr_pub'`).get() as any;
+      const pubRow = preDb.prepare(`SELECT rights_confirmed, rights_status, rights_evidence, publishing_status, youtube_video_id FROM master_reels WHERE id = 'mr_pub'`).get() as any;
       check(
         unpubRow.rights_confirmed === 0 && unpubRow.rights_status === 'PENDING_RIGHTS_REVIEW',
         'Migration 0020 resets unpublished master_reels from implicit default 1 to PENDING_RIGHTS_REVIEW (0)'
       );
       check(
-        pubRow.rights_confirmed === 1 && pubRow.rights_status === 'RIGHTS_CONFIRMED',
-        'Migration 0020 preserves already-published master_reels as RIGHTS_CONFIRMED'
+        pubRow.rights_confirmed === 0 &&
+          pubRow.rights_status === 'PENDING_RIGHTS_REVIEW' &&
+          pubRow.rights_evidence === null &&
+          pubRow.publishing_status === 'PUBLISHED' &&
+          pubRow.youtube_video_id === 'ZHnMCHLUpjc',
+        'Migration 0020 resets previously-published master_reels without per-Reel evidence to PENDING_RIGHTS_REVIEW while preserving publication data'
       );
       preDb.close();
       rawDb.close();

@@ -89,11 +89,11 @@ SELECT
     apify_account_id, apify_run_id, apify_dataset_id, acquisition_status,
     drive_file_id, drive_file_url, drive_folder_id, publishing_status,
     youtube_video_id, youtube_video_url, youtube_privacy_status,
-    CASE WHEN publishing_status = 'PUBLISHED' AND rights_confirmed = 1 THEN 1 ELSE 0 END,
-    CASE WHEN publishing_status = 'PUBLISHED' AND rights_confirmed = 1 THEN 'RIGHTS_CONFIRMED' ELSE 'PENDING_RIGHTS_REVIEW' END,
-    CASE WHEN publishing_status = 'PUBLISHED' AND rights_confirmed = 1 THEN COALESCE(published_at, updated_at) ELSE NULL END,
-    CASE WHEN publishing_status = 'PUBLISHED' AND rights_confirmed = 1 THEN 'historical-migration-0020' ELSE NULL END,
-    CASE WHEN publishing_status = 'PUBLISHED' AND rights_confirmed = 1 THEN 'Historical pre-0020 published record' ELSE NULL END,
+    0,
+    'PENDING_RIGHTS_REVIEW',
+    NULL,
+    NULL,
+    NULL,
     retry_count, max_retries, lease_token, lease_expires_at,
     last_error, archived_at, published_at, created_at, updated_at,
     ai_youtube_title, ai_youtube_description, ai_hashtags_json, ai_keywords_json,
@@ -117,13 +117,18 @@ ALTER TABLE upload_jobs ADD COLUMN rights_decided_at TEXT;
 ALTER TABLE upload_jobs ADD COLUMN rights_operator_identity TEXT;
 ALTER TABLE upload_jobs ADD COLUMN rights_evidence TEXT;
 
+-- Reset legacy pre-0020 jobs lacking verifiable per-Reel rights evidence to default-deny review
 UPDATE upload_jobs
 SET
-    rights_status = 'RIGHTS_CONFIRMED',
-    rights_decided_at = COALESCE(rights_decided_at, updated_at),
-    rights_operator_identity = COALESCE(rights_operator_identity, 'historical-migration-0020'),
-    rights_evidence = COALESCE(rights_evidence, 'Historical pre-0020 confirmed upload job')
-WHERE rights_confirmed = 1;
+    rights_confirmed = 0,
+    rights_status = 'PENDING_RIGHTS_REVIEW',
+    rights_decided_at = NULL,
+    rights_operator_identity = NULL,
+    rights_evidence = NULL
+WHERE rights_evidence IS NULL
+   OR TRIM(rights_evidence) = ''
+   OR LOWER(TRIM(rights_evidence)) LIKE 'historical pre-0020%'
+   OR rights_operator_identity = 'historical-migration-0020';
 
 ALTER TABLE bulk_queue_items ADD COLUMN rights_confirmed INTEGER NOT NULL DEFAULT 0;
 ALTER TABLE bulk_queue_items ADD COLUMN rights_status TEXT NOT NULL DEFAULT 'PENDING_RIGHTS_REVIEW';

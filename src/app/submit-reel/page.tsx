@@ -254,7 +254,7 @@ export default function SubmitReelPage() {
         setSubmissionFeedback({
           type: 'success',
           message:
-            'Standing content-rights declaration activated (v1.0.0). Future Reels can be submitted with a single click.',
+            'Standing content-rights declaration recorded (v1.0.0). Explicit per-Reel rights confirmation is still required for every Reel submitted.',
         });
       } else {
         setSubmissionFeedback({

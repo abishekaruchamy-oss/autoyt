@@ -164,7 +164,7 @@ export function BulkQueueSection() {
         setRightsActive(true);
         setFeedback({
           type: 'success',
-          message: 'Standing content-rights declaration activated. Bulk queue is ready to submit.',
+          message: 'Standing content-rights declaration recorded. Explicit per-Reel/batch confirmation is still required on submission.',
         });
       } else {
         setFeedback({
