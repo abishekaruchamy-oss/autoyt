@@ -426,3 +426,60 @@ export function buildSourceAuthorizedRightsDecision(
     source_authorization_id: auth.id,
   };
 }
+
+const ELIGIBLE_PENDING_AUTH_STATUSES = new Set([
+  'WAITING_FOR_AUTHORIZATION',
+  'SUBMITTED',
+  'RECEIVED',
+  'VALIDATING_URL',
+  'CHECKING_RIGHTS_POLICY',
+  'MEDIA_AVAILABLE',
+  'STORED_IN_DRIVE',
+  'QUEUED_FOR_UPLOAD',
+]);
+
+/**
+ * Guards source-authorization approval so previously completed, permanently failed,
+ * already uploaded, or registry-published jobs are NEVER reopened or rewritten.
+ */
+export function isJobEligibleForAuthorizationApproval(
+  job: {
+    status: string;
+    rights_status?: string | null;
+    rights_confirmed?: boolean | null;
+    youtube_video_id?: string | null;
+    completed_at?: string | null;
+  },
+  options?: {
+    hasRegistryPublication?: boolean;
+  }
+): { eligible: boolean; reason: string } {
+  if (job.status === 'COMPLETED') {
+    return { eligible: false, reason: 'Completed job cannot be reopened or modified by source authorization approval.' };
+  }
+  if (job.status === 'PERMANENTLY_FAILED' || job.status === 'FAILED') {
+    return { eligible: false, reason: `Job in ${job.status} cannot be automatically reopened by authorization approval.` };
+  }
+  if (job.rights_status === 'RIGHTS_REJECTED') {
+    return { eligible: false, reason: 'Job with RIGHTS_REJECTED cannot be approved automatically.' };
+  }
+  if (typeof job.youtube_video_id === 'string' && job.youtube_video_id.trim().length > 0) {
+    return { eligible: false, reason: 'Job already has a published YouTube video ID and cannot be reopened.' };
+  }
+  if (job.completed_at) {
+    return { eligible: false, reason: 'Job already has a completion timestamp and cannot be reopened.' };
+  }
+  if (options?.hasRegistryPublication) {
+    return { eligible: false, reason: 'Reel already has a completed upload registry record and cannot be reopened.' };
+  }
+  if (job.status === 'RIGHTS_VALIDATED' && job.rights_confirmed && job.rights_status === 'RIGHTS_CONFIRMED') {
+    return { eligible: false, reason: 'Job rights are already validated (idempotent no-op).' };
+  }
+  if (
+    job.status === 'WAITING_FOR_AUTHORIZATION' ||
+    (job.rights_status === 'PENDING_RIGHTS_REVIEW' && ELIGIBLE_PENDING_AUTH_STATUSES.has(job.status))
+  ) {
+    return { eligible: true, reason: 'Job is non-terminal and awaiting source authorization.' };
+  }
+  return { eligible: false, reason: `Job status ${job.status} is not eligible for authorization approval.` };
+}

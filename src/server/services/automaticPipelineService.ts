@@ -32,6 +32,7 @@ import {
 } from '../media/streamValidation';
 import { stripCreatorAttribution } from '../metadata/TopicMetadataService';
 import { decryptToken, encryptToken } from '@/lib/crypto';
+import { evaluatePassiveSafetyPolicy, isProductionRuntime } from '@/lib/security';
 
 export type ErrorClassification = {
   retryable: boolean;
@@ -747,8 +748,21 @@ export class AutomaticPipelineService {
         }
       }
 
-      // 5. Evaluate global publishing gate unless explicit approved test override
-      if (!options?.ignoreScheduleGateForApprovedManualTest) {
+      // 5. Enforce passive safety flags and global publishing gate before any YouTube upload
+      const passivePolicy = evaluatePassiveSafetyPolicy();
+      if (passivePolicy.automaticUploadsRestricted) {
+        const queuedJob = (await Repository.updateUploadJob(job.id, {
+          status: 'QUEUED_FOR_UPLOAD',
+          error_details: passivePolicy.reason,
+        })) || job;
+        return {
+          job: queuedJob,
+          action: 'HELD_GATE',
+          message: passivePolicy.reason,
+        };
+      }
+
+      if (!options?.ignoreScheduleGateForApprovedManualTest || isProductionRuntime()) {
         const gate = await GlobalPublishingGateService.evaluateAndReservePublishGate({
           nowMs,
           source: 'MANUAL_SUBMISSION',
@@ -1039,7 +1053,26 @@ export class AutomaticPipelineService {
     const nowMs = options?.nowMs ?? Date.now();
     const maxJobs = Math.max(1, options?.maxJobsPerTick ?? 3);
 
-    const gate = options?.ignoreScheduleGateForApprovedManualTest
+    const safety = evaluatePassiveSafetyPolicy();
+    if (safety.automaticUploadsRestricted) {
+      return {
+        success: false,
+        status: 'IDLE',
+        reason: safety.reason,
+        gateCode: 'PAUSED',
+        inspectedCount: 0,
+        advancedCount: 0,
+        completedCount: 0,
+        recoveredCount: 0,
+        heldAuthCount: 0,
+        retryScheduledCount: 0,
+        permanentlyFailedCount: 0,
+        results: [],
+      };
+    }
+
+    const allowTestOverride = Boolean(options?.ignoreScheduleGateForApprovedManualTest && !isProductionRuntime());
+    const gate = allowTestOverride
       ? { allowed: true, code: 'ALLOWED', reason: 'Explicit override' }
       : await GlobalPublishingGateService.evaluatePublishGate({ nowMs });
 

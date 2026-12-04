@@ -2,7 +2,7 @@ import { NextResponse } from 'next/server';
 import { SequentialSchedulerService } from '@/server/queue/SequentialSchedulerService';
 import { AutomaticPipelineService } from '@/server/services/automaticPipelineService';
 import { requireSchedulerApi } from '@/lib/auth';
-import { NO_STORE_HEADERS } from '@/lib/security';
+import { NO_STORE_HEADERS, evaluatePassiveSafetyPolicy } from '@/lib/security';
 
 export const runtime = 'nodejs';
 export const dynamic = 'force-dynamic';
@@ -10,6 +10,14 @@ export const dynamic = 'force-dynamic';
 export async function POST(req: Request) {
   const authError = requireSchedulerApi(req);
   if (authError) return authError;
+
+  const safety = evaluatePassiveSafetyPolicy();
+  if (safety.automaticUploadsRestricted || safety.scheduledPollingDisabled) {
+    return NextResponse.json(
+      { success: false, error: safety.reason },
+      { status: 403, headers: NO_STORE_HEADERS }
+    );
+  }
 
   try {
     const body = (await req.json().catch(() => ({}))) as any;
@@ -33,6 +41,14 @@ export async function POST(req: Request) {
 export async function GET(req: Request) {
   const authError = requireSchedulerApi(req);
   if (authError) return authError;
+
+  const safety = evaluatePassiveSafetyPolicy();
+  if (safety.automaticUploadsRestricted || safety.scheduledPollingDisabled) {
+    return NextResponse.json(
+      { success: false, error: safety.reason },
+      { status: 403, headers: NO_STORE_HEADERS }
+    );
+  }
 
   try {
     const url = new URL(req.url);

@@ -1,6 +1,12 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { requireAdminApi } from '@/lib/auth';
-import { NO_STORE_HEADERS, sanitizeErrorMessage, sanitizeUploadJobForApi } from '@/lib/security';
+import {
+  NO_STORE_HEADERS,
+  evaluatePassiveSafetyPolicy,
+  isProductionRuntime,
+  sanitizeErrorMessage,
+  sanitizeUploadJobForApi,
+} from '@/lib/security';
 import { Repository } from '@/server/db/repository';
 import { PipelineService } from '@/server/services/pipelineService';
 import { isGoogleConnected } from '@/server/services/googleAuthService';
@@ -27,9 +33,16 @@ export async function POST(
     // Empty body is acceptable for standard retry
   }
 
+  if (isProductionRuntime() && body.controlledOneTimeUpload) {
+    return NextResponse.json(
+      { success: false, error: 'Controlled one-time upload bypass is strictly forbidden in production.' },
+      { status: 403, headers: NO_STORE_HEADERS }
+    );
+  }
+
+  const safety = evaluatePassiveSafetyPolicy();
   const isStagingRestricted =
-    process.env.DISABLE_AUTOMATIC_UPLOADS === 'true' ||
-    process.env.PASSIVE_STAGING_MODE === 'true' ||
+    safety.automaticUploadsRestricted ||
     process.env.ENVIRONMENT === 'staging';
 
   if (isStagingRestricted && !body.controlledOneTimeUpload) {

@@ -37,6 +37,7 @@ import {
 } from '../media/streamValidation';
 import { inspectMp4TracksFromUrl } from '../media/mp4Inspector';
 import { encryptToken, decryptToken } from '@/lib/crypto';
+import { evaluatePassiveSafetyPolicy, isProductionRuntime } from '@/lib/security';
 import { formatBytes } from '@/lib/utils';
 import {
   TopicMetadataService,
@@ -1388,6 +1389,19 @@ export class PipelineService {
       throw new Error(retryRightsEval.reason);
     }
 
+    if (isProductionRuntime() && options?.controlledOneTimeUpload) {
+      throw new Error('[PRODUCTION_GUARD] Controlled one-time upload bypass is strictly forbidden in production.');
+    }
+
+    const passivePolicy = evaluatePassiveSafetyPolicy();
+    if (passivePolicy.automaticUploadsRestricted && !options?.controlledOneTimeUpload) {
+      await Repository.updateUploadJob(jobId, {
+        status: 'MEDIA_AVAILABLE',
+        error_details: passivePolicy.reason,
+      });
+      throw new Error(passivePolicy.reason);
+    }
+
     // Server-Side Strict Publishing Schedule Pause Enforcement on Retry
     const schedule = await Repository.getPublishingScheduleSettings();
     if (!schedule.is_enabled && !options?.controlledOneTimeUpload) {
@@ -2094,15 +2108,18 @@ export class PipelineService {
       geminiApiKey?: string;
       holdUnauthorizedSubmission?: boolean;
       sourceHandle?: string;
+      controlledOneTimeUpload?: boolean;
+      controlledOneShotTargetShortcode?: string;
       queueContext?: { itemId: string; leaseToken: string };
     }
   ): Promise<UploadJob> {
-    // 0. Forbid sandbox bypass in production mode
-    const isProductionEnvTop =
-      process.env.ENVIRONMENT === 'production' ||
-      process.env.AUTOSHORTS_PRODUCTION_MODE === 'true';
-    if (isProductionEnvTop && options?.sandbox) {
-      throw new Error('[PRODUCTION_GUARD] Sandbox execution bypass is strictly forbidden in production.');
+    // 0. Forbid sandbox & one-shot test bypasses in production mode
+    const isProductionEnvTop = isProductionRuntime();
+    if (
+      isProductionEnvTop &&
+      (options?.sandbox || options?.controlledOneTimeUpload || payload.controlledOneTimeUpload)
+    ) {
+      throw new Error('[PRODUCTION_GUARD] Sandbox and one-shot test execution bypasses are strictly forbidden in production.');
     }
 
     // 1. Rights Verification Policy:
@@ -2734,13 +2751,29 @@ export class PipelineService {
             return held || job;
           }
         } else {
-          // 8a. Atomic Server-Side Global Publishing Slot Reservation (pause, daily/weekly caps, 6h interval, slots)
-          const gate = await GlobalPublishingGateService.evaluateAndReservePublishGate({
-            nowMs: options?.nowMs,
-            source: 'MANUAL_SUBMISSION',
-            shortcode,
-            driveFileId: payload.driveFileId,
-          });
+          // 8a. Enforce Passive Staging / Disabled Automatic Upload Policy + Atomic Publishing Gate
+          const passivePolicy = evaluatePassiveSafetyPolicy();
+          const requestedOneShot = Boolean(options?.controlledOneTimeUpload || payload.controlledOneTimeUpload);
+          const isValidOneShot =
+            !isProductionEnv &&
+            requestedOneShot &&
+            (!options?.controlledOneShotTargetShortcode || options.controlledOneShotTargetShortcode === shortcode);
+
+          const gate =
+            passivePolicy.automaticUploadsRestricted && !isValidOneShot
+              ? {
+                  allowed: false as const,
+                  code: 'PAUSED' as const,
+                  reason: passivePolicy.reason,
+                  reservationId: undefined,
+                }
+              : await GlobalPublishingGateService.evaluateAndReservePublishGate({
+                  nowMs: options?.nowMs,
+                  source: 'MANUAL_SUBMISSION',
+                  shortcode,
+                  driveFileId: payload.driveFileId,
+                  controlledPauseOverride: isValidOneShot,
+                });
           if (!gate.allowed) {
             const shouldPrepareDriveAndQueue =
               (gate.code === 'PAUSED' && payload.prepareForManualPublish) ||

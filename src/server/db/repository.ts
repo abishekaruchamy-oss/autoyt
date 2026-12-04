@@ -3794,7 +3794,7 @@ export class Repository {
               SUM(CASE WHEN ai_generation_status = 'COMPLETED' OR (ai_youtube_title IS NOT NULL AND TRIM(ai_youtube_title) != '') THEN 1 ELSE 0 END) as metadata_generated_jobs,
               SUM(CASE WHEN status IN ('YOUTUBE_PROCESSING', 'VERIFYING_YOUTUBE_PUBLICATION', 'VERIFYING_UPLOAD') THEN 1 ELSE 0 END) as yt_processing_jobs,
               SUM(CASE WHEN COALESCE(auto_recovered, 0) = 1 THEN 1 ELSE 0 END) as auto_recovered_jobs,
-              SUM(CASE WHEN status = 'WAITING_FOR_AUTHORIZATION' OR (rights_status = 'PENDING_RIGHTS_REVIEW' AND status NOT IN ('COMPLETED', 'FAILED', 'PERMANENTLY_FAILED')) THEN 1 ELSE 0 END) as requiring_auth_jobs
+              SUM(CASE WHEN status = 'WAITING_FOR_AUTHORIZATION' THEN 1 ELSE 0 END) as requiring_auth_jobs
             FROM upload_jobs
           `)
           .bind(todayStart)
@@ -3812,7 +3812,7 @@ export class Repository {
               SUM(CASE WHEN ai_generation_status = 'COMPLETED' OR (ai_youtube_title IS NOT NULL AND TRIM(ai_youtube_title) != '') THEN 1 ELSE 0 END) as metadata_generated_jobs,
               SUM(CASE WHEN status IN ('VERIFYING_YOUTUBE_PUBLICATION', 'VERIFYING_UPLOAD') THEN 1 ELSE 0 END) as yt_processing_jobs,
               0 as auto_recovered_jobs,
-              SUM(CASE WHEN rights_status = 'PENDING_RIGHTS_REVIEW' AND status NOT IN ('COMPLETED', 'FAILED') THEN 1 ELSE 0 END) as requiring_auth_jobs
+              SUM(CASE WHEN status = 'WAITING_FOR_AUTHORIZATION' THEN 1 ELSE 0 END) as requiring_auth_jobs
             FROM upload_jobs
           `)
           .bind(todayStart)
@@ -3871,12 +3871,7 @@ export class Repository {
       ).length;
       autoRecoveredCount = jobs.filter((j) => Boolean(j.auto_recovered)).length;
       requiringAuthCount = jobs.filter(
-        (j) =>
-          j.status === 'WAITING_FOR_AUTHORIZATION' ||
-          (j.rights_status === 'PENDING_RIGHTS_REVIEW' &&
-            j.status !== 'COMPLETED' &&
-            j.status !== 'FAILED' &&
-            j.status !== 'PERMANENTLY_FAILED')
+        (j) => j.status === 'WAITING_FOR_AUTHORIZATION'
       ).length;
     }
 
@@ -10576,6 +10571,77 @@ export class Repository {
         job.updated_at = nowIso;
       }
     }
+  }
+
+  /**
+   * Single-use, narrowly scoped, auditable claim for a controlled non-Production one-shot test upload.
+   * Ensures a one-shot test token/nonce cannot be replayed or applied to other queued jobs.
+   */
+  static async claimControlledOneShotExecution(params: {
+    nonce: string;
+    shortcode: string;
+    justification: string;
+    actor?: string;
+    flags?: Record<string, boolean>;
+  }): Promise<{ claimed: boolean; reason?: string }> {
+    const cleanNonce = params.nonce.trim();
+    const cleanShortcode = params.shortcode.trim();
+    const cleanReason = params.justification.trim();
+    if (!cleanNonce || !cleanShortcode || !cleanReason) {
+      return {
+        claimed: false,
+        reason: 'Controlled one-shot test requires a non-empty nonce, target shortcode, and justification.',
+      };
+    }
+
+    const marker = `oneshot_nonce:${cleanNonce}`;
+    const d1 = getD1Database();
+    if (d1) {
+      const existing = await d1
+        .prepare(
+          `SELECT id FROM activity_logs WHERE details LIKE ? LIMIT 1`
+        )
+        .bind(`%${marker}%`)
+        .first<{ id: string }>();
+      if (existing) {
+        return {
+          claimed: false,
+          reason: `Controlled one-shot test nonce "${cleanNonce}" has already been consumed.`,
+        };
+      }
+    } else {
+      const used = store.activityLogs.some((l) => {
+        const serialized =
+          typeof l.details === 'string'
+            ? l.details
+            : l.details
+            ? JSON.stringify(l.details)
+            : '';
+        return serialized.includes(marker);
+      });
+      if (used) {
+        return {
+          claimed: false,
+          reason: `Controlled one-shot test nonce "${cleanNonce}" has already been consumed.`,
+        };
+      }
+    }
+
+    await this.logActivity(
+      'JOB_RETRIED',
+      `CONTROLLED_ONESHOT_UPLOAD authorized for Reel #${cleanShortcode}: ${cleanReason}`,
+      params.actor || 'operator-admin',
+      {
+        marker,
+        nonce: cleanNonce,
+        shortcode: cleanShortcode,
+        justification: cleanReason,
+        flags: params.flags || {},
+        auditableOneShot: true,
+      }
+    );
+
+    return { claimed: true };
   }
 }
 

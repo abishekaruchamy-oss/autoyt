@@ -130,7 +130,8 @@ async function runPhase9Tests() {
 
   try {
     process.env.ENVIRONMENT = 'staging';
-    process.env.PASSIVE_STAGING_MODE = 'true';
+    delete process.env.PASSIVE_STAGING_MODE;
+    delete process.env.DISABLE_AUTOMATIC_UPLOADS;
     process.env.NODE_ENV = 'test';
     process.env.GEMINI_API_KEY = 'mock_phase9_gemini_key';
     process.env.PHASE9_STRICT_AI_METADATA = 'true';

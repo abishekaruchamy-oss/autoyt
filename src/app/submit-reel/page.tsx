@@ -30,6 +30,7 @@ import {
   MediaAcquisitionProviderChoice,
 } from '@/types';
 import { getJobStatusBadge, formatRelativeTime, formatHumanReadableJobError } from '@/lib/utils';
+import { extractReelShortcode } from '@/lib/instagramUrl';
 import { fetchJsonWithTimeout } from '@/lib/apiClient';
 import { authFetch } from '@/lib/clientAuthFetch';
 import { InlineNoticeBanner } from '@/components/ui/PageStateCard';
@@ -111,44 +112,10 @@ export default function SubmitReelPage() {
   const [loadingJobs, setLoadingJobs] = useState(true);
   const [loadJobsError, setLoadJobsError] = useState<string | null>(null);
 
-  // Live client-side shortcode extraction matching backend MediaResolver strict host validation
+  // Live client-side shortcode extraction matching backend MediaResolver strict host & path validation
   const extractedShortcode = useMemo(() => {
-    const trimmed = reelUrl.trim();
-    if (!trimmed) return null;
-    if (
-      /^[A-Za-z0-9_-]{9,25}$/.test(trimmed) &&
-      !/^[a-z]+(?:-[a-z]+)+$/.test(trimmed)
-    ) {
-      return trimmed;
-    }
-    try {
-      const parsed = new URL(trimmed.includes('://') ? trimmed : `https://${trimmed}`);
-      if ((parsed.protocol !== 'https:' && parsed.protocol !== 'http:') || parsed.username || parsed.password) {
-        return null;
-      }
-      const host = parsed.hostname.toLowerCase();
-      const isPermittedIgHost =
-        host === 'instagram.com' ||
-        host === 'www.instagram.com' ||
-        host === 'm.instagram.com' ||
-        host === 'l.instagram.com' ||
-        host === 'instagr.am' ||
-        host === 'www.instagr.am' ||
-        host.endsWith('.instagram.com');
-      if (!isPermittedIgHost) {
-        return null;
-      }
-      const segments = parsed.pathname.split('/').filter(Boolean);
-      if (segments.length >= 2 && ['reel', 'reels', 'p', 'tv'].includes(segments[0].toLowerCase())) {
-        const code = segments[1];
-        if (/^[A-Za-z0-9_-]{9,25}$/.test(code)) {
-          return code;
-        }
-      }
-    } catch {
-      return null;
-    }
-    return null;
+    const extraction = extractReelShortcode(reelUrl);
+    return extraction.isValid ? extraction.shortcode : null;
   }, [reelUrl]);
 
   const fetchAutomationDefaults = useCallback(async () => {

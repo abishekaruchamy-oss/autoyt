@@ -85,7 +85,8 @@ function createSqliteD1() {
 
 async function seedBaseEnv(): Promise<void> {
   process.env.ENVIRONMENT = 'staging';
-  process.env.PASSIVE_STAGING_MODE = 'true';
+  delete process.env.PASSIVE_STAGING_MODE;
+  delete process.env.DISABLE_AUTOMATIC_UPLOADS;
   process.env.ADMIN_ACCESS_KEY = 'p81-test-admin-key-123';
   process.env.ADMIN_SESSION_SECRET = 'p81-test-session-secret-32chars-min';
   process.env.TOKEN_ENCRYPTION_KEY = '0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef';

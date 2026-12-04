@@ -382,7 +382,7 @@ async function runTests() {
 
     // 2b. When in Staging, retryJob MUST force 'private' even if DB or options say 'public'
     process.env.ENVIRONMENT = 'staging';
-    process.env.PASSIVE_STAGING_MODE = 'true';
+    delete process.env.PASSIVE_STAGING_MODE;
     await Repository.updateAutomationSettings({ default_visibility: 'public' });
     const jobToRetry = await Repository.addUploadJob({
       reel_id: 'reel_RetryStg01',

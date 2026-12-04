@@ -90,84 +90,8 @@ export interface IMediaProvider {
  * - https://instagr.am/reel/C3b4XyzABC1
  * - Shortcode directly: C3b4XyzABC1
  */
-const PERMITTED_INSTAGRAM_HOSTS = new Set([
-  'instagram.com',
-  'www.instagram.com',
-  'm.instagram.com',
-  'l.instagram.com',
-  'instagr.am',
-  'www.instagr.am',
-]);
-
-function isPermittedInstagramHostname(host: string): boolean {
-  const normalized = host.toLowerCase();
-  return PERMITTED_INSTAGRAM_HOSTS.has(normalized) || normalized.endsWith('.instagram.com');
-}
-
-export function extractReelShortcode(input: string): {
-  isValid: boolean;
-  shortcode: string | null;
-  canonicalUrl: string | null;
-  error?: string;
-} {
-  if (!input || typeof input !== 'string') {
-    return { isValid: false, shortcode: null, canonicalUrl: null, error: 'URL input cannot be empty' };
-  }
-
-  const trimmed = input.trim();
-
-  // Pattern 1: Direct shortcode (9 to 25 alphanumeric, hyphens, or underscores)
-  if (/^[A-Za-z0-9_-]{9,25}$/.test(trimmed) && !/^[a-z]+(?:-[a-z]+)+$/.test(trimmed)) {
-    return {
-      isValid: true,
-      shortcode: trimmed,
-      canonicalUrl: `https://www.instagram.com/reel/${trimmed}/`,
-    };
-  }
-
-  // Pattern 2: Standard Instagram URLs (strict protocol + exact domain allowlist + no userinfo spoofing)
-  try {
-    const parsed = new URL(trimmed.includes('://') ? trimmed : `https://${trimmed}`);
-    if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') {
-      return { isValid: false, shortcode: null, canonicalUrl: null, error: 'URL protocol must be https:// or http://' };
-    }
-    if (parsed.username || parsed.password) {
-      return { isValid: false, shortcode: null, canonicalUrl: null, error: 'Embedded URL credentials are not permitted' };
-    }
-
-    const host = parsed.hostname.toLowerCase();
-    if (!isPermittedInstagramHostname(host)) {
-      return { isValid: false, shortcode: null, canonicalUrl: null, error: 'Domain must be instagram.com or instagr.am' };
-    }
-
-    const segments = parsed.pathname.split('/').filter(Boolean);
-    // Looking for: ['reel', 'SHORTCODE'] or ['p', 'SHORTCODE'] or ['reels', 'SHORTCODE'] or ['tv', 'SHORTCODE']
-    if (segments.length >= 2 && ['reel', 'reels', 'p', 'tv'].includes(segments[0].toLowerCase())) {
-      const code = segments[1];
-      if (/^[A-Za-z0-9_-]{9,25}$/.test(code)) {
-        return {
-          isValid: true,
-          shortcode: code,
-          canonicalUrl: `https://www.instagram.com/reel/${code}/`,
-        };
-      }
-    }
-  } catch {
-    return {
-      isValid: false,
-      shortcode: null,
-      canonicalUrl: null,
-      error: 'Invalid Instagram Reel URL format. Example: https://www.instagram.com/reel/C3b4XyzABC1/',
-    };
-  }
-
-  return {
-    isValid: false,
-    shortcode: null,
-    canonicalUrl: null,
-    error: 'Invalid Instagram Reel URL format. Example: https://www.instagram.com/reel/C3b4XyzABC1/',
-  };
-}
+import { extractReelShortcode, isPermittedInstagramHostname } from '@/lib/instagramUrl';
+export { extractReelShortcode, isPermittedInstagramHostname };
 
 /**
  * Provider 1: Creator-Authorized Direct Video URL Provider

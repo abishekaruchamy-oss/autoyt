@@ -1,6 +1,11 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { requireAdminApi } from '@/lib/auth';
-import { NO_STORE_HEADERS, isProductionRuntime, sanitizeErrorMessage } from '@/lib/security';
+import {
+  NO_STORE_HEADERS,
+  evaluatePassiveSafetyPolicy,
+  isProductionRuntime,
+  sanitizeErrorMessage,
+} from '@/lib/security';
 import { DriveShortsSchedulerService } from '@/server/queue/DriveShortsSchedulerService';
 import { AutomaticPipelineService } from '@/server/services/automaticPipelineService';
 
@@ -21,6 +26,17 @@ export async function POST(req: NextRequest) {
         {
           success: false,
           error: 'forceSlot and mock bypass flags are strictly forbidden in production.',
+        },
+        { status: 403, headers: NO_STORE_HEADERS }
+      );
+    }
+
+    const safety = evaluatePassiveSafetyPolicy();
+    if (safety.automaticUploadsRestricted && !mock) {
+      return NextResponse.json(
+        {
+          success: false,
+          error: safety.reason,
         },
         { status: 403, headers: NO_STORE_HEADERS }
       );

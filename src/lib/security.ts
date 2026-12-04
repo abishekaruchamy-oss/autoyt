@@ -18,6 +18,45 @@ export function isProductionRuntime(): boolean {
   );
 }
 
+export interface PassiveSafetyPolicyState {
+  passiveMode: boolean;
+  automaticUploadsDisabled: boolean;
+  scheduledPollingDisabled: boolean;
+  backfillDisabled: boolean;
+  automaticUploadsRestricted: boolean;
+  reason: string;
+}
+
+/**
+ * Evaluates passive Staging safety flags across scheduled ticks, queue processors,
+ * backfill, bulk queue, and ordinary upload entry points.
+ */
+export function evaluatePassiveSafetyPolicy(): PassiveSafetyPolicyState {
+  const passiveMode = process.env.PASSIVE_STAGING_MODE === 'true';
+  const automaticUploadsDisabled = process.env.DISABLE_AUTOMATIC_UPLOADS === 'true';
+  const scheduledPollingDisabled = process.env.DISABLE_SCHEDULED_POLLING === 'true';
+  const backfillDisabled = process.env.DISABLE_AUTOMATIC_BACKFILL === 'true';
+  const automaticUploadsRestricted = passiveMode || automaticUploadsDisabled;
+
+  const activeFlags: string[] = [];
+  if (passiveMode) activeFlags.push('PASSIVE_STAGING_MODE=true');
+  if (automaticUploadsDisabled) activeFlags.push('DISABLE_AUTOMATIC_UPLOADS=true');
+  if (scheduledPollingDisabled) activeFlags.push('DISABLE_SCHEDULED_POLLING=true');
+  if (backfillDisabled) activeFlags.push('DISABLE_AUTOMATIC_BACKFILL=true');
+
+  return {
+    passiveMode,
+    automaticUploadsDisabled,
+    scheduledPollingDisabled,
+    backfillDisabled,
+    automaticUploadsRestricted,
+    reason:
+      activeFlags.length > 0
+        ? `Passive/disabled safety locks active (${activeFlags.join(', ')}). Ordinary automatic uploads and scheduled runs are blocked.`
+        : 'Active execution permitted.',
+  };
+}
+
 /**
  * Redacts OAuth tokens, signed CDN parameters, bearer credentials, and
  * encrypted ciphertext payloads before logging or displaying error messages.

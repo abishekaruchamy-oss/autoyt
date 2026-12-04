@@ -177,7 +177,8 @@ async function runTests() {
   process.env.ENCRYPTION_KEY = process.env.ENCRYPTION_KEY || '0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef';
   process.env.GEMINI_API_KEY = 'mock_gemini_key_11i2';
   process.env.ENVIRONMENT = 'staging';
-  process.env.PASSIVE_STAGING_MODE = 'true';
+  delete process.env.PASSIVE_STAGING_MODE;
+  delete process.env.DISABLE_AUTOMATIC_UPLOADS;
 
   const validMp4 = buildValidMp4Bytes();
   const parsedMp4 = inspectMp4TracksFromBytes(validMp4);

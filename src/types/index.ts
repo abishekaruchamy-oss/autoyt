@@ -106,6 +106,8 @@ export interface ReelSubmissionPayload {
   sourceHandle?: string;
   prepareForManualPublish?: boolean;
   autoQueueWhenScheduleActive?: boolean;
+  controlledOneTimeUpload?: boolean;
+  oneShotTestJustification?: string;
   sandbox?: boolean;
 }
 

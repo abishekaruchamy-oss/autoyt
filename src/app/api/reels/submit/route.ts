@@ -1,6 +1,12 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { requireAdminApi } from '@/lib/auth';
-import { NO_STORE_HEADERS, isProductionRuntime, sanitizeErrorMessage, sanitizeUploadJobForApi } from '@/lib/security';
+import {
+  NO_STORE_HEADERS,
+  evaluatePassiveSafetyPolicy,
+  isProductionRuntime,
+  sanitizeErrorMessage,
+  sanitizeUploadJobForApi,
+} from '@/lib/security';
 import { PipelineService } from '@/server/services/pipelineService';
 import { GlobalDuplicatePreventionService } from '@/server/services/globalDuplicatePreventionService';
 import { Repository } from '@/server/db/repository';
@@ -26,12 +32,14 @@ export async function POST(request: NextRequest) {
       confirmedRights,
       rightsEvidence,
       rightsOperatorIdentity,
+      controlledOneTimeUpload,
+      oneShotTestJustification,
       sandbox,
     } = body;
 
-    if (isProductionRuntime() && sandbox) {
+    if (isProductionRuntime() && (sandbox || controlledOneTimeUpload)) {
       return NextResponse.json(
-        { success: false, error: 'Sandbox bypass is strictly forbidden in production.' },
+        { success: false, error: 'Sandbox and controlled one-shot upload bypasses are strictly forbidden in production.' },
         { status: 403, headers: NO_STORE_HEADERS }
       );
     }
@@ -73,6 +81,38 @@ export async function POST(request: NextRequest) {
       );
     }
 
+    const safetyPolicy = evaluatePassiveSafetyPolicy();
+    const isOneShotRequested = Boolean(controlledOneTimeUpload);
+    if (isOneShotRequested) {
+      const cleanJustification = typeof oneShotTestJustification === 'string' ? oneShotTestJustification.trim() : '';
+      const cleanNonce = typeof idempotencyKey === 'string' ? idempotencyKey.trim() : '';
+      if (!cleanJustification || !cleanNonce) {
+        return NextResponse.json(
+          {
+            success: false,
+            error: 'Controlled one-shot test upload requires both idempotencyKey (single-use nonce) and oneShotTestJustification.',
+          },
+          { status: 400, headers: NO_STORE_HEADERS }
+        );
+      }
+      const claim = await Repository.claimControlledOneShotExecution({
+        nonce: cleanNonce,
+        shortcode: extraction.shortcode,
+        justification: cleanJustification,
+        actor: rightsOperatorIdentity || 'operator-admin',
+        flags: {
+          PASSIVE_STAGING_MODE: safetyPolicy.passiveMode,
+          DISABLE_AUTOMATIC_UPLOADS: safetyPolicy.automaticUploadsDisabled,
+        },
+      });
+      if (!claim.claimed) {
+        return NextResponse.json(
+          { success: false, error: claim.reason || 'Controlled one-shot test token already consumed.' },
+          { status: 409, headers: NO_STORE_HEADERS }
+        );
+      }
+    }
+
     const payload: ReelSubmissionPayload = {
       reelUrl,
       directVideoUrl: directVideoUrl || undefined,
@@ -86,6 +126,8 @@ export async function POST(request: NextRequest) {
       rightsOperatorIdentity: rightsOperatorIdentity || undefined,
       prepareForManualPublish,
       autoQueueWhenScheduleActive: body.autoQueueWhenScheduleActive ?? true,
+      controlledOneTimeUpload: isOneShotRequested,
+      oneShotTestJustification: oneShotTestJustification || undefined,
     };
 
     const [preDup, existingPreJob] = await Promise.all([
@@ -100,6 +142,8 @@ export async function POST(request: NextRequest) {
       sandbox: Boolean(sandbox),
       requireAiMetadata: !sandbox,
       holdUnauthorizedSubmission: confirmedRights === undefined,
+      controlledOneTimeUpload: isOneShotRequested,
+      controlledOneShotTargetShortcode: isOneShotRequested ? extraction.shortcode : undefined,
     });
 
     let fallbackMeta: {
