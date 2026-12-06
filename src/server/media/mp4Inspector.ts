@@ -650,6 +650,35 @@ async function readBoundedRangePrefix(res: Response, maxBytes: number): Promise<
   return out;
 }
 
+function buildTimeoutAbortSignal(timeoutMs: number): {
+  signal: AbortSignal;
+  cleanup: () => void;
+} {
+  const controller = new AbortController();
+  const timer = setTimeout(() => {
+    controller.abort(new Error(`MP4 inspection request timed out after ${timeoutMs}ms`));
+  }, timeoutMs);
+  return {
+    signal: controller.signal,
+    cleanup: () => clearTimeout(timer),
+  };
+}
+
+function getNextStepTimeoutMs(
+  deadlineMs: number | undefined,
+  defaultTimeoutMs: number,
+  minViableMs: number = 250
+): number | null {
+  if (typeof deadlineMs !== 'number') {
+    return defaultTimeoutMs;
+  }
+  const remaining = deadlineMs - Date.now();
+  if (remaining < minViableMs) {
+    return null;
+  }
+  return Math.max(minViableMs, Math.min(defaultTimeoutMs, remaining));
+}
+
 /**
  * Inspects MP4 tracks and audio/video presence cleanly from a URL via bounded HTTP Range requests
  * (`<= 320 KB` RAM total, zero full-file downloads, works when `moov` is at head OR tail of the MP4).
@@ -657,9 +686,18 @@ async function readBoundedRangePrefix(res: Response, maxBytes: number): Promise<
 export async function inspectMp4TracksFromUrl(
   sourceVideoUrl: string,
   sourceHeaders?: Record<string, string>,
-  options?: { allowAudio?: boolean }
+  options?: {
+    allowAudio?: boolean;
+    deadlineMs?: number;
+    perRequestTimeoutMs?: number;
+    fetchFn?: typeof fetch;
+  }
 ): Promise<Mp4TrackInspectionResult> {
   const safeUrl = redactMediaUrl(sourceVideoUrl);
+  const fetchFn = options?.fetchFn ?? fetch;
+  const maxReqTimeout = Math.max(300, options?.perRequestTimeoutMs ?? 10000);
+  const minViableBudgetMs = typeof options?.deadlineMs === 'number' ? 100 : 250;
+
   if (isInstagramWebpageUrl(sourceVideoUrl)) {
     return {
       valid: false,
@@ -676,14 +714,50 @@ export async function inspectMp4TracksFromUrl(
     };
   }
 
-  const headChunkRes = await safeFetchWithValidatedRedirects(sourceVideoUrl, {
-    method: 'GET',
-    headers: {
-      ...(sourceHeaders || {}),
-      Range: 'bytes=0-65535',
-    },
-    signal: AbortSignal.timeout(10000),
+  const invalidResult = (error: string): Mp4TrackInspectionResult => ({
+    valid: false,
+    hasMoov: false,
+    hasVideoTrack: false,
+    hasAudioTrack: false,
+    videoTrackIds: [],
+    audioTrackIds: [],
+    videoCodecs: [],
+    audioCodecs: [],
+    tracks: [],
+    isFragmentedDash: false,
+    error,
   });
+
+  const headTimeout = getNextStepTimeoutMs(options?.deadlineMs, maxReqTimeout, minViableBudgetMs);
+  if (headTimeout === null) {
+    return invalidResult(`MP4 inspection time budget exhausted before head probe for ${safeUrl}.`);
+  }
+
+  const headSignal = buildTimeoutAbortSignal(headTimeout);
+  let headChunkRes: Response;
+  try {
+    headChunkRes = await safeFetchWithValidatedRedirects(
+      sourceVideoUrl,
+      {
+        method: 'GET',
+        headers: {
+          ...(sourceHeaders || {}),
+          Range: 'bytes=0-65535',
+        },
+        signal: headSignal.signal,
+      },
+      3,
+      fetchFn
+    );
+  } catch (err) {
+    if (err instanceof Error && /SSRF Security rejection/i.test(err.message)) {
+      throw err;
+    }
+    const msg = err instanceof Error ? err.message : String(err);
+    return invalidResult(`MP4 head probe failed for ${safeUrl}: ${msg}`);
+  } finally {
+    headSignal.cleanup();
+  }
 
   if (!headChunkRes.ok) {
     return {
@@ -752,105 +826,184 @@ export async function inspectMp4TracksFromUrl(
     offset += actualSz;
   }
 
+  let budgetExhausted = false;
+
   if (knownMoovOffset === null && offset >= headBytes.byteLength && (!totalBytes || offset < totalBytes)) {
     // Jump sequentially up to 6 hops to discover `moov` box right after large `mdat`
     let hopOffset = offset;
+    const hopCap = Math.min(8000, maxReqTimeout);
     for (let hop = 0; hop < 6 && (!totalBytes || hopOffset + 8 <= totalBytes); hop++) {
-      const hdrRes = await safeFetchWithValidatedRedirects(sourceVideoUrl, {
-        method: 'GET',
-        headers: {
-          ...(sourceHeaders || {}),
-          Range: `bytes=${hopOffset}-${hopOffset + 15}`,
-        },
-        signal: AbortSignal.timeout(8000),
-      });
-      if (!hdrRes.ok) break;
-      const h = await readBoundedRangePrefix(hdrRes, 1024);
-      if (h.byteLength < 8) break;
-      const sz = readUInt32BE(h, 0);
-      const tp = readAscii(h, 4, 4);
-      const actualSz = sz === 1 && h.byteLength >= 16 ? readUInt64AsNumber(h, 8) : sz;
-      if (actualSz < 8) break;
-      if (tp === 'moov') {
-        knownMoovOffset = hopOffset;
-        knownMoovSize = Math.min(actualSz, 1024 * 1024);
+      const hopTimeout = getNextStepTimeoutMs(options?.deadlineMs, hopCap, minViableBudgetMs);
+      if (hopTimeout === null) {
+        budgetExhausted = true;
         break;
       }
-      hopOffset += actualSz;
+      const hopSignal = buildTimeoutAbortSignal(hopTimeout);
+      try {
+        const hdrRes = await safeFetchWithValidatedRedirects(
+          sourceVideoUrl,
+          {
+            method: 'GET',
+            headers: {
+              ...(sourceHeaders || {}),
+              Range: `bytes=${hopOffset}-${hopOffset + 15}`,
+            },
+            signal: hopSignal.signal,
+          },
+          3,
+          fetchFn
+        );
+        if (!hdrRes.ok) break;
+        const h = await readBoundedRangePrefix(hdrRes, 1024);
+        if (h.byteLength < 8) break;
+        const sz = readUInt32BE(h, 0);
+        const tp = readAscii(h, 4, 4);
+        const actualSz = sz === 1 && h.byteLength >= 16 ? readUInt64AsNumber(h, 8) : sz;
+        if (actualSz < 8) break;
+        if (tp === 'moov') {
+          knownMoovOffset = hopOffset;
+          knownMoovSize = Math.min(actualSz, 1024 * 1024);
+          break;
+        }
+        hopOffset += actualSz;
+      } catch (err) {
+        if (err instanceof Error && /SSRF Security rejection/i.test(err.message)) {
+          throw err;
+        }
+        budgetExhausted = true;
+        break;
+      } finally {
+        hopSignal.cleanup();
+      }
     }
   }
 
   if (knownMoovOffset !== null) {
-    const endByte = knownMoovOffset + knownMoovSize - 1;
-    const moovRes = await safeFetchWithValidatedRedirects(sourceVideoUrl, {
-      method: 'GET',
-      headers: {
-        ...(sourceHeaders || {}),
-        Range: `bytes=${knownMoovOffset}-${endByte}`,
-      },
-      signal: AbortSignal.timeout(10000),
-    });
-    if (moovRes.ok) {
-      const moovBytes = await readBoundedRangePrefix(moovRes, 1048576);
-      const boxes = parseBoxesInRange(moovBytes, 0, moovBytes.byteLength);
-      const moovBox = boxes.find((b) => b.type === 'moov');
-      if (moovBox && moovBox.end <= moovBytes.byteLength) {
-        return parseMoovBoxResult(moovBytes, moovBox, {
-          atomType: firstInspection.atomType || 'ftyp',
-          majorBrand: firstInspection.majorBrand || 'mp42',
-          isFragmentedDash: firstInspection.isFragmentedDash,
-          totalBytes,
-          contentType,
-        });
-      }
+    const moovTimeout = getNextStepTimeoutMs(options?.deadlineMs, maxReqTimeout, minViableBudgetMs);
+    if (moovTimeout === null) {
+      return {
+        ...firstInspection,
+        error: firstInspection.error || 'MP4 inspection time budget exhausted before moov atom fetch.',
+      };
     }
-  } else if (totalBytes && totalBytes > headBytes.byteLength) {
+    const endByte = knownMoovOffset + knownMoovSize - 1;
+    const moovSignal = buildTimeoutAbortSignal(moovTimeout);
+    try {
+      const moovRes = await safeFetchWithValidatedRedirects(
+        sourceVideoUrl,
+        {
+          method: 'GET',
+          headers: {
+            ...(sourceHeaders || {}),
+            Range: `bytes=${knownMoovOffset}-${endByte}`,
+          },
+          signal: moovSignal.signal,
+        },
+        3,
+        fetchFn
+      );
+      if (moovRes.ok) {
+        const moovBytes = await readBoundedRangePrefix(moovRes, 1048576);
+        const boxes = parseBoxesInRange(moovBytes, 0, moovBytes.byteLength);
+        const moovBox = boxes.find((b) => b.type === 'moov');
+        if (moovBox && moovBox.end <= moovBytes.byteLength) {
+          return parseMoovBoxResult(moovBytes, moovBox, {
+            atomType: firstInspection.atomType || 'ftyp',
+            majorBrand: firstInspection.majorBrand || 'mp42',
+            isFragmentedDash: firstInspection.isFragmentedDash,
+            totalBytes,
+            contentType,
+          });
+        }
+      }
+    } catch (err) {
+      if (err instanceof Error && /SSRF Security rejection/i.test(err.message)) {
+        throw err;
+      }
+      return {
+        ...firstInspection,
+        error: err instanceof Error ? err.message : 'MP4 moov fetch failed.',
+      };
+    } finally {
+      moovSignal.cleanup();
+    }
+  } else if (!budgetExhausted && totalBytes && totalBytes > headBytes.byteLength) {
+    const tailTimeout = getNextStepTimeoutMs(options?.deadlineMs, maxReqTimeout, minViableBudgetMs);
+    if (tailTimeout === null) {
+      return {
+        ...firstInspection,
+        error: firstInspection.error || 'MP4 inspection time budget exhausted before tail scan.',
+      };
+    }
     const tailStart = Math.max(headBytes.byteLength, totalBytes - 262144);
-    const tailRes = await safeFetchWithValidatedRedirects(sourceVideoUrl, {
-      method: 'GET',
-      headers: {
-        ...(sourceHeaders || {}),
-        Range: `bytes=${tailStart}-${totalBytes - 1}`,
-      },
-      signal: AbortSignal.timeout(10000),
-    });
-    if (tailRes.ok) {
-      const tailBytes = await readBoundedRangePrefix(tailRes, 1048576);
-      // Scan tail buffer for valid 'moov' atom alignment
-      for (let i = 0; i + 16 < tailBytes.byteLength; i++) {
-        if (
-          tailBytes[i + 4] === 0x6d && // 'm'
-          tailBytes[i + 5] === 0x6f && // 'o'
-          tailBytes[i + 6] === 0x6f && // 'o'
-          tailBytes[i + 7] === 0x76 // 'v'
-        ) {
-          const candSize = readUInt32BE(tailBytes, i);
-          if (candSize >= 16 && i + candSize <= tailBytes.byteLength) {
-            const parsed = parseMoovBoxResult(
-              tailBytes,
-              {
-                type: 'moov',
-                start: i,
-                headerSize: 8,
-                size: candSize,
-                end: i + candSize,
-                payloadStart: i + 8,
-              },
-              {
-                atomType: firstInspection.atomType || 'ftyp',
-                majorBrand: firstInspection.majorBrand || 'mp42',
-                isFragmentedDash: firstInspection.isFragmentedDash,
-                totalBytes,
-                contentType,
+    const tailSignal = buildTimeoutAbortSignal(tailTimeout);
+    try {
+      const tailRes = await safeFetchWithValidatedRedirects(
+        sourceVideoUrl,
+        {
+          method: 'GET',
+          headers: {
+            ...(sourceHeaders || {}),
+            Range: `bytes=${tailStart}-${totalBytes - 1}`,
+          },
+          signal: tailSignal.signal,
+        },
+        3,
+        fetchFn
+      );
+      if (tailRes.ok) {
+        const tailBytes = await readBoundedRangePrefix(tailRes, 1048576);
+        // Scan tail buffer for valid 'moov' atom alignment
+        for (let i = 0; i + 16 < tailBytes.byteLength; i++) {
+          if (
+            tailBytes[i + 4] === 0x6d && // 'm'
+            tailBytes[i + 5] === 0x6f && // 'o'
+            tailBytes[i + 6] === 0x6f && // 'o'
+            tailBytes[i + 7] === 0x76 // 'v'
+          ) {
+            const candSize = readUInt32BE(tailBytes, i);
+            if (candSize >= 16 && i + candSize <= tailBytes.byteLength) {
+              const parsed = parseMoovBoxResult(
+                tailBytes,
+                {
+                  type: 'moov',
+                  start: i,
+                  headerSize: 8,
+                  size: candSize,
+                  end: i + candSize,
+                  payloadStart: i + 8,
+                },
+                {
+                  atomType: firstInspection.atomType || 'ftyp',
+                  majorBrand: firstInspection.majorBrand || 'mp42',
+                  isFragmentedDash: firstInspection.isFragmentedDash,
+                  totalBytes,
+                  contentType,
+                }
+              );
+              if (parsed.hasVideoTrack || parsed.hasAudioTrack) {
+                return parsed;
               }
-            );
-            if (parsed.hasVideoTrack || parsed.hasAudioTrack) {
-              return parsed;
             }
           }
         }
       }
+    } catch (err) {
+      if (err instanceof Error && /SSRF Security rejection/i.test(err.message)) {
+        throw err;
+      }
+      return {
+        ...firstInspection,
+        error: err instanceof Error ? err.message : 'MP4 tail scan failed.',
+      };
+    } finally {
+      tailSignal.cleanup();
     }
+  } else if (budgetExhausted) {
+    return {
+      ...firstInspection,
+      error: firstInspection.error || 'MP4 inspection time budget exhausted during moov box discovery.',
+    };
   }
 
   return firstInspection;

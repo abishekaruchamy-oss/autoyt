@@ -555,11 +555,65 @@ export class YouTubeService {
   }
 
   /**
+   * Executes fetch with a combined timeout and optional external AbortSignal.
+   */
+  private static async fetchWithTimeout(
+    fetchFn: typeof fetch,
+    url: string,
+    init: RequestInit,
+    timeoutMs: number,
+    externalSignal?: AbortSignal
+  ): Promise<Response> {
+    if (externalSignal?.aborted) {
+      throw new Error(`YouTube request aborted before start.`);
+    }
+
+    const controller = new AbortController();
+    let timedOut = false;
+
+    const onExternalAbort = () => {
+      controller.abort(externalSignal?.reason);
+    };
+    externalSignal?.addEventListener('abort', onExternalAbort, { once: true });
+
+    const timer = setTimeout(() => {
+      timedOut = true;
+      controller.abort(new Error(`YouTube API request timed out after ${timeoutMs}ms`));
+    }, timeoutMs);
+
+    try {
+      return await fetchFn(url, {
+        ...init,
+        signal: controller.signal,
+      });
+    } catch (err) {
+      if (timedOut) {
+        throw new Error(`YouTube getVideoDetails timed out after ${timeoutMs}ms.`);
+      }
+      if (externalSignal?.aborted) {
+        throw new Error(`YouTube getVideoDetails aborted by verification deadline.`);
+      }
+      if (err instanceof Error && err.name === 'TimeoutError') {
+        throw new Error(`YouTube getVideoDetails timed out after ${timeoutMs}ms.`);
+      }
+      throw err;
+    } finally {
+      clearTimeout(timer);
+      externalSignal?.removeEventListener('abort', onExternalAbort);
+    }
+  }
+
+  /**
    * Retrieves verified video metadata and status from YouTube Data API v3
    */
   static async getVideoDetails(
     videoId: string,
-    accessToken: string
+    accessToken: string,
+    options?: {
+      timeoutMs?: number;
+      signal?: AbortSignal;
+      fetchFn?: typeof fetch;
+    }
   ): Promise<{
     id: string;
     title: string;
@@ -581,19 +635,37 @@ export class YouTubeService {
     fileVideoStreams: Array<{ codec?: string; widthPixels?: number; heightPixels?: number; frameRateFps?: number; bitrateBps?: string }>;
     fileAudioStreams: Array<{ codec?: string; channelCount?: number; bitrateBps?: string }>;
   }> {
+    const fetchFn = options?.fetchFn ?? fetch;
+    const totalTimeoutMs = Math.max(100, Math.min(options?.timeoutMs ?? 8000, 20000));
+    const startedAt = Date.now();
+    const deadlineMs = startedAt + totalTimeoutMs;
+
     const fullUrl = `https://www.googleapis.com/youtube/v3/videos?part=snippet,status,contentDetails,player,processingDetails,fileDetails&id=${encodeURIComponent(
       videoId
     )}`;
-    let res = await fetch(fullUrl, {
-      headers: { Authorization: `Bearer ${accessToken}` },
-    });
+    let res = await this.fetchWithTimeout(
+      fetchFn,
+      fullUrl,
+      { headers: { Authorization: `Bearer ${accessToken}` } },
+      totalTimeoutMs,
+      options?.signal
+    );
+
     if (!res.ok && (res.status === 400 || res.status === 403)) {
+      const remainingMs = deadlineMs - Date.now();
+      if (remainingMs <= 0 || options?.signal?.aborted) {
+        throw new Error(`YouTube getVideoDetails fallback skipped: ${totalTimeoutMs}ms timeout budget exhausted.`);
+      }
       const fallbackUrl = `https://www.googleapis.com/youtube/v3/videos?part=snippet,status,contentDetails,player&id=${encodeURIComponent(
         videoId
       )}`;
-      res = await fetch(fallbackUrl, {
-        headers: { Authorization: `Bearer ${accessToken}` },
-      });
+      res = await this.fetchWithTimeout(
+        fetchFn,
+        fallbackUrl,
+        { headers: { Authorization: `Bearer ${accessToken}` } },
+        remainingMs,
+        options?.signal
+      );
     }
     if (!res.ok) {
       const err = await res.text();

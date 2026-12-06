@@ -88,6 +88,7 @@ export interface PipelineSyncResult {
 export class PipelineService {
   private static manualPublishInFlightIds = new Set<string>();
   private static submissionInFlightByShortcode = new Map<string, Promise<UploadJob>>();
+  private static verifyInFlightByJobId = new Map<string, Promise<any>>();
 
   /**
    * Shared metadata preparation used across Automated Scheduled Publishing and Manual Publish Now.
@@ -3637,8 +3638,31 @@ export class PipelineService {
     }
   }
 
+  private static async runWithTimeoutBudget<T>(
+    promise: Promise<T>,
+    timeoutMs: number,
+    timeoutMessage: string
+  ): Promise<T> {
+    if (timeoutMs <= 0) {
+      throw new Error(timeoutMessage);
+    }
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      return await Promise.race([
+        promise,
+        new Promise<T>((_, reject) => {
+          timer = setTimeout(() => reject(new Error(timeoutMessage)), timeoutMs);
+        }),
+      ]);
+    } finally {
+      if (timer !== undefined) clearTimeout(timer);
+    }
+  }
+
   /**
    * Read-only post-upload verification of a published UploadJob:
+   * - Coalesces overlapping in-flight verification requests per job ID.
+   * - Enforces an overall latency budget (default 18s) across Drive MP4 probing and YouTube polling.
    * - Performs bounded MP4 container/codec/dimension/audio inspection on the archived Google Drive file (0 local SSD writes).
    * - Queries YouTube Data API v3 (`videos.list` with bounded backoff retries) — NEVER calls `videos.insert` or re-uploads.
    * - Compares saved validated metadata (`upload_jobs` + `video_ai_metadata`) with uploaded YouTube metadata and verifies IG caption non-reuse.
@@ -3648,8 +3672,10 @@ export class PipelineService {
     options?: {
       maxPollAttempts?: number;
       skipDelay?: boolean;
+      totalTimeoutMs?: number;
       driveToken?: string;
       youtubeToken?: string;
+      fetchFn?: typeof fetch;
     }
   ): Promise<{
     jobId: string;
@@ -3657,6 +3683,9 @@ export class PipelineService {
     driveFileId: string | null;
     youtubeVideoId: string | null;
     youtubeVideoUrl: string | null;
+    verificationTimedOut: boolean;
+    budgetMs: number;
+    elapsedMs: number;
     driveInspection: {
       checked: boolean;
       valid: boolean;
@@ -3678,6 +3707,7 @@ export class PipelineService {
     youtubeInspection: {
       checked: boolean;
       pollAttempts: number;
+      timedOut: boolean;
       processingStatus: string | null;
       processingFailureReason: string | null;
       uploadStatus: string | null;
@@ -3717,13 +3747,43 @@ export class PipelineService {
       originalityReasons: string[];
     };
   }> {
+    const existing = this.verifyInFlightByJobId.get(jobId);
+    if (existing) {
+      return existing;
+    }
+
+    const inFlight = this.executeVerifyPublishedUpload(jobId, options).finally(() => {
+      if (this.verifyInFlightByJobId.get(jobId) === inFlight) {
+        this.verifyInFlightByJobId.delete(jobId);
+      }
+    });
+    this.verifyInFlightByJobId.set(jobId, inFlight);
+    return inFlight;
+  }
+
+  private static async executeVerifyPublishedUpload(
+    jobId: string,
+    options?: {
+      maxPollAttempts?: number;
+      skipDelay?: boolean;
+      totalTimeoutMs?: number;
+      driveToken?: string;
+      youtubeToken?: string;
+      fetchFn?: typeof fetch;
+    }
+  ) {
+    const startedAtMs = Date.now();
+    const totalBudgetMs = Math.max(200, Math.min(options?.totalTimeoutMs ?? 18000, 25000));
+    const overallDeadlineMs = startedAtMs + totalBudgetMs;
+    const remainingBudgetMs = () => Math.max(0, overallDeadlineMs - Date.now());
+
     const job = await Repository.getUploadJobById(jobId);
     if (!job) {
       throw new Error(`Upload job ${jobId} not found.`);
     }
     const shortcode = job.shortcode || job.reel_id.replace(/^reel_/, '');
 
-    // 1. Bounded Google Drive MP4 inspection (zero local SSD writes)
+    // 1. Bounded Google Drive MP4 inspection (zero local SSD writes, capped at <= 45% of total budget)
     let driveInspection = {
       checked: false,
       valid: false,
@@ -3744,11 +3804,24 @@ export class PipelineService {
     };
 
     if (job.drive_file_id) {
+      const driveSubBudgetMs = Math.max(150, Math.floor(totalBudgetMs * 0.45));
+      const driveDeadlineMs = Math.min(overallDeadlineMs, Date.now() + driveSubBudgetMs);
       try {
-        const driveToken = options?.driveToken || (await getValidDriveAccessToken());
+        const driveToken =
+          options?.driveToken ||
+          (await this.runWithTimeoutBudget(
+            getValidDriveAccessToken(),
+            Math.max(100, driveDeadlineMs - Date.now()),
+            `Drive OAuth token check timed out within ${driveSubBudgetMs}ms budget.`
+          ));
         const tracks = await inspectMp4TracksFromUrl(
           GoogleDriveService.getMediaDownloadUrl(job.drive_file_id),
-          GoogleDriveService.getAuthHeaders(driveToken)
+          GoogleDriveService.getAuthHeaders(driveToken),
+          {
+            deadlineMs: driveDeadlineMs,
+            perRequestTimeoutMs: Math.min(6000, driveSubBudgetMs),
+            fetchFn: options?.fetchFn,
+          }
         );
         driveInspection = {
           checked: true,
@@ -3777,34 +3850,75 @@ export class PipelineService {
     // 2. Bounded backoff YouTube Data API v3 read-only inspection (NEVER calls videos.insert)
     const maxAttempts = Math.min(Math.max(options?.maxPollAttempts ?? 3, 1), 4);
     const backoffDelays = [0, 1500, 2500, 3500];
+    const minCallReserveMs = options?.skipDelay
+      ? Math.min(100, Math.floor(totalBudgetMs * 0.15))
+      : Math.min(800, Math.max(50, Math.floor(totalBudgetMs * 0.15)));
     let ytDetails: Awaited<ReturnType<typeof YouTubeService.getVideoDetails>> | null = null;
     let ytPollAttempts = 0;
+    let ytTimedOut = false;
     let ytError: string | null = null;
 
     if (job.youtube_video_id) {
       try {
-        const ytToken = options?.youtubeToken || (await getValidYouTubeAccessToken());
-        for (let attempt = 0; attempt < maxAttempts; attempt++) {
-          const waitMs = options?.skipDelay ? 0 : (backoffDelays[attempt] ?? 2000);
-          if (waitMs > 0) {
-            await new Promise((r) => setTimeout(r, waitMs));
-          }
-          ytPollAttempts++;
-          ytDetails = await YouTubeService.getVideoDetails(job.youtube_video_id, ytToken);
-          const stillProcessing =
-            ytDetails.processingStatus === 'processing' || ytDetails.durationSeconds === null;
-          if (!stillProcessing) {
-            break;
+        const tokenBudget = remainingBudgetMs();
+        if (tokenBudget < Math.min(100, Math.floor(totalBudgetMs * 0.1))) {
+          ytTimedOut = true;
+          ytError = `YouTube verification timed out: ${totalBudgetMs}ms budget exhausted before token lookup.`;
+        } else {
+          const ytToken =
+            options?.youtubeToken ||
+            (await this.runWithTimeoutBudget(
+              getValidYouTubeAccessToken(),
+              tokenBudget,
+              `YouTube OAuth token check timed out within ${totalBudgetMs}ms verification budget.`
+            ));
+
+          for (let attempt = 0; attempt < maxAttempts; attempt++) {
+            const waitMs = options?.skipDelay ? 0 : (backoffDelays[attempt] ?? 2000);
+            const leftBeforeAttempt = remainingBudgetMs();
+            if (leftBeforeAttempt <= waitMs + minCallReserveMs) {
+              ytTimedOut = true;
+              if (!ytError && !ytDetails) {
+                ytError = `YouTube verification timed out: remaining budget (${leftBeforeAttempt}ms) insufficient for attempt ${attempt + 1}.`;
+              }
+              break;
+            }
+            if (waitMs > 0) {
+              await new Promise((r) => setTimeout(r, waitMs));
+            }
+            const callTimeoutMs = Math.min(8000, remainingBudgetMs());
+            if (callTimeoutMs < minCallReserveMs) {
+              ytTimedOut = true;
+              if (!ytError && !ytDetails) {
+                ytError = `YouTube verification timed out after wait before calling videos.list.`;
+              }
+              break;
+            }
+            ytPollAttempts++;
+            ytDetails = await YouTubeService.getVideoDetails(job.youtube_video_id, ytToken, {
+              timeoutMs: callTimeoutMs,
+              fetchFn: options?.fetchFn,
+            });
+            const stillProcessing =
+              ytDetails.processingStatus === 'processing' || ytDetails.durationSeconds === null;
+            if (!stillProcessing) {
+              break;
+            }
           }
         }
       } catch (err) {
-        ytError = (err as Error).message || 'Failed to inspect YouTube video details.';
+        const msg = (err as Error).message || 'Failed to inspect YouTube video details.';
+        if (/timed out|aborted|budget/i.test(msg)) {
+          ytTimedOut = true;
+        }
+        ytError = msg;
       }
     }
 
     const youtubeInspection = {
       checked: Boolean(job.youtube_video_id),
       pollAttempts: ytPollAttempts,
+      timedOut: ytTimedOut,
       processingStatus: ytDetails?.processingStatus ?? null,
       processingFailureReason: ytDetails?.processingFailureReason ?? null,
       uploadStatus: ytDetails?.uploadStatus ?? null,
@@ -3900,12 +4014,19 @@ export class PipelineService {
       }
     );
 
+    const driveTimedOut =
+      driveInspection.checked &&
+      /timed out|budget/i.test(driveInspection.error || '');
+
     return {
       jobId: job.id,
       shortcode,
       driveFileId: job.drive_file_id,
       youtubeVideoId: job.youtube_video_id,
       youtubeVideoUrl: job.youtube_video_url,
+      verificationTimedOut: Boolean(ytTimedOut || driveTimedOut),
+      budgetMs: totalBudgetMs,
+      elapsedMs: Date.now() - startedAtMs,
       driveInspection,
       youtubeInspection,
       metadataComparison: {

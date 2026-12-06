@@ -40,6 +40,7 @@ const suites = [
   'tests/phase11i1-rights-migration-and-enforcement.test.ts',
   'tests/phase11i2-zero-manual-workflow.test.ts',
   'tests/phase11i4-post-test-fixes.test.ts',
+  'tests/phase11k2-hygiene-and-verify-timeout.test.ts',
 ];
 
 async function runCommand(file: string): Promise<{ file: string; code: number; stdout: string; stderr: string }> {

@@ -208,7 +208,8 @@ export function extractSignedUrlExpiryIso(rawUrl: string): string | null {
 export async function safeFetchWithValidatedRedirects(
   initialUrl: string,
   init: RequestInit = {},
-  maxRedirects: number = 3
+  maxRedirects: number = 3,
+  fetchFn: typeof fetch = fetch
 ): Promise<Response> {
   let currentUrl = initialUrl;
   for (let hop = 0; hop <= maxRedirects; hop++) {
@@ -222,7 +223,7 @@ export async function safeFetchWithValidatedRedirects(
       throw new Error(`SSRF Security rejection: ${urlCheck.error || 'Unsafe redirect target.'}`);
     }
 
-    const res = await fetch(currentUrl, {
+    const res = await fetchFn(currentUrl, {
       ...init,
       redirect: 'manual',
     });

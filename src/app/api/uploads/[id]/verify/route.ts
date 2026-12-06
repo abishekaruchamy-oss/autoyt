@@ -20,6 +20,7 @@ async function handleVerify(
     const { id } = await context.params;
     const report = await PipelineService.verifyPublishedUpload(id, {
       maxPollAttempts: 3,
+      totalTimeoutMs: 18000,
     });
     return NextResponse.json(
       { success: true, ...report },
