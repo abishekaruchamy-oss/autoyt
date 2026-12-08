@@ -12,6 +12,7 @@
 
 import { randomUUID } from 'node:crypto';
 import { signApifyWebhookToken } from '@/lib/auth';
+import { sanitizeErrorMessage } from '@/lib/security';
 import { Repository } from '../db/repository';
 import { ApifyService, ApifyDatasetItem } from './apifyService';
 import { decryptToken } from '@/lib/crypto';
@@ -119,15 +120,12 @@ export class NewReelMonitorService {
     }
 
     const plainToken = decryptToken(apifyAccount.encrypted_api_token);
-    const isInitialScrape =
-      !source.last_monitored_at &&
-      !source.last_successful_at &&
-      (source.total_reels_discovered || 0) === 0;
+    const isInitialScrape = (source.total_reels_discovered || 0) === 0;
     const configuredBatch = Math.max(1, Number(source.max_batch_size) || 50);
     const resultsLimit = isInitialScrape ? Math.min(configuredBatch, 5) : configuredBatch;
 
     const input = {
-      profiles: [source.profile_url],
+      directUrls: [source.profile_url],
       resultsType: 'reels' as const,
       resultsLimit,
     };
@@ -223,8 +221,56 @@ export class NewReelMonitorService {
     let skippedCount = 0;
     const ingestedReels: MasterReel[] = [];
     const nowIso = new Date().toISOString();
+    const itemErrors: string[] = [];
 
-    for (const item of items) {
+    const recordItemError = (entry: any) => {
+      if (!entry || typeof entry !== 'object') return;
+      const rawErr = entry.errorDescription || entry.error;
+      if (!rawErr) return;
+      const rawStr = typeof rawErr === 'string' ? rawErr : JSON.stringify(rawErr);
+      const clean = sanitizeErrorMessage(rawStr, 'Apify dataset returned an item error.').slice(0, 180);
+      if (clean && !itemErrors.includes(clean)) {
+        itemErrors.push(clean);
+      }
+    };
+
+    const flattenedItems: ApifyDatasetItem[] = [];
+    for (const rawItem of items) {
+      if (!rawItem || typeof rawItem !== 'object') {
+        skippedCount++;
+        continue;
+      }
+
+      const hasTopShortcode = Boolean(
+        rawItem.shortcode || (rawItem.url && /(?:reel|p)\/([A-Za-z0-9_-]+)/.test(rawItem.url))
+      );
+      if (hasTopShortcode) {
+        flattenedItems.push(rawItem);
+        continue;
+      }
+
+      const nestedItems = [
+        ...(Array.isArray(rawItem.latestPosts) ? rawItem.latestPosts : []),
+        ...(Array.isArray(rawItem.reels) ? rawItem.reels : []),
+      ].filter((child) => child && typeof child === 'object');
+
+      if (nestedItems.length > 0) {
+        recordItemError(rawItem);
+        flattenedItems.push(...nestedItems);
+        continue;
+      }
+
+      recordItemError(rawItem);
+      flattenedItems.push(rawItem);
+    }
+
+    for (const item of flattenedItems) {
+      if ((item as any).error || (item as any).errorDescription) {
+        recordItemError(item);
+        skippedCount++;
+        continue;
+      }
+
       // 1. Resolve stable shortcode
       let shortcode = item.shortcode;
       if (!shortcode && item.url) {
@@ -317,8 +363,12 @@ export class NewReelMonitorService {
       });
     }
 
+    const hasErrorOnlyDataset =
+      itemErrors.length > 0 && newlyDiscoveredCount === 0 && alreadyExistedCount === 0;
+    const surfacedError = hasErrorOnlyDataset ? itemErrors.slice(0, 2).join('; ') : undefined;
+
     return {
-      success: true,
+      success: !hasErrorOnlyDataset,
       sourceUsername: source.username,
       runId,
       totalInDataset: items.length,
@@ -326,6 +376,7 @@ export class NewReelMonitorService {
       alreadyExistedCount,
       skippedCount,
       items: ingestedReels,
+      ...(surfacedError ? { error: surfacedError } : {}),
     };
   }
 
@@ -438,6 +489,41 @@ export class NewReelMonitorService {
         dataset_items_count: items.length,
         recorded_at: completedIso,
       });
+    }
+
+    if (!discoveryResult.success && discoveryResult.error) {
+      const sanitizedErr = sanitizeErrorMessage(
+        discoveryResult.error,
+        'Apify dataset returned item-level errors without valid Reels.'
+      );
+      const nextFailures = (source.consecutive_failures || 0) + 1;
+      const nextRetryAt = Repository.computeRetryBackoffIso(nextFailures, Date.now());
+
+      await Repository.updateInstagramSource(source.id, {
+        consecutive_failures: nextFailures,
+        next_retry_at: nextRetryAt,
+        provider_access_status: 'TRANSIENT_ERROR',
+        last_error: sanitizedErr,
+      });
+
+      if (source.monitored_profile_id) {
+        await Repository.updateMonitoredProfile(source.monitored_profile_id, {
+          provider_access_status: 'TRANSIENT_ERROR',
+          current_provider: 'APIFY_MONITOR',
+          last_checked_at: completedIso,
+          last_provider_error: sanitizedErr,
+          consecutive_failures: nextFailures,
+          next_retry_at: nextRetryAt,
+        });
+      }
+
+      await Repository.updateApifyWebhookStatus(eventId, 'FAILED', sanitizedErr, 0);
+
+      return {
+        success: false,
+        message: sanitizedErr,
+        result: discoveryResult,
+      };
     }
 
     await Repository.updateInstagramSource(source.id, {

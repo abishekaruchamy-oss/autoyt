@@ -302,6 +302,13 @@ async function runTests() {
       check(tick1.apifyPollSummary?.triggered === 1, 'Tick 1 triggered 1 due Apify monitoring poll');
       check(apifyBodies[0]?.resultsLimit === 5, `Initial scrape resultsLimit capped to 5 (got ${apifyBodies[0]?.resultsLimit})`);
       check(
+        Array.isArray(apifyBodies[0]?.directUrls) &&
+          apifyBodies[0].directUrls[0] === source.profile_url &&
+          apifyBodies[0]?.profiles === undefined &&
+          apifyBodies[0]?.resultsType === 'reels',
+        'triggerMonitoringRun sends directUrls (not profiles) with resultsType="reels"'
+      );
+      check(
         apifyWebhookUrls[0]?.startsWith('https://autoshorts.abishekabishek6660.workers.dev/api/webhooks/apify?') &&
           apifyWebhookUrls[0]?.includes('sig='),
         'Webhook URL includes configured app URL and HMAC ?sig='
@@ -932,7 +939,152 @@ async function runTests() {
     check(validSigRes.status === 200, 'Webhook accepts valid HMAC-signed callback');
   }
 
-  console.log(`\n🎉 ALL PHASE 11L.1A CHECKS PASSED (${passed} assertions).`);
+  // ---------------------------------------------------------------------------
+  // TEST 8: Phase 11L.3B — directUrls, persistent 0-reel cap, nested unwrap & error-item surfacing
+  // ---------------------------------------------------------------------------
+  console.log('\n[Test 8] Phase 11L.3B Apify directUrls, 0-reel cap, nested unwrap & error surfacing...');
+  {
+    makeFreshDb();
+    await seedGoogleCredsAndSettings({ automationEnabled: true, scheduleEnabled: true });
+    const prevRunIso = '2026-12-08T16:00:54.000Z';
+    const { source, apifyAccount } = await seedApifyAndSource({
+      maxBatchSize: 50,
+      lastMonitoredAt: prevRunIso,
+    });
+    // Simulate prior 0-reel poll where both last_monitored_at and last_successful_at are non-null
+    await Repository.updateInstagramSource(source.id, {
+      last_successful_at: '2026-12-08T16:01:11.862Z',
+      total_reels_discovered: 0,
+    });
+
+    const capturedInputs: any[] = [];
+    const mockFetch: typeof fetch = (async (url: string | URL, init?: RequestInit) => {
+      const u = String(url);
+      if (u.includes('api.apify.com/v2/acts/') && u.includes('/runs')) {
+        capturedInputs.push(JSON.parse(String(init?.body || '{}')));
+        return new Response(
+          JSON.stringify({
+            data: {
+              id: `run_11l3b_${capturedInputs.length}`,
+              actId: 'apify/instagram-scraper',
+              status: 'RUNNING',
+              defaultDatasetId: `ds_11l3b_${capturedInputs.length}`,
+            },
+          }),
+          { status: 200 }
+        );
+      }
+      if (u.includes('api.apify.com/v2/datasets/ds_err/items')) {
+        return new Response(
+          JSON.stringify([
+            {
+              error: 'no_items',
+              errorDescription: 'Empty or restricted page returned by scraper (no_items).',
+            },
+          ]),
+          { status: 200 }
+        );
+      }
+      return new Response('[]', { status: 200 });
+    }) as typeof fetch;
+
+    const triggerRes1 = await NewReelMonitorService.triggerMonitoringRun(source.id, {
+      fetchFn: mockFetch,
+      nowMs: Date.parse('2026-12-08T22:30:00.000Z'),
+    });
+    check(triggerRes1.success, 'triggerMonitoringRun succeeds with prior 0-reel timestamps');
+    check(
+      Array.isArray(capturedInputs[0]?.directUrls) &&
+        capturedInputs[0].directUrls[0] === source.profile_url &&
+        capturedInputs[0]?.profiles === undefined &&
+        capturedInputs[0]?.resultsType === 'reels' &&
+        capturedInputs[0]?.resultsLimit === 5,
+      `0-reel source keeps resultsLimit=5 and directUrls even with non-null last_monitored_at/last_successful_at (got limit=${capturedInputs[0]?.resultsLimit})`
+    );
+
+    // Clear last_successful_at to verify error-only dataset does NOT stamp last_successful_at
+    await Repository.updateInstagramSource(source.id, {
+      last_successful_at: null,
+      last_error: null,
+    });
+    const errWebhookRes = await NewReelMonitorService.handleWebhookPayload(
+      {
+        eventType: 'ACTOR.RUN.SUCCEEDED',
+        eventData: {
+          actorRunId: 'run_err_only_11l3b',
+          defaultDatasetId: 'ds_err',
+        },
+      },
+      { sourceId: source.id, accountId: apifyAccount.id, fetchFn: mockFetch }
+    );
+    const sourceAfterErr = await Repository.getInstagramSource(source.id);
+    const webhookEventErr = await Repository.getApifyWebhookEvent('wh_run_err_only_11l3b');
+    check(
+      !errWebhookRes.success &&
+        errWebhookRes.result?.success === false &&
+        Boolean(sourceAfterErr?.last_error?.includes('Empty or restricted page')) &&
+        sourceAfterErr?.last_successful_at === null &&
+        webhookEventErr?.processing_status === 'FAILED',
+      'Error-only Apify dataset surfaces sanitized error to source.last_error & webhook FAILED without stamping last_successful_at'
+    );
+
+    // Nested latestPosts / reels unwrapping
+    const freshSource = (await Repository.getInstagramSource(source.id))!;
+    const nestedDiscovery = await NewReelMonitorService.processDatasetItems(
+      [
+        {
+          username: 'zackdfilms',
+          latestPosts: [
+            {
+              shortcode: 'NestedReel01',
+              url: 'https://www.instagram.com/reel/NestedReel01/',
+              videoUrl: 'https://instagram.fdel11-1.fna.fbcdn.net/v/nested1.mp4',
+              duration: 24,
+              caption: 'Nested latestPosts item',
+            },
+          ],
+          reels: [
+            {
+              shortcode: 'NestedReel02',
+              url: 'https://www.instagram.com/reel/NestedReel02/',
+              videoUrl: 'https://instagram.fdel11-1.fna.fbcdn.net/v/nested2.mp4',
+              duration: 31,
+              caption: 'Nested reels array item',
+            },
+          ],
+        } as any,
+      ],
+      {
+        source: freshSource,
+        apifyAccountId: apifyAccount.id,
+        runId: 'run_nested_11l3b',
+        datasetId: 'ds_nested_11l3b',
+      }
+    );
+    const n1 = await Repository.getMasterReelByShortcode('NestedReel01');
+    const n2 = await Repository.getMasterReelByShortcode('NestedReel02');
+    check(
+      nestedDiscovery.success &&
+        nestedDiscovery.newlyDiscoveredCount === 2 &&
+        Boolean(n1) &&
+        Boolean(n2) &&
+        n1?.rights_confirmed === false &&
+        n2?.rights_confirmed === false,
+      'processDatasetItems unwraps nested latestPosts and reels arrays while keeping rights_confirmed=false'
+    );
+
+    // Once total_reels_discovered > 0, next run expands resultsLimit to max_batch_size (50)
+    const triggerRes2 = await NewReelMonitorService.triggerMonitoringRun(source.id, {
+      fetchFn: mockFetch,
+      nowMs: Date.parse('2026-12-09T04:30:00.000Z'),
+    });
+    check(
+      triggerRes2.success && capturedInputs[1]?.resultsLimit === 50,
+      `Subsequent poll after discovering Reels expands resultsLimit to 50 (got ${capturedInputs[1]?.resultsLimit})`
+    );
+  }
+
+  console.log(`\n🎉 ALL PHASE 11L.1A + 11L.3B CHECKS PASSED (${passed} assertions).`);
 }
 
 runTests().catch((err) => {

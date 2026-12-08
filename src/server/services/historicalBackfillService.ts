@@ -176,7 +176,7 @@ export class HistoricalBackfillService {
     const batchSize = options.batchSize || cursor.batch_size || 100;
 
     const scraperInput: any = {
-      profiles: [source.profile_url],
+      directUrls: [source.profile_url],
       resultsType: 'reels',
       resultsLimit: batchSize,
     };
