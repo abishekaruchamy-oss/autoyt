@@ -8531,6 +8531,60 @@ export class Repository {
     }
   }
 
+  static async getApifyUsageByRunId(runId: string): Promise<ApifyUsageRecord | null> {
+    if (!runId) return null;
+    const d1 = getD1Database();
+    if (d1) {
+      const row = await d1
+        .prepare('SELECT * FROM apify_usage_records WHERE run_id = ? LIMIT 1')
+        .bind(runId)
+        .first<any>();
+      if (!row) return null;
+      return {
+        id: row.id,
+        apify_account_id: row.apify_account_id,
+        run_id: row.run_id,
+        actor_id: row.actor_id,
+        workflow_type: row.workflow_type,
+        charge_usd: Number(row.charge_usd || 0),
+        dataset_items_count: Number(row.dataset_items_count || 0),
+        duration_seconds: row.duration_seconds !== null && row.duration_seconds !== undefined ? Number(row.duration_seconds) : null,
+        recorded_at: row.recorded_at,
+      };
+    }
+    const found = store.apifyUsageRecords.find((r) => r.run_id === runId);
+    return found ? { ...found } : null;
+  }
+
+  static async updateApifyUsageByRunId(
+    runId: string,
+    updates: { dataset_items_count?: number; duration_seconds?: number | null }
+  ): Promise<void> {
+    if (!runId) return;
+    const d1 = getD1Database();
+    if (d1) {
+      const clauses: string[] = [];
+      const values: any[] = [];
+      if (updates.dataset_items_count !== undefined) {
+        clauses.push('dataset_items_count = ?');
+        values.push(updates.dataset_items_count);
+      }
+      if (updates.duration_seconds !== undefined) {
+        clauses.push('duration_seconds = ?');
+        values.push(updates.duration_seconds);
+      }
+      if (clauses.length === 0) return;
+      values.push(runId);
+      await d1.prepare(`UPDATE apify_usage_records SET ${clauses.join(', ')} WHERE run_id = ?`).bind(...values).run();
+      return;
+    }
+    const rec = store.apifyUsageRecords.find((r) => r.run_id === runId);
+    if (rec) {
+      if (updates.dataset_items_count !== undefined) rec.dataset_items_count = updates.dataset_items_count;
+      if (updates.duration_seconds !== undefined) rec.duration_seconds = updates.duration_seconds;
+    }
+  }
+
   /**
    * Computes current UTC calendar month Apify spend and remaining budget across
    * either a specific account or the entire workspace against the hard $5.00/mo ceiling.

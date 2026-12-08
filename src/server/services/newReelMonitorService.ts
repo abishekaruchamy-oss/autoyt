@@ -61,11 +61,21 @@ export class NewReelMonitorService {
     options: {
       webhookBaseUrl?: string;
       fetchFn?: typeof fetch;
+      nowMs?: number;
     } = {}
   ): Promise<{ success: boolean; runId?: string; error?: string }> {
+    const nowMs = options.nowMs ?? Date.now();
     const source = await Repository.getInstagramSource(sourceId);
     if (!source || !source.is_monitoring_enabled) {
       return { success: false, error: 'Source not found or monitoring is paused.' };
+    }
+
+    const circuit = await Repository.canExecuteProviderCircuit('APIFY_MONITOR', nowMs);
+    if (!circuit.allowed) {
+      return {
+        success: false,
+        error: circuit.reason || 'Apify monitoring provider circuit breaker is currently OPEN.',
+      };
     }
 
     let apifyAccount: ApifyAccount | null = null;
@@ -79,42 +89,65 @@ export class NewReelMonitorService {
       return { success: false, error: 'No active Apify account configured for scraping.' };
     }
 
-    // Check monthly budget ceiling across hard $5.00/mo global cap and account ceiling
-    const budgetSummary = await Repository.getApifyMonthlyBudgetSummary(apifyAccount.id);
-    const effectiveAccountLimit = Math.min(apifyAccount.monthly_budget_usd || 5.0, 5.0);
-    if (
-      budgetSummary.accountSpentUsd >= effectiveAccountLimit ||
-      budgetSummary.monthlyRemainingUsd <= 0
-    ) {
-      return {
-        success: false,
-        error: `Monthly budget limit reached ($${budgetSummary.monthlySpentUsd.toFixed(2)} / $${budgetSummary.hardMonthlyCeilingUsd.toFixed(2)} workspace cap; account '${apifyAccount.account_name}' $${budgetSummary.accountSpentUsd.toFixed(2)} / $${effectiveAccountLimit.toFixed(2)}). Scraping paused.`,
-      };
-    }
-
-    const plainToken = decryptToken(apifyAccount.encrypted_api_token);
     const actorId = source.scraper_actor_id || 'apify/instagram-scraper';
-
-    const input = {
-      profiles: [source.profile_url],
-      resultsType: 'reels' as const,
-      resultsLimit: source.max_batch_size || 50,
-    };
 
     let webhookUrl: string | undefined;
     if (options.webhookBaseUrl) {
       const cleanBase = options.webhookBaseUrl.replace(/\/$/, '');
       const sig = signApifyWebhookToken(source.id, apifyAccount.id);
-      const sigQuery = sig ? `&sig=${encodeURIComponent(sig)}` : '';
-      webhookUrl = `${cleanBase}/api/webhooks/apify?sourceId=${encodeURIComponent(source.id)}&accountId=${encodeURIComponent(apifyAccount.id)}${sigQuery}`;
+      if (!sig) {
+        return {
+          success: false,
+          error: 'Cannot sign Apify webhook callback URL: signing secret is not configured.',
+        };
+      }
+      webhookUrl = `${cleanBase}/api/webhooks/apify?sourceId=${encodeURIComponent(source.id)}&accountId=${encodeURIComponent(apifyAccount.id)}&sig=${encodeURIComponent(sig)}`;
     }
 
-    const nowIso = new Date().toISOString();
+    // Atomically reserve budget across concurrent Worker isolates before any paid Apify call
+    const reservation = await Repository.reserveApifyBudgetAtomic({
+      accountId: apifyAccount.id,
+      actorId,
+      shortcode: `mon_${source.username}`,
+      estimatedChargeUsd: 0.025,
+    });
+    if (!reservation.reserved) {
+      return {
+        success: false,
+        error: reservation.reason,
+      };
+    }
+
+    const plainToken = decryptToken(apifyAccount.encrypted_api_token);
+    const isInitialScrape =
+      !source.last_monitored_at &&
+      !source.last_successful_at &&
+      (source.total_reels_discovered || 0) === 0;
+    const configuredBatch = Math.max(1, Number(source.max_batch_size) || 50);
+    const resultsLimit = isInitialScrape ? Math.min(configuredBatch, 5) : configuredBatch;
+
+    const input = {
+      profiles: [source.profile_url],
+      resultsType: 'reels' as const,
+      resultsLimit,
+    };
+
+    const nowIso = new Date(nowMs).toISOString();
     try {
       const run = await ApifyService.startActorRun(plainToken, actorId, input, {
         webhookUrl,
         fetchFn: options.fetchFn,
       });
+
+      await Repository.finalizeApifyBudgetReservation({
+        reservationId: reservation.reservationId,
+        accountId: apifyAccount.id,
+        runId: run.runId,
+        reservedChargeUsd: reservation.reservedChargeUsd,
+        actualChargeUsd: 0.025,
+        datasetItemsCount: 0,
+      });
+      await Repository.recordProviderCircuitSuccess('APIFY_MONITOR', nowMs);
 
       await Repository.updateInstagramSource(source.id, {
         last_monitored_at: nowIso,
@@ -133,8 +166,22 @@ export class NewReelMonitorService {
 
       return { success: true, runId: run.runId };
     } catch (err: any) {
+      await Repository.finalizeApifyBudgetReservation({
+        reservationId: reservation.reservationId,
+        accountId: apifyAccount.id,
+        runId: `failed_${reservation.reservationId}`,
+        reservedChargeUsd: reservation.reservedChargeUsd,
+        actualChargeUsd: 0,
+        datasetItemsCount: 0,
+      }).catch(() => {});
+      await Repository.recordProviderCircuitFailure('APIFY_MONITOR', {
+        failureType: 'APIFY_MONITOR_ERROR',
+        reason: err.message,
+        nowMs,
+      }).catch(() => {});
+
       const nextFailures = (source.consecutive_failures || 0) + 1;
-      const nextRetryAt = Repository.computeRetryBackoffIso(nextFailures);
+      const nextRetryAt = Repository.computeRetryBackoffIso(nextFailures, nowMs);
       await Repository.updateInstagramSource(source.id, {
         last_attempted_at: nowIso,
         consecutive_failures: nextFailures,
@@ -375,16 +422,23 @@ export class NewReelMonitorService {
 
     // 6. Record usage telemetry and reset retry/backoff on source & linked profile
     const completedIso = new Date().toISOString();
-    await Repository.recordApifyUsage({
-      id: `usage_${randomUUID()}`,
-      apify_account_id: account.id,
-      run_id: runId,
-      actor_id: actorId,
-      workflow_type: 'NEW_REEL_MONITOR',
-      charge_usd: 0.025, // default cost estimation per batch
-      dataset_items_count: items.length,
-      recorded_at: completedIso,
-    });
+    const existingUsage = await Repository.getApifyUsageByRunId(runId);
+    if (existingUsage) {
+      await Repository.updateApifyUsageByRunId(runId, {
+        dataset_items_count: items.length,
+      });
+    } else {
+      await Repository.recordApifyUsage({
+        id: `usage_${randomUUID()}`,
+        apify_account_id: account.id,
+        run_id: runId,
+        actor_id: actorId,
+        workflow_type: 'NEW_REEL_MONITOR',
+        charge_usd: 0.025, // default cost estimation per batch
+        dataset_items_count: items.length,
+        recorded_at: completedIso,
+      });
+    }
 
     await Repository.updateInstagramSource(source.id, {
       last_successful_at: completedIso,
@@ -478,6 +532,7 @@ export class NewReelMonitorService {
       const runRes = await this.triggerMonitoringRun(source.id, {
         webhookBaseUrl: options.webhookBaseUrl,
         fetchFn: options.fetchFn,
+        nowMs,
       });
       if (runRes.success) {
         triggered += 1;

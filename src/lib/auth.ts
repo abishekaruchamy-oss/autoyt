@@ -793,14 +793,17 @@ export function requireApifyWebhookOrAdminApi(
   accountId?: string
 ): NextResponse | null {
   const url = new URL(request.url);
+  const hasSigParam = url.searchParams.has('sig') || request.headers.has('x-apify-webhook-signature');
   const providedSig =
     url.searchParams.get('sig')?.trim() ||
     request.headers.get('x-apify-webhook-signature')?.trim();
 
-  if (providedSig && sourceId && accountId) {
-    const expectedSig = signApifyWebhookToken(sourceId, accountId);
-    if (expectedSig && constantTimeEqual(providedSig, expectedSig)) {
-      return null;
+  if (hasSigParam) {
+    if (providedSig && sourceId && accountId) {
+      const expectedSig = signApifyWebhookToken(sourceId, accountId);
+      if (expectedSig && constantTimeEqual(providedSig, expectedSig)) {
+        return null;
+      }
     }
     return NextResponse.json(
       { success: false, error: 'Invalid Apify webhook signature.' },

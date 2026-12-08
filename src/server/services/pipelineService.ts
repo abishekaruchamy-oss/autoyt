@@ -771,6 +771,22 @@ export class PipelineService {
         }
       }
 
+      if (!options?.sandbox) {
+        const skippedApify = targetProfiles.filter(
+          (p) => Boolean(p.linked_instagram_source_id) || p.current_provider === 'APIFY_MONITOR'
+        );
+        if (skippedApify.length > 0) {
+          targetProfiles = targetProfiles.filter(
+            (p) => !p.linked_instagram_source_id && p.current_provider !== 'APIFY_MONITOR'
+          );
+          for (const sp of skippedApify) {
+            result.details.push(
+              `Skipped legacy public web probe for @${sp.username}: managed by Apify instagram_sources (${sp.linked_instagram_source_id || 'APIFY_MONITOR'}).`
+            );
+          }
+        }
+      }
+
       if (targetProfiles.length === 0) {
         result.details.push('No active monitored profiles found to check.');
         return result;

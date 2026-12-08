@@ -20,7 +20,10 @@
   "vars": {
     "ENVIRONMENT": "production",
     "STORAGE_DEFAULT_FOLDER": "Instagram Reels Backup",
-    "POLLING_INTERVAL_MINUTES": "30"
+    "POLLING_INTERVAL_MINUTES": "30",
+    "NEXT_PUBLIC_APP_URL": "https://autoshorts.abishekabishek6660.workers.dev",
+    "ENABLE_APIFY_MONITOR_CRON": "true",
+    "GEMINI_MODEL": "gemini-3.8-flash"
   },
   "d1_databases": [
     {

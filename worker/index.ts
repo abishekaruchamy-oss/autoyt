@@ -12,20 +12,14 @@ import { extractReelShortcode, MediaResolver } from '../src/server/media/MediaRe
 import {
   getValidDriveAccessToken,
   getValidYouTubeAccessToken,
-  runScheduledOAuthRenewalCheck,
 } from '../src/server/services/googleAuthService';
 import { GoogleDriveService } from '../src/server/services/googleDriveService';
 import { YouTubeService } from '../src/server/services/youtubeService';
 import { signUploadReceipt } from '../src/server/backfill/uploadProvenance';
 import { TopicMetadataService } from '../src/server/metadata/TopicMetadataService';
 import { resolveGeminiApiKey } from '../src/server/services/aiMetadataCoordinator';
-import { SequentialSchedulerService } from '../src/server/queue/SequentialSchedulerService';
-import { DriveShortsSchedulerService } from '../src/server/queue/DriveShortsSchedulerService';
 import { GeminiVideoAiService } from '../src/server/services/geminiVideoAiService';
-import { NewReelMonitorService } from '../src/server/services/newReelMonitorService';
-import { OldVideosManagerService } from '../src/server/services/oldVideosManagerService';
-import { ApifyMediaStreamingService } from '../src/server/services/apifyMediaStreamingService';
-import { GlobalPublishingGateService } from '../src/server/services/globalPublishingGateService';
+import { ScheduledCronService } from '../src/server/services/scheduledCronService';
 
 export interface CloudflareEnv {
   DB?: any; // Cloudflare D1 Database binding
@@ -52,6 +46,7 @@ export interface CloudflareEnv {
   ENABLE_APIFY_MONITOR_CRON?: string;
   ENABLE_ACCEPTANCE_ENDPOINT?: string;
   APIFY_API_TOKEN?: string;
+  APIFY_WEBHOOK_SECRET?: string;
   GEMINI_API_KEY?: string;
   GEMINI_MODEL?: string;
   WORKER_SELF_REFERENCE?: any;
@@ -67,6 +62,7 @@ const FORWARDED_ENV_KEYS = [
   'ENABLE_DRIVE_SHORTS_SCHEDULER',
   'ENABLE_APIFY_MONITOR_CRON',
   'APIFY_API_TOKEN',
+  'APIFY_WEBHOOK_SECRET',
   'GEMINI_API_KEY',
   'GEMINI_MODEL',
   'GOOGLE_CLIENT_ID',
@@ -718,128 +714,15 @@ export default {
 
   /**
    * Cloudflare Cron Trigger (Scheduled Polling)
-   * Automatically executes every 30 minutes via Cloudflare Cron
+   * Automatically executes via Cloudflare Cron Triggers
    */
   async scheduled(event: ScheduledEvent, env: CloudflareEnv, ctx: ExecutionContext): Promise<void> {
     applyWorkerEnv(env);
 
-    const isStagingPassive =
-      env.ENVIRONMENT === 'staging' ||
-      process.env.ENVIRONMENT === 'staging' ||
-      env.PASSIVE_STAGING_MODE === 'true' ||
-      process.env.PASSIVE_STAGING_MODE === 'true' ||
-      env.DISABLE_SCHEDULED_POLLING === 'true' ||
-      process.env.DISABLE_SCHEDULED_POLLING === 'true';
-
-    const enableStagingScheduler =
-      env.ENABLE_STAGING_SCHEDULER_CRON === 'true' ||
-      process.env.ENABLE_STAGING_SCHEDULER_CRON === 'true';
-
-    const enableDriveShortsScheduler =
-      env.ENABLE_DRIVE_SHORTS_SCHEDULER === 'true' ||
-      process.env.ENABLE_DRIVE_SHORTS_SCHEDULER === 'true';
-
     ctx.waitUntil(
       (async () => {
         try {
-          const nowMs = event.scheduledTime || Date.now();
-          const cronExpr = event.cron || '';
-
-          // Monitor Google OAuth Testing-mode grants independently of publishing gate so
-          // renewal warnings and monitor failures alert operators even while publishing is paused.
-          try {
-            await runScheduledOAuthRenewalCheck({ nowMs });
-          } catch (oauthMonitorErr) {
-            console.warn(
-              `[Cloudflare Cron] OAuth renewal monitor check error:`,
-              oauthMonitorErr instanceof Error ? oauthMonitorErr.message : String(oauthMonitorErr)
-            );
-          }
-
-          const gate = await GlobalPublishingGateService.evaluatePublishGate({ nowMs });
-
-          // Hard global pause, daily/weekly cap, interval & slot boundary across every scheduled trigger
-          if (!gate.allowed) {
-            console.log(
-              `[Cloudflare Cron] Cron "${cronExpr}" held at ${gate.timeStr} (${gate.timezone}) [code=${gate.code}, published=${gate.publishedToday}/${gate.dailyLimit}, week=${gate.publishedThisWeek}/${gate.weeklyLimit}]: ${gate.reason}`
-            );
-            return;
-          }
-
-          if (isStagingPassive) {
-            const disableAutoUploads =
-              env.DISABLE_AUTOMATIC_UPLOADS === 'true' ||
-              process.env.DISABLE_AUTOMATIC_UPLOADS === 'true';
-
-            if (!disableAutoUploads) {
-              const { AutomaticPipelineService } = await import(
-                '../src/server/services/automaticPipelineService'
-              );
-              const autoTick = await AutomaticPipelineService.processScheduledTick({ nowMs });
-              console.log(
-                `[Cloudflare Cron] Staging auto-pipeline tick (${cronExpr}): ${autoTick.status} (${autoTick.advancedCount} advanced, ${autoTick.completedCount} completed)`
-              );
-            }
-
-            if (enableDriveShortsScheduler && !disableAutoUploads) {
-              const driveResult = await DriveShortsSchedulerService.processSchedulerTick({ nowMs });
-              console.log(
-                `[Cloudflare Cron] Staging Drive Shorts tick (${cronExpr}): ${driveResult.status} (${driveResult.message})`
-              );
-              return;
-            }
-
-            if (enableStagingScheduler && cronExpr !== '*/30 * * * *' && !disableAutoUploads) {
-              const schedulerResult = await SequentialSchedulerService.processBatchTick(undefined, { nowMs });
-              console.log(
-                `[Cloudflare Cron] Staging sequential tick (${cronExpr}): ${schedulerResult.status} (${schedulerResult.message})`
-              );
-              return;
-            }
-
-            console.log(`[Cloudflare Cron] Staging passive/safe-hold mode active; skipping live upload cron "${cronExpr}".`);
-            return;
-          }
-
-          // Production / Active Environment scheduled execution:
-          // Advance queued/archived/retryable Reel upload_jobs + Drive FIFO + profile discovery
-          const { AutomaticPipelineService } = await import(
-            '../src/server/services/automaticPipelineService'
-          );
-          const autoTick = await AutomaticPipelineService.processScheduledTick({ nowMs });
-          console.log(
-            `[Cloudflare Cron] Auto-pipeline tick (${cronExpr}): ${autoTick.status} (${autoTick.advancedCount} advanced, ${autoTick.completedCount} completed, ${autoTick.recoveredCount} auto-recovered)`
-          );
-
-          if (enableDriveShortsScheduler) {
-            const driveResult = await DriveShortsSchedulerService.processSchedulerTick({ nowMs });
-            console.log(
-              `[Cloudflare Cron] Drive Shorts scheduler tick (${cronExpr}): ${driveResult.status} (${driveResult.message})`
-            );
-          }
-
-          // Restrict legacy batch/profile sync publishing strictly to dedicated slot triggers (never */30 * * * *)
-          if (cronExpr !== '*/30 * * * *') {
-            const result = await PipelineService.runSync({ force: false });
-            console.log(
-              `[Cloudflare Cron] Slot profile check (${cronExpr}): Profiles: ${result.profilesChecked}, Detected: ${result.reelsDetected}`
-            );
-
-            const schedulerResult = await SequentialSchedulerService.processBatchTick(undefined, { nowMs });
-            console.log(
-              `[Cloudflare Cron] Sequential scheduler tick (${cronExpr}): ${schedulerResult.status} (${schedulerResult.message})`
-            );
-          }
-
-          if (env.ENABLE_APIFY_MONITOR_CRON === 'true' || process.env.ENABLE_APIFY_MONITOR_CRON === 'true') {
-            console.log(`[Cloudflare Cron] Executing Apify Instagram Sources monitoring check...`);
-            const sources = await Repository.listInstagramSources();
-            for (const s of sources.filter((x) => x.is_monitoring_enabled)) {
-              await NewReelMonitorService.triggerMonitoringRun(s.id, {
-                webhookBaseUrl: env.NEXT_PUBLIC_APP_URL || process.env.NEXT_PUBLIC_APP_URL,
-              });
-            }
-          }
+          await ScheduledCronService.executeScheduledEvent(event, env);
         } catch (err) {
           console.error('[Cloudflare Cron] Execution failed:', (err as Error).message);
         }

@@ -14,8 +14,8 @@ async function runIsolationAudit() {
 
   // 1. Inspect wrangler.jsonc
   const wranglerRaw = fs.readFileSync('wrangler.jsonc', 'utf8');
-  // Strip json comments
-  const cleanJson = wranglerRaw.replace(/\/\/.*$/gm, '').replace(/\/\*[\s\S]*?\*\//g, '');
+  // Strip json comments outside string literals (preserving https:// URLs)
+  const cleanJson = wranglerRaw.replace(/("(?:\\.|[^"\\])*")|\/\/.*$|\/\*[\s\S]*?\*\//gm, (_m, str) => str || '');
   const config = JSON.parse(cleanJson);
 
   console.log('▶ [Check 1] Inspecting Worker & Database Configuration...');

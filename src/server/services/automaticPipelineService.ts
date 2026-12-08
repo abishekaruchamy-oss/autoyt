@@ -297,6 +297,15 @@ export interface SchedulerTickSummary {
   results: Array<{ jobId: string; shortcode: string; action: string; status: JobStatus; message: string }>;
 }
 
+export interface MasterReelsBridgeSummary {
+  evaluatedCount: number;
+  bridgedCount: number;
+  skippedDuplicateCount: number;
+  skippedIneligibleCount: number;
+  bridgedJobIds: string[];
+  reason: string;
+}
+
 export class AutomaticPipelineService {
   /**
    * Evaluates whether a Reel/source is authorized using per-Reel evidence OR active scoped source authorization.
@@ -1026,6 +1035,14 @@ export class AutomaticPipelineService {
       driveFileId: job.drive_file_id || undefined,
       jobId: job.id,
     });
+    await Repository.updateMasterReelStatus(shortcode, {
+      publishing_status: 'PUBLISHED',
+      youtube_video_id: params.videoId,
+      youtube_video_url: effectiveUrl,
+      drive_file_id: job.drive_file_id || undefined,
+      published_at: new Date(params.nowMs).toISOString(),
+      last_error: null,
+    }).catch(() => false);
 
     await Repository.logActivity(
       'YOUTUBE_UPLOAD',
@@ -1035,6 +1052,183 @@ export class AutomaticPipelineService {
     );
 
     return completedJob;
+  }
+
+  /**
+   * Idempotently bridges eligible newly discovered `NEW_REEL_MONITOR` `master_reels` rows
+   * into `upload_jobs` (`RECEIVED`, `rights_confirmed: false`) so `AutomaticPipelineService`
+   * runs fail-closed `source_authorizations` checks, native-first/Apify media resolution,
+   * Drive archival, Gemini metadata, and YouTube Shorts publication via a single pipeline.
+   */
+  static async bridgeNewMasterReelsToJobs(options?: {
+    nowMs?: number;
+    maxPerTick?: number;
+    ignoreScheduleGateForTest?: boolean;
+  }): Promise<MasterReelsBridgeSummary> {
+    const nowMs = options?.nowMs ?? Date.now();
+    const safety = evaluatePassiveSafetyPolicy();
+    if (safety.automaticUploadsRestricted || safety.scheduledPollingDisabled) {
+      return {
+        evaluatedCount: 0,
+        bridgedCount: 0,
+        skippedDuplicateCount: 0,
+        skippedIneligibleCount: 0,
+        bridgedJobIds: [],
+        reason: safety.reason,
+      };
+    }
+
+    const automation = await Repository.getAutomationSettings();
+    if (!automation.is_enabled) {
+      return {
+        evaluatedCount: 0,
+        bridgedCount: 0,
+        skippedDuplicateCount: 0,
+        skippedIneligibleCount: 0,
+        bridgedJobIds: [],
+        reason: 'Automation is disabled (is_enabled = 0).',
+      };
+    }
+
+    const allowTestOverride = Boolean(options?.ignoreScheduleGateForTest && !isProductionRuntime());
+    const gate = allowTestOverride
+      ? { allowed: true, dailyLimit: 2, publishedToday: 0, reason: 'Explicit test override' }
+      : await GlobalPublishingGateService.evaluatePublishGate({ nowMs });
+
+    if (!gate.allowed) {
+      return {
+        evaluatedCount: 0,
+        bridgedCount: 0,
+        skippedDuplicateCount: 0,
+        skippedIneligibleCount: 0,
+        bridgedJobIds: [],
+        reason: gate.reason,
+      };
+    }
+
+    const remainingDaily = Math.max(0, gate.dailyLimit - gate.publishedToday);
+    const maxBridge = Math.min(2, Math.max(0, options?.maxPerTick ?? 2), remainingDaily);
+    if (maxBridge <= 0) {
+      return {
+        evaluatedCount: 0,
+        bridgedCount: 0,
+        skippedDuplicateCount: 0,
+        skippedIneligibleCount: 0,
+        bridgedJobIds: [],
+        reason: `Daily quota remaining is 0 (${gate.publishedToday}/${gate.dailyLimit}).`,
+      };
+    }
+
+    const candidates = await Repository.listMasterReels({
+      discoveryWorkflow: 'NEW_REEL_MONITOR',
+      publishingStatus: 'PENDING',
+      orderBy: 'published_at_desc',
+      limit: 50,
+    });
+
+    const bridgedJobIds: string[] = [];
+    let skippedDuplicateCount = 0;
+    let skippedIneligibleCount = 0;
+
+    for (const reel of candidates) {
+      if (bridgedJobIds.length >= maxBridge) break;
+
+      const shortcode = reel.shortcode?.trim();
+      if (
+        !shortcode ||
+        reel.acquisition_status === 'FAILED' ||
+        reel.rights_status === 'RIGHTS_REJECTED' ||
+        Boolean(reel.youtube_video_id)
+      ) {
+        skippedIneligibleCount++;
+        continue;
+      }
+
+      const globalDup = await GlobalDuplicatePreventionService.checkGlobalDuplicate(shortcode);
+      if (globalDup.isDuplicate) {
+        if (globalDup.status === 'DUPLICATE_ALREADY_PUBLISHED' && globalDup.youtubeVideoId) {
+          await Repository.updateMasterReelStatus(shortcode, {
+            publishing_status: 'PUBLISHED',
+            youtube_video_id: globalDup.youtubeVideoId,
+            youtube_video_url: globalDup.youtubeVideoUrl || undefined,
+            last_error: null,
+          }).catch(() => false);
+        }
+        skippedDuplicateCount++;
+        continue;
+      }
+
+      const [existingByShortcode, existingByReelId, existingRegistry] = await Promise.all([
+        Repository.getUploadJobByShortcode(shortcode),
+        Repository.getUploadJobByReelId(`reel_${shortcode}`),
+        Repository.getUploadRegistryByShortcode(shortcode),
+      ]);
+
+      if (existingByShortcode || existingByReelId) {
+        skippedDuplicateCount++;
+        continue;
+      }
+
+      if (
+        existingRegistry &&
+        (existingRegistry.publishing_status === 'PUBLISHED' ||
+          existingRegistry.publishing_status === 'PROCESSING' ||
+          existingRegistry.publishing_status === 'RECONCILIATION_REQUIRED' ||
+          Boolean(existingRegistry.youtube_video_id))
+      ) {
+        skippedDuplicateCount++;
+        continue;
+      }
+
+      const leaseToken = crypto.randomUUID();
+      const leaseAcquired = await Repository.tryAcquireSubmissionLease(shortcode, leaseToken, 30_000);
+      if (!leaseAcquired) {
+        skippedDuplicateCount++;
+        continue;
+      }
+
+      try {
+        const recheckJob =
+          (await Repository.getUploadJobByShortcode(shortcode)) ||
+          (await Repository.getUploadJobByReelId(`reel_${shortcode}`));
+        if (recheckJob) {
+          skippedDuplicateCount++;
+          continue;
+        }
+
+        const created = await Repository.addUploadJob({
+          reel_id: `reel_${shortcode}`,
+          shortcode,
+          original_reel_url: reel.canonical_url || `https://www.instagram.com/reel/${shortcode}/`,
+          caption: reel.caption || `Reel #${shortcode}`,
+          original_caption: reel.caption || null,
+          thumbnail_url: reel.thumbnail_url || undefined,
+          account_username: reel.source_username || 'creator',
+          status: 'RECEIVED',
+          rights_confirmed: false,
+          rights_status: 'PENDING_RIGHTS_REVIEW',
+          media_source_type: 'APIFY_MONITOR',
+          media_duration_seconds: reel.duration_seconds || null,
+          resolved_provider: 'APIFY_MONITOR',
+        });
+
+        bridgedJobIds.push(created.id);
+      } finally {
+        await Repository.releaseSubmissionLease(shortcode, leaseToken).catch(() => {});
+      }
+    }
+
+    return {
+      evaluatedCount: candidates.length,
+      bridgedCount: bridgedJobIds.length,
+      skippedDuplicateCount,
+      skippedIneligibleCount,
+      bridgedJobIds,
+      reason:
+        bridgedJobIds.length > 0
+          ? `Bridged ${bridgedJobIds.length} newly discovered Reel(s) into AutomaticPipelineService.`
+          : 'No eligible unbridged master_reels rows ready.',
+    };
   }
 
   /**
