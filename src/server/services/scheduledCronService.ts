@@ -161,90 +161,113 @@ export class ScheduledCronService {
       };
     }
 
-    // 1. Execute due Apify Instagram source monitoring polls independently of publish-slot timing
-    let apifyPollSummary: Awaited<ReturnType<typeof NewReelMonitorService.runDueMonitoringPolls>> | undefined;
-    if (enableApifyMonitorCron) {
-      try {
-        console.log(`[Cloudflare Cron] Checking due Apify Instagram Sources monitoring polls...`);
-        apifyPollSummary = await NewReelMonitorService.runDueMonitoringPolls({
-          webhookBaseUrl: env.NEXT_PUBLIC_APP_URL || process.env.NEXT_PUBLIC_APP_URL,
-          fetchFn: options?.fetchFn,
-          nowMs,
-        });
-        console.log(
-          `[Cloudflare Cron] Apify due-poll summary: evaluated=${apifyPollSummary.sourcesEvaluated}, triggered=${apifyPollSummary.triggered}, skipped=${apifyPollSummary.skippedPausedOrRecent}, failed=${apifyPollSummary.failed}`
-        );
-      } catch (pollErr) {
-        console.warn(
-          `[Cloudflare Cron] Apify due-poll error:`,
-          pollErr instanceof Error ? pollErr.message : String(pollErr)
-        );
-      }
-    }
-
-    // 2. Bridge eligible NEW_REEL_MONITOR master_reels rows -> upload_jobs (bounded <= 2/tick, fail-closed rights)
-    let bridgeSummary: MasterReelsBridgeSummary | undefined;
-    try {
-      bridgeSummary = await AutomaticPipelineService.bridgeNewMasterReelsToJobs({ nowMs });
-      if (bridgeSummary.bridgedCount > 0) {
-        console.log(
-          `[Cloudflare Cron] Bridged ${bridgeSummary.bridgedCount} master_reels row(s) into upload_jobs.`
-        );
-      }
-    } catch (bridgeErr) {
-      console.warn(
-        `[Cloudflare Cron] Master reels bridge error:`,
-        bridgeErr instanceof Error ? bridgeErr.message : String(bridgeErr)
-      );
-    }
-
-    // 3. Enforce strict YouTube/Drive publishing gate across slot boundaries, intervals, and daily/weekly caps
-    if (!gate.allowed) {
+    // Acquire atomic D1 concurrency lock so overlapping cron triggers can never execute simultaneously.
+    const lockAcquired = await Repository.acquireAutomationLock();
+    if (!lockAcquired) {
       console.log(
-        `[Cloudflare Cron] Publishing HELD_GATE for "${cronExpr}" at ${gate.timeStr} (${gate.timezone}) [code=${gate.code}, published=${gate.publishedToday}/${gate.dailyLimit}, week=${gate.publishedThisWeek}/${gate.weeklyLimit}]; discovery/bridge phase ran (apifyTriggered=${apifyPollSummary?.triggered ?? 0}, bridged=${bridgeSummary?.bridgedCount ?? 0}): ${gate.reason}`
+        `[Cloudflare Cron] Skipping "${cronExpr}" because another Worker invocation already holds automation_settings.is_running.`
       );
       return {
         executed: false,
         mode: 'HELD_GATE',
-        gateCode: gate.code,
-        bridgeSummary,
-        apifyPollSummary,
+        gateCode: 'LOCKED',
       };
     }
 
-    // 4. Advance queued/bridged/retryable upload_jobs via single AutomaticPipelineService path
-    const autoTick = await AutomaticPipelineService.processScheduledTick({ nowMs });
-    console.log(
-      `[Cloudflare Cron] Auto-pipeline tick (${cronExpr}): ${autoTick.status} (${autoTick.advancedCount} advanced, ${autoTick.completedCount} completed, ${autoTick.recoveredCount} auto-recovered)`
-    );
+    let lockSuccess = false;
+    try {
+      // 1. Execute due Apify Instagram source monitoring polls independently of publish-slot timing
+      let apifyPollSummary: Awaited<ReturnType<typeof NewReelMonitorService.runDueMonitoringPolls>> | undefined;
+      if (enableApifyMonitorCron) {
+        try {
+          console.log(`[Cloudflare Cron] Checking due Apify Instagram Sources monitoring polls...`);
+          apifyPollSummary = await NewReelMonitorService.runDueMonitoringPolls({
+            webhookBaseUrl: env.NEXT_PUBLIC_APP_URL || process.env.NEXT_PUBLIC_APP_URL,
+            fetchFn: options?.fetchFn,
+            nowMs,
+          });
+          console.log(
+            `[Cloudflare Cron] Apify due-poll summary: evaluated=${apifyPollSummary.sourcesEvaluated}, triggered=${apifyPollSummary.triggered}, skipped=${apifyPollSummary.skippedPausedOrRecent}, failed=${apifyPollSummary.failed}`
+          );
+        } catch (pollErr) {
+          console.warn(
+            `[Cloudflare Cron] Apify due-poll error:`,
+            pollErr instanceof Error ? pollErr.message : String(pollErr)
+          );
+        }
+      }
 
-    if (enableDriveShortsScheduler) {
-      const driveResult = await DriveShortsSchedulerService.processSchedulerTick({ nowMs });
+      // 2. Bridge eligible NEW_REEL_MONITOR master_reels rows -> upload_jobs (bounded <= 2/tick, fail-closed rights)
+      let bridgeSummary: MasterReelsBridgeSummary | undefined;
+      try {
+        bridgeSummary = await AutomaticPipelineService.bridgeNewMasterReelsToJobs({ nowMs });
+        if (bridgeSummary.bridgedCount > 0) {
+          console.log(
+            `[Cloudflare Cron] Bridged ${bridgeSummary.bridgedCount} master_reels row(s) into upload_jobs.`
+          );
+        }
+      } catch (bridgeErr) {
+        console.warn(
+          `[Cloudflare Cron] Master reels bridge error:`,
+          bridgeErr instanceof Error ? bridgeErr.message : String(bridgeErr)
+        );
+      }
+
+      // 3. Enforce strict YouTube/Drive publishing gate across slot boundaries, intervals, and daily/weekly caps
+      if (!gate.allowed) {
+        console.log(
+          `[Cloudflare Cron] Publishing HELD_GATE for "${cronExpr}" at ${gate.timeStr} (${gate.timezone}) [code=${gate.code}, published=${gate.publishedToday}/${gate.dailyLimit}, week=${gate.publishedThisWeek}/${gate.weeklyLimit}]; discovery/bridge phase ran (apifyTriggered=${apifyPollSummary?.triggered ?? 0}, bridged=${bridgeSummary?.bridgedCount ?? 0}): ${gate.reason}`
+        );
+        lockSuccess = true;
+        return {
+          executed: false,
+          mode: 'HELD_GATE',
+          gateCode: gate.code,
+          bridgeSummary,
+          apifyPollSummary,
+        };
+      }
+
+      // 4. Advance at most 1 queued/bridged/retryable upload_job per Worker invocation via single AutomaticPipelineService path
+      const autoTick = await AutomaticPipelineService.processScheduledTick({ nowMs, maxJobsPerTick: 1 });
       console.log(
-        `[Cloudflare Cron] Drive Shorts scheduler tick (${cronExpr}): ${driveResult.status} (${driveResult.message})`
+        `[Cloudflare Cron] Auto-pipeline tick (${cronExpr}): ${autoTick.status} (${autoTick.advancedCount} advanced, ${autoTick.completedCount} completed, ${autoTick.recoveredCount} auto-recovered)`
       );
+
+      // Preserve Cloudflare Worker subrequest budget: skip stacked secondary scans whenever a publish job ran this tick.
+      if (autoTick.advancedCount === 0) {
+        if (enableDriveShortsScheduler) {
+          const driveResult = await DriveShortsSchedulerService.processSchedulerTick({ nowMs });
+          console.log(
+            `[Cloudflare Cron] Drive Shorts scheduler tick (${cronExpr}): ${driveResult.status} (${driveResult.message})`
+          );
+        }
+
+        // 5. Restrict legacy batch/profile sync publishing strictly to dedicated slot triggers (never */30 * * * *)
+        if (cronExpr !== '*/30 * * * *') {
+          const result = await PipelineService.runSync({ force: false, skipAutomationLock: true });
+          console.log(
+            `[Cloudflare Cron] Slot profile check (${cronExpr}): Profiles: ${result.profilesChecked}, Detected: ${result.reelsDetected}`
+          );
+
+          const schedulerResult = await SequentialSchedulerService.processBatchTick(undefined, { nowMs });
+          console.log(
+            `[Cloudflare Cron] Sequential scheduler tick (${cronExpr}): ${schedulerResult.status} (${schedulerResult.message})`
+          );
+        }
+      }
+
+      lockSuccess = true;
+      return {
+        executed: true,
+        mode: 'PRODUCTION_ACTIVE',
+        gateCode: gate.code,
+        bridgeSummary,
+        autoTick,
+        apifyPollSummary,
+      };
+    } finally {
+      await Repository.releaseAutomationLock(lockSuccess).catch(() => {});
     }
-
-    // 5. Restrict legacy batch/profile sync publishing strictly to dedicated slot triggers (never */30 * * * *)
-    if (cronExpr !== '*/30 * * * *') {
-      const result = await PipelineService.runSync({ force: false });
-      console.log(
-        `[Cloudflare Cron] Slot profile check (${cronExpr}): Profiles: ${result.profilesChecked}, Detected: ${result.reelsDetected}`
-      );
-
-      const schedulerResult = await SequentialSchedulerService.processBatchTick(undefined, { nowMs });
-      console.log(
-        `[Cloudflare Cron] Sequential scheduler tick (${cronExpr}): ${schedulerResult.status} (${schedulerResult.message})`
-      );
-    }
-
-    return {
-      executed: true,
-      mode: 'PRODUCTION_ACTIVE',
-      gateCode: gate.code,
-      bridgeSummary,
-      autoTick,
-      apifyPollSummary,
-    };
   }
 }

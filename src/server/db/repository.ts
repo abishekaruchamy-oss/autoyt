@@ -1409,8 +1409,8 @@ export class Repository {
           WHERE id = 'default'
             AND (
               is_running = 0
-              OR lock_acquired_at IS NULL
-              OR datetime(lock_acquired_at) < datetime('now', '-10 minutes')
+              OR (lock_acquired_at IS NOT NULL AND datetime(lock_acquired_at) < datetime('now', '-10 minutes'))
+              OR (lock_acquired_at IS NULL AND datetime(updated_at) < datetime('now', '-10 minutes'))
             )
         `)
         .bind(now, now)

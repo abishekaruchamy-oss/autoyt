@@ -3,6 +3,8 @@
  * Uses native fetch() only (zero child_process, zero local disk writes).
  */
 
+import { resolveSafeFetch } from '@/lib/security';
+
 export const MAX_PERMITTED_MEDIA_BYTES = 256 * 1024 * 1024; // 256 MiB ceiling
 export const MAX_PERMITTED_HTML_BYTES = 2 * 1024 * 1024; // 2 MiB ceiling for HTML parsing
 
@@ -209,8 +211,9 @@ export async function safeFetchWithValidatedRedirects(
   initialUrl: string,
   init: RequestInit = {},
   maxRedirects: number = 3,
-  fetchFn: typeof fetch = fetch
+  fetchFn?: typeof fetch
 ): Promise<Response> {
+  const safeFetch = resolveSafeFetch(fetchFn);
   let currentUrl = initialUrl;
   for (let hop = 0; hop <= maxRedirects; hop++) {
     if (isInstagramWebpageUrl(currentUrl)) {
@@ -223,7 +226,7 @@ export async function safeFetchWithValidatedRedirects(
       throw new Error(`SSRF Security rejection: ${urlCheck.error || 'Unsafe redirect target.'}`);
     }
 
-    const res = await fetchFn(currentUrl, {
+    const res = await safeFetch(currentUrl, {
       ...init,
       redirect: 'manual',
     });

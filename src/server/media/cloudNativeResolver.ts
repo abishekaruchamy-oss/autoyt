@@ -3,6 +3,7 @@
  * Zero child_process, zero yt-dlp binaries, zero local disk writes, zero signed URL logging.
  */
 
+import { resolveSafeFetch } from '@/lib/security';
 import type { IMediaProvider, MediaResolutionResult } from './MediaResolver';
 import {
   extractSignedUrlExpiryIso,
@@ -65,8 +66,9 @@ async function performPublicHttpsGet(
   extraHeaders?: Record<string, string>,
   timeoutMs: number = 12000,
   externalSignal?: AbortSignal,
-  fetchFn: typeof fetch = fetch
+  fetchFn?: typeof fetch
 ): Promise<PublicHttpResponse> {
+  const safeFetch = resolveSafeFetch(fetchFn);
   if (externalSignal?.aborted) {
     throw new Error('[ABORT] Outbound request cancelled before dispatch: ' + (externalSignal.reason || 'aborted'));
   }
@@ -91,7 +93,7 @@ async function performPublicHttpsGet(
       if (!urlCheck.isValid) {
         throw new Error(`SSRF Security rejection: ${urlCheck.error || 'Unsafe Instagram URL'}`);
       }
-      const attemptRes = await fetchFn(currentUrl, {
+      const attemptRes = await safeFetch(currentUrl, {
         method: 'GET',
         headers,
         redirect: 'manual',

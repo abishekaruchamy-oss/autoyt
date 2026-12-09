@@ -1107,7 +1107,18 @@ export class AutomaticPipelineService {
       };
     }
 
-    const maxBridge = Math.min(2, Math.max(0, options?.maxPerTick ?? 2));
+    const existingJobs = await Repository.getUploadJobs();
+    const activeNonTerminalCount = existingJobs.filter(
+      (j) =>
+        !PERMANENT_STATUSES.has(j.status) &&
+        j.status !== 'FAILED' &&
+        j.status !== 'WAITING_FOR_AUTHORIZATION' &&
+        (j.status as string) !== 'CANCELLED' &&
+        (j.status as string) !== 'DUPLICATE_SKIPPED' &&
+        j.rights_status !== 'RIGHTS_REJECTED'
+    ).length;
+    const availableQueueSlots = Math.max(0, 2 - activeNonTerminalCount);
+    const maxBridge = Math.min(2, Math.max(0, options?.maxPerTick ?? 2), availableQueueSlots);
     if (maxBridge <= 0) {
       return {
         evaluatedCount: 0,
@@ -1115,7 +1126,7 @@ export class AutomaticPipelineService {
         skippedDuplicateCount: 0,
         skippedIneligibleCount: 0,
         bridgedJobIds: [],
-        reason: `Daily quota remaining is 0 (${gate.publishedToday}/${gate.dailyLimit}).`,
+        reason: `Active non-terminal upload_jobs backlog cap reached (${activeNonTerminalCount}/2).`,
       };
     }
 
@@ -1245,7 +1256,7 @@ export class AutomaticPipelineService {
     skipVerifyPollDelay?: boolean;
   }): Promise<SchedulerTickSummary> {
     const nowMs = options?.nowMs ?? Date.now();
-    const maxJobs = Math.max(1, options?.maxJobsPerTick ?? 3);
+    const maxJobs = Math.max(1, options?.maxJobsPerTick ?? 1);
 
     const safety = evaluatePassiveSafetyPolicy();
     if (safety.automaticUploadsRestricted) {
@@ -1271,6 +1282,26 @@ export class AutomaticPipelineService {
       : await GlobalPublishingGateService.evaluatePublishGate({ nowMs });
 
     const allJobs = await Repository.getUploadJobs();
+    const getCandidatePriority = (j: UploadJob): number => {
+      if (
+        Boolean(j.youtube_video_id) ||
+        j.status === 'AMBIGUOUS_UPLOAD' ||
+        j.status === 'VERIFYING_YOUTUBE_PUBLICATION' ||
+        j.status === 'YOUTUBE_PROCESSING'
+      ) {
+        return 0;
+      }
+      if (j.drive_file_id) {
+        return RETRYABLE_STATES.has(j.status) ||
+          j.status === 'DRIVE_ARCHIVED' ||
+          j.status === 'METADATA_VALIDATED' ||
+          j.status === 'QUEUED_FOR_UPLOAD'
+          ? 1
+          : 2;
+      }
+      return RETRYABLE_STATES.has(j.status) ? 3 : 4;
+    };
+
     const candidates = allJobs
       .filter((j) => {
         if (PERMANENT_STATUSES.has(j.status) || j.status === 'WAITING_FOR_AUTHORIZATION') {
@@ -1290,7 +1321,7 @@ export class AutomaticPipelineService {
         }
         return QUEUED_OR_INCOMPLETE_STATES.has(j.status);
       })
-      .sort((a, b) => Date.parse(a.created_at) - Date.parse(b.created_at));
+      .sort((a, b) => getCandidatePriority(a) - getCandidatePriority(b) || Date.parse(a.created_at) - Date.parse(b.created_at));
 
     if (candidates.length === 0) {
       return {

@@ -13,7 +13,6 @@
   },
   "triggers": {
     "crons": [
-      "30 6,13 * * *",
       "*/30 * * * *"
     ]
   },
@@ -38,7 +37,6 @@
       "name": "autoshorts-staging",
       "triggers": {
         "crons": [
-          "30 6,13 * * *",
           "*/30 * * * *"
         ]
       },

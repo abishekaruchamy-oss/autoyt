@@ -1,3 +1,4 @@
+import { resolveSafeFetch } from '@/lib/security';
 import { GoogleDriveService } from './googleDriveService';
 import { Repository } from '../db/repository';
 import { VideoAiMetadata } from '@/types';
@@ -193,12 +194,13 @@ export class GeminiVideoAiService {
   static async checkModelAvailability(
     apiKey: string,
     modelName: string,
-    fetchFn: typeof fetch = fetch
+    fetchFn?: typeof fetch
   ): Promise<boolean> {
     try {
+      const safeFetch = resolveSafeFetch(fetchFn);
       const cleanModel = modelName.replace(/^models\//, '');
       const url = `https://generativelanguage.googleapis.com/v1beta/models/${cleanModel}?key=${apiKey}`;
-      const res = await fetchFn(url, { signal: AbortSignal.timeout(6000) });
+      const res = await safeFetch(url, { signal: AbortSignal.timeout(6000) });
       if (!res.ok) return false;
       const data = (await res.json()) as any;
       return (
@@ -217,7 +219,7 @@ export class GeminiVideoAiService {
   static async waitForGeminiFileActive(
     fileName: string,
     geminiApiKey: string,
-    fetchFn: typeof fetch = fetch,
+    fetchFn?: typeof fetch,
     initialState?: string,
     maxWaitMs: number = 25000
   ): Promise<void> {
@@ -228,12 +230,14 @@ export class GeminiVideoAiService {
       throw new Error(`Gemini file processing failed for ${fileName}`);
     }
 
+    const safeFetch = resolveSafeFetch(fetchFn);
     const cleanName = fileName.startsWith('files/') ? fileName : `files/${fileName}`;
     const deadline = Date.now() + maxWaitMs;
+    const maxPolls = 8;
 
-    while (Date.now() < deadline) {
-      await new Promise((resolve) => setTimeout(resolve, 1500));
-      const statusRes = await fetchFn(
+    for (let pollAttempt = 0; pollAttempt < maxPolls && Date.now() < deadline; pollAttempt++) {
+      await new Promise((resolve) => setTimeout(resolve, 2500));
+      const statusRes = await safeFetch(
         `https://generativelanguage.googleapis.com/v1beta/${cleanName}?key=${geminiApiKey}`,
         { signal: AbortSignal.timeout(8000) }
       );
@@ -264,10 +268,11 @@ export class GeminiVideoAiService {
     fileName: string,
     totalBytes: number,
     geminiApiKey: string,
-    fetchFn: typeof fetch = fetch
+    fetchFn?: typeof fetch
   ): Promise<{ fileUri: string; fileName: string; state?: string }> {
+    const safeFetch = resolveSafeFetch(fetchFn);
     const initUrl = `https://generativelanguage.googleapis.com/upload/v1beta/files?uploadType=resumable&key=${geminiApiKey}`;
-    const initRes = await fetchFn(initUrl, {
+    const initRes = await safeFetch(initUrl, {
       method: 'POST',
       headers: {
         'X-Goog-Upload-Protocol': 'resumable',
@@ -302,7 +307,7 @@ export class GeminiVideoAiService {
         ? parsedGranularity
         : DEFAULT_GEMINI_CHUNK_GRANULARITY;
 
-    const driveRes = await fetchFn(streamUrl, {
+    const driveRes = await safeFetch(streamUrl, {
       headers: { Authorization: streamAuthHeader },
       signal: AbortSignal.timeout(45000),
     });
@@ -340,7 +345,7 @@ export class GeminiVideoAiService {
             const uploadChunk = buffer.subarray(0, CHUNK_SIZE);
             const isLast = uploadedBytes + CHUNK_SIZE >= totalBytes;
 
-            const chunkRes = await fetchFn(sessionUri, {
+            const chunkRes = await safeFetch(sessionUri, {
               method: 'POST',
               headers: {
                 'Content-Length': uploadChunk.byteLength.toString(),
@@ -369,7 +374,7 @@ export class GeminiVideoAiService {
       if (done) {
         if (bufferOffset > 0) {
           const lastChunk = buffer.subarray(0, bufferOffset);
-          const chunkRes = await fetchFn(sessionUri, {
+          const chunkRes = await safeFetch(sessionUri, {
             method: 'POST',
             headers: {
               'Content-Length': lastChunk.byteLength.toString(),
@@ -385,7 +390,7 @@ export class GeminiVideoAiService {
           }
           createdFileResult = await chunkRes.json();
         } else if (!createdFileResult) {
-          const finalizeRes = await fetchFn(sessionUri, {
+          const finalizeRes = await safeFetch(sessionUri, {
             method: 'POST',
             headers: {
               'Content-Length': '0',
@@ -408,7 +413,7 @@ export class GeminiVideoAiService {
     }
 
     const created = createdFileResult.file;
-    await this.waitForGeminiFileActive(created.name, geminiApiKey, fetchFn, created.state);
+    await this.waitForGeminiFileActive(created.name, geminiApiKey, safeFetch, created.state);
 
     return {
       fileUri: created.uri || `https://generativelanguage.googleapis.com/v1beta/${created.name}`,
@@ -423,12 +428,13 @@ export class GeminiVideoAiService {
   static async deleteGeminiFile(
     fileName: string,
     geminiApiKey: string,
-    fetchFn: typeof fetch = fetch
+    fetchFn?: typeof fetch
   ): Promise<boolean> {
     try {
+      const safeFetch = resolveSafeFetch(fetchFn);
       const cleanName = fileName.startsWith('files/') ? fileName : `files/${fileName}`;
       const deleteUrl = `https://generativelanguage.googleapis.com/v1beta/${cleanName}?key=${geminiApiKey}`;
-      const res = await fetchFn(deleteUrl, { method: 'DELETE' });
+      const res = await safeFetch(deleteUrl, { method: 'DELETE' });
       return res.status === 200 || res.status === 204;
     } catch {
       return false;
@@ -518,6 +524,7 @@ export class GeminiVideoAiService {
       },
     };
 
+    const safeFetch = resolveSafeFetch(params.fetchFn);
     let aiRes: Response | null = null;
     let resolvedModel = params.preferredModel;
     let lastErrText = '';
@@ -531,7 +538,7 @@ export class GeminiVideoAiService {
         attempts++;
         try {
           const generateUrl = `https://generativelanguage.googleapis.com/v1beta/models/${targetModel}:generateContent?key=${params.geminiApiKey}`;
-          const res = await params.fetchFn(generateUrl, {
+          const res = await safeFetch(generateUrl, {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify(payload),
@@ -607,9 +614,10 @@ export class GeminiVideoAiService {
       maxOriginalityAttempts = 3,
       enforceOriginality = true,
       persistToDriveQueueCache = true,
-      fetchFn = fetch,
+      fetchFn,
       skipProviderDeletion = false,
     } = options;
+    const safeFetch = resolveSafeFetch(fetchFn);
 
     if (!driveFileId || !driveAccessToken || !geminiApiKey) {
       throw new Error('GeminiVideoAiService.analyzeDriveVideo requires driveFileId, driveAccessToken, and geminiApiKey');
@@ -658,7 +666,7 @@ export class GeminiVideoAiService {
     }
 
     // 2. Fetch Drive file metadata to get byte size
-    const meta = await GoogleDriveService.getFileMetadata(driveFileId, driveAccessToken, fetchFn);
+    const meta = await GoogleDriveService.getFileMetadata(driveFileId, driveAccessToken, safeFetch);
     if (!meta || meta.sizeBytes <= 0) {
       throw new Error(`Invalid or empty file in Google Drive: ${driveFileId}`);
     }
@@ -674,7 +682,7 @@ export class GeminiVideoAiService {
         driveFileName,
         meta.sizeBytes,
         geminiApiKey,
-        fetchFn
+        safeFetch
       );
 
       // 4. Generate and validate originality (auto-regenerate up to maxOriginalityAttempts)
@@ -699,7 +707,7 @@ export class GeminiVideoAiService {
           temperature: attempt === 1 ? 0.35 : Math.min(0.85, 0.35 + attempt * 0.2),
           maxTitleLength,
           skipModels,
-          fetchFn,
+          fetchFn: safeFetch,
         });
         stickyPreferredModel = candidate.ai_model || stickyPreferredModel;
 
@@ -764,7 +772,7 @@ export class GeminiVideoAiService {
       );
     } finally {
       if (uploadedFile && !skipProviderDeletion) {
-        await this.deleteGeminiFile(uploadedFile.fileName, geminiApiKey, fetchFn);
+        await this.deleteGeminiFile(uploadedFile.fileName, geminiApiKey, safeFetch);
       }
     }
   }

@@ -56,13 +56,13 @@ async function runIsolationAudit() {
   console.log('▶ [Check 3] Inspecting Cron Triggers...');
   assert.deepStrictEqual(
     config.triggers.crons,
-    ['30 6,13 * * *', '*/30 * * * *'],
-    'Production crons verified'
+    ['*/30 * * * *'],
+    'Production crons verified (single non-overlapping */30 trigger)'
   );
   assert.deepStrictEqual(
     config.env.staging.triggers.crons,
-    ['30 6,13 * * *', '*/30 * * * *'],
-    'Staging crons verified'
+    ['*/30 * * * *'],
+    'Staging crons verified (single non-overlapping */30 trigger)'
   );
   console.log('  ✓ Check 3 Passed: Cron definitions verified.');
 

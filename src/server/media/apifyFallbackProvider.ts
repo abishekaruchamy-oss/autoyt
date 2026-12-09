@@ -15,7 +15,7 @@ import type { IMediaProvider, MediaResolutionResult, MediaResolutionStatus } fro
 import { ApifyDatasetItem, ApifyService } from '../services/apifyService';
 import { Repository } from '../db/repository';
 import { decryptToken, encryptToken } from '@/lib/crypto';
-import { sanitizeErrorMessage } from '@/lib/security';
+import { resolveSafeFetch, sanitizeErrorMessage } from '@/lib/security';
 import { calculateExponentialBackoff } from './rateLimiter';
 import {
   extractSignedUrlExpiryIso,
@@ -278,8 +278,9 @@ export class ApifyReelFallbackProvider implements IMediaProvider {
    * environments inherit full atomic $5.00/mo budget reservations and UI telemetry.
    */
   static async ensureApifyAccountFromEnvSecret(
-    fetchFn: typeof fetch = fetch
+    fetchFn?: typeof fetch
   ): Promise<ApifyAccount | null> {
+    const safeFetch = resolveSafeFetch(fetchFn);
     const envToken = process.env.APIFY_API_TOKEN?.trim();
     if (!envToken) return null;
 
@@ -295,7 +296,7 @@ export class ApifyReelFallbackProvider implements IMediaProvider {
 
     const syncWork = (async (): Promise<ApifyAccount | null> => {
       try {
-        const validation = await ApifyService.validateToken(envToken, fetchFn);
+        const validation = await ApifyService.validateToken(envToken, safeFetch);
         if (!validation.valid || !validation.user) {
           return null;
         }
@@ -359,15 +360,16 @@ export class ApifyReelFallbackProvider implements IMediaProvider {
    * Never exposes or logs raw tokens.
    */
   static async resolveCredential(
-    fetchFn: typeof fetch = fetch
+    fetchFn?: typeof fetch
   ): Promise<ResolvedApifyCredential | null> {
+    const safeFetch = resolveSafeFetch(fetchFn);
     try {
       let accounts = await Repository.listApifyAccounts();
       let activeAccounts = accounts.filter(
         (a: ApifyAccount) => a.is_active && a.connection_status !== 'DISCONNECTED' && Boolean(a.encrypted_api_token)
       );
       if (activeAccounts.length === 0 && process.env.APIFY_API_TOKEN?.trim()) {
-        await this.ensureApifyAccountFromEnvSecret(fetchFn);
+        await this.ensureApifyAccountFromEnvSecret(safeFetch);
         accounts = await Repository.listApifyAccounts();
         activeAccounts = accounts.filter(
           (a: ApifyAccount) => a.is_active && a.connection_status !== 'DISCONNECTED' && Boolean(a.encrypted_api_token)
@@ -470,7 +472,7 @@ export class ApifyReelFallbackProvider implements IMediaProvider {
     }
   ): Promise<MediaResolutionResult> {
     const canonicalUrl = `https://www.instagram.com/reel/${shortcode}/`;
-    const fetchFn = options?.fetchFn || fetch;
+    const fetchFn = resolveSafeFetch(options?.fetchFn);
 
     // 1. Resolve configured Apify credentials (needed both for cached dataset inspection & fallback runs)
     const cred = await ApifyReelFallbackProvider.resolveCredential(fetchFn);

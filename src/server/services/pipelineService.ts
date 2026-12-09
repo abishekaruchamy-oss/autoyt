@@ -70,6 +70,7 @@ export interface PipelineSyncOptions {
   force?: boolean;
   sandbox?: boolean;
   nowMs?: number;
+  skipAutomationLock?: boolean;
 }
 
 export interface PipelineSyncResult {
@@ -729,8 +730,9 @@ export class PipelineService {
       };
     }
 
-    // 2. Concurrency Lock
-    const lockAcquired = await Repository.acquireAutomationLock();
+    // 2. Concurrency Lock (skip when outer cron orchestrator already holds automation_settings.is_running)
+    const ownAutomationLock = !options?.skipAutomationLock;
+    const lockAcquired = ownAutomationLock ? await Repository.acquireAutomationLock() : true;
     if (!lockAcquired) {
       return {
         success: false,
@@ -1017,8 +1019,10 @@ export class PipelineService {
 
       return result;
     } finally {
-      // 5. Always release automation lock
-      await Repository.releaseAutomationLock();
+      // 5. Always release automation lock when acquired by runSync
+      if (ownAutomationLock) {
+        await Repository.releaseAutomationLock();
+      }
     }
   }
 

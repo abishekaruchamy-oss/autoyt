@@ -1,3 +1,4 @@
+import { resolveSafeFetch } from '@/lib/security';
 import {
   isPermittedVideoContentType,
   probeUpstreamAudioStream,
@@ -68,10 +69,11 @@ export class GoogleDriveService {
   static async getFileMetadata(
     fileId: string,
     accessToken: string,
-    fetchFn: typeof fetch = fetch
+    fetchFn?: typeof fetch
   ): Promise<DriveFileMetadata> {
+    const safeFetch = resolveSafeFetch(fetchFn);
     const fields = 'id,name,size,mimeType,md5Checksum,webViewLink,webContentLink,trashed,parents';
-    const res = await fetchFn(
+    const res = await safeFetch(
       `https://www.googleapis.com/drive/v3/files/${encodeURIComponent(fileId)}?fields=${encodeURIComponent(fields)}`,
       {
         headers: { Authorization: `Bearer ${accessToken}` },
@@ -658,7 +660,7 @@ export class GoogleDriveService {
       fetchFn?: typeof fetch;
     } = {}
   ): Promise<DriveFifoDiscoveryResult> {
-    const fetchImpl = options.fetchFn || fetch;
+    const fetchImpl = resolveSafeFetch(options.fetchFn);
     const cleanFolder = folderId.replace(/'/g, "\\'");
     const query = `'${cleanFolder}' in parents and trashed = false and (mimeType contains 'video/' or name contains '.mp4' or name contains '.mov' or name contains '.webm')`;
     const pageSize = options.pageSize && options.pageSize > 0 ? options.pageSize : 100;

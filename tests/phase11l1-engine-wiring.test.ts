@@ -19,6 +19,7 @@ import { AutomaticPipelineService } from '../src/server/services/automaticPipeli
 import { NewReelMonitorService } from '../src/server/services/newReelMonitorService';
 import { PipelineService } from '../src/server/services/pipelineService';
 import { ScheduledCronService } from '../src/server/services/scheduledCronService';
+import { GeminiVideoAiService } from '../src/server/services/geminiVideoAiService';
 import * as apifyWebhookRoute from '../src/app/api/webhooks/apify/route';
 import { encryptToken } from '../src/lib/crypto';
 import { signApifyWebhookToken } from '../src/lib/auth';
@@ -1460,7 +1461,351 @@ async function runTests() {
     }
   }
 
-  console.log(`\n🎉 ALL PHASE 11L.1A + 11L.3B + 11L.6A CHECKS PASSED (${passed} assertions).`);
+  // ---------------------------------------------------------------------------
+  // TEST 10: Phase 11L.7A — globalThis.fetch binding, FAILED_RETRYING Drive reuse,
+  //          atomic D1 lock + 1-job-per-tick cap, queue backlog cap, single cron
+  // ---------------------------------------------------------------------------
+  console.log(
+    '\n[Test 10] Phase 11L.7A strict globalThis.fetch, FAILED_RETRYING Drive reuse, atomic lock & 1-job cap...'
+  );
+  {
+    makeFreshDb();
+    await seedGoogleCredsAndSettings({ automationEnabled: true, scheduleEnabled: true, dailyTarget: 2 });
+    const { source, apifyAccount } = await seedApifyAndSource({ maxBatchSize: 50 });
+    await Repository.upsertSourceAuthorization({
+      sourceHandleOrUrl: 'zackdfilms',
+      authorizationScope: 'EXPLICIT_SOURCE_HANDLE',
+      authorizationMethod: 'OPERATOR_ATTESTED_CATALOG_SCOPE',
+      operatorIdentity: 'operator-admin',
+      auditEvidence: 'Operator-confirmed explicit creator authorization for @zackdfilms.',
+      expiresAt: '2027-03-08T23:59:59.000Z',
+    });
+
+    // Seed two active non-terminal upload_jobs:
+    //  1) FAILED_RETRYING with an existing drive_file_id (must be prioritized and skip IG/Drive upload)
+    //  2) RECEIVED without drive_file_id (must wait for a future tick because maxJobsPerTick=1)
+    await Repository.addUploadJob({
+      id: 'job_retry_drv_1',
+      reel_id: 'reel_RetryDrive01',
+      shortcode: 'RetryDrive01',
+      original_reel_url: 'https://www.instagram.com/reel/RetryDrive01/',
+      drive_file_id: 'drv_existing_retry_1',
+      drive_file_url: 'https://drive.google.com/file/d/drv_existing_retry_1/view',
+      caption: 'Original caption about deep sea currents',
+      rights_status: 'PENDING_RIGHTS_REVIEW',
+      rights_confirmed: false,
+      status: 'FAILED_RETRYING',
+      account_username: 'zackdfilms',
+      retry_count: 1,
+      error_details: '[AI_METADATA_HOLD] Illegal invocation',
+      next_retry_at: '2026-12-09T06:34:00.000Z',
+    });
+
+    await Repository.addUploadJob({
+      id: 'job_fresh_ig_2',
+      reel_id: 'reel_FreshQueue02',
+      shortcode: 'FreshQueue02',
+      original_reel_url: 'https://www.instagram.com/reel/FreshQueue02/',
+      caption: 'Fresh queue reel waiting next slot',
+      rights_status: 'RIGHTS_CONFIRMED',
+      rights_confirmed: true,
+      status: 'RECEIVED',
+      account_username: 'zackdfilms',
+      retry_count: 0,
+    });
+
+    // Also seed an eligible NEW_REEL_MONITOR master_reel; queue backlog cap (<=2 active) must keep it unbridged
+    await NewReelMonitorService.processDatasetItems(
+      [
+        {
+          shortcode: 'BacklogHeld03',
+          url: 'https://www.instagram.com/reel/BacklogHeld03/',
+          caption: 'Should not flood queue while 2 active jobs exist',
+          timestamp: '2026-12-09T06:15:00.000Z',
+          duration: 19,
+          videoUrl: 'https://instagram.fmaa12-3.fna.fbcdn.net/o1/v/t2/BacklogHeld03.mp4?oe=6B999999',
+        },
+      ],
+      { source, apifyAccountId: apifyAccount.id, runId: 'run_backlog', datasetId: 'ds_backlog' }
+    );
+
+    const origFetch = globalThis.fetch;
+    let igOrCdnFetches = 0;
+    let driveUploadStarts = 0;
+    let geminiCalls = 0;
+    let ytUploads = 0;
+
+    function strictGlobalFetch(this: unknown, url: RequestInfo | URL, init?: RequestInit): Promise<Response> {
+      if (this !== globalThis) {
+        return Promise.reject(
+          new TypeError('Illegal invocation: function called with incorrect this reference')
+        );
+      }
+      const u = String(url);
+      if (u.includes('instagram.com') || u.includes('fbcdn.net')) {
+        igOrCdnFetches++;
+        return Promise.resolve(new Response('unexpected IG/CDN fetch', { status: 500 }));
+      }
+      if (u.includes('googleapis.com/upload/drive/v3/files')) {
+        driveUploadStarts++;
+        return Promise.resolve(new Response('unexpected Drive upload', { status: 500 }));
+      }
+      if (u.includes('googleapis.com/drive/v3/files')) {
+        if (u.includes('alt=media')) {
+          if (init?.method === 'HEAD') {
+            return Promise.resolve(
+              new Response(null, {
+                status: 200,
+                headers: { 'Content-Type': 'video/mp4', 'Content-Length': String(validMp4.length) },
+              })
+            );
+          }
+          return Promise.resolve(
+            new Response(validMp4, {
+              status: 200,
+              headers: { 'Content-Type': 'video/mp4', 'Content-Length': String(validMp4.length) },
+            })
+          );
+        }
+        return Promise.resolve(
+          new Response(
+            JSON.stringify({
+              id: 'drv_existing_retry_1',
+              name: 'RetryDrive01.mp4',
+              mimeType: 'video/mp4',
+              size: String(validMp4.length),
+              trashed: false,
+            }),
+            { status: 200 }
+          )
+        );
+      }
+      if (u.includes('generativelanguage.googleapis.com/upload/v1beta/files')) {
+        return Promise.resolve(
+          new Response(null, { status: 200, headers: { 'X-Goog-Upload-URL': 'https://upload.gemini.test/strict' } })
+        );
+      }
+      if (u.startsWith('https://upload.gemini.test/')) {
+        return Promise.resolve(
+          new Response(
+            JSON.stringify({
+              file: {
+                name: 'files/mock_strict',
+                uri: 'https://generativelanguage.googleapis.com/v1beta/files/mock_strict',
+                mimeType: 'video/mp4',
+                state: 'ACTIVE',
+              },
+            }),
+            { status: 200 }
+          )
+        );
+      }
+      if (u.includes('generativelanguage.googleapis.com/v1beta/files/mock_strict')) {
+        return Promise.resolve(
+          new Response(
+            JSON.stringify({
+              name: 'files/mock_strict',
+              uri: 'https://generativelanguage.googleapis.com/v1beta/files/mock_strict',
+              mimeType: 'video/mp4',
+              state: 'ACTIVE',
+            }),
+            { status: 200 }
+          )
+        );
+      }
+      if (u.includes('generativelanguage.googleapis.com')) {
+        geminiCalls++;
+        return Promise.resolve(
+          new Response(
+            JSON.stringify({
+              candidates: [
+                {
+                  content: {
+                    parts: [
+                      {
+                        text: JSON.stringify({
+                          title: 'Deep Ocean Currents Explained #shorts',
+                          caption: 'Thermohaline flow science',
+                          description:
+                            'Original scientific breakdown of deep ocean density currents and global heat transport. #shorts #science',
+                          hashtags: ['#shorts', '#science', '#ocean'],
+                          keywords: ['ocean', 'currents', 'physics', 'shorts', 'science'],
+                          category: 'Science & Technology',
+                          categoryId: '28',
+                        }),
+                      },
+                    ],
+                  },
+                },
+              ],
+            }),
+            { status: 200 }
+          )
+        );
+      }
+      if (u.includes('googleapis.com/upload/youtube/v3/videos')) {
+        return Promise.resolve(
+          new Response(null, { status: 200, headers: { Location: 'https://upload.youtube.test/retry_1' } })
+        );
+      }
+      if (u.startsWith('https://upload.youtube.test/')) {
+        ytUploads++;
+        return Promise.resolve(new Response(JSON.stringify({ id: 'yt_retry_drv_1' }), { status: 200 }));
+      }
+      if (u.includes('youtube/v3/videos')) {
+        return Promise.resolve(
+          new Response(
+            JSON.stringify({
+              items: [
+                {
+                  id: 'yt_retry_drv_1',
+                  status: { uploadStatus: 'processed', privacyStatus: 'public' },
+                  processingDetails: { processingStatus: 'succeeded' },
+                  contentDetails: { duration: 'PT18S' },
+                },
+              ],
+            }),
+            { status: 200 }
+          )
+        );
+      }
+      if (u.includes('googleapis.com/drive/v3/about') || u.includes('googleapis.com/youtube/v3/channels')) {
+        return Promise.resolve(
+          new Response(JSON.stringify({ items: [{ id: 'UC_TEST_11L1' }], storageQuota: {} }), { status: 200 })
+        );
+      }
+      if (u.includes('api.apify.com/v2/acts/') && u.includes('/runs')) {
+        return Promise.resolve(
+          new Response(
+            JSON.stringify({
+              data: { id: 'run_lock_test', actId: 'apify/instagram-scraper', status: 'RUNNING', defaultDatasetId: 'ds_lock' },
+            }),
+            { status: 200 }
+          )
+        );
+      }
+      return Promise.resolve(new Response('{}', { status: 200 }));
+    }
+
+    globalThis.fetch = strictGlobalFetch as unknown as typeof fetch;
+    try {
+      // 1) Direct Gemini multimodal call under strict `this === globalThis` enforcement (both default fetch & passed fetch)
+      const directMetaDefault = await GeminiVideoAiService.analyzeDriveVideo({
+        driveFileId: 'drv_existing_retry_1',
+        driveFileName: 'RetryDrive01.mp4',
+        driveAccessToken: 'tok_drv_strict',
+        geminiApiKey: 'key_gem_strict',
+        forceRegenerate: true,
+        persistToDriveQueueCache: false,
+      });
+      const directMetaPassed = await GeminiVideoAiService.analyzeDriveVideo({
+        driveFileId: 'drv_existing_retry_1',
+        driveFileName: 'RetryDrive01.mp4',
+        driveAccessToken: 'tok_drv_strict',
+        geminiApiKey: 'key_gem_strict',
+        forceRegenerate: true,
+        persistToDriveQueueCache: false,
+        fetchFn: globalThis.fetch,
+      });
+      check(
+        directMetaDefault.title.includes('Deep Ocean Currents') &&
+          directMetaPassed.title.includes('Deep Ocean Currents') &&
+          geminiCalls === 2,
+        'GeminiVideoAiService never throws Illegal invocation under strict this === globalThis enforcement'
+      );
+
+      // Mark source recently polled so concurrent executeScheduledEvent focuses on locking & publish budget
+      await Repository.updateInstagramSource(source.id, {
+        last_monitored_at: '2026-12-09T06:15:00.000Z',
+        last_successful_at: '2026-12-09T06:15:00.000Z',
+      });
+
+      // 2) Concurrent overlapping cron invocations: atomic D1 lock must let 1 proceed & 1 return LOCKED
+      const [resA, resB] = await Promise.all([
+        ScheduledCronService.executeScheduledEvent(
+          { cron: '*/30 * * * *', type: 'scheduled', scheduledTime: Date.parse('2026-12-09T06:35:00.000Z') },
+          {
+            ENVIRONMENT: 'production',
+            ENABLE_APIFY_MONITOR_CRON: 'true',
+            NEXT_PUBLIC_APP_URL: 'https://autoshorts.abishekabishek6660.workers.dev',
+          }
+        ),
+        ScheduledCronService.executeScheduledEvent(
+          { cron: '30 6,13 * * *', type: 'scheduled', scheduledTime: Date.parse('2026-12-09T06:35:00.000Z') },
+          {
+            ENVIRONMENT: 'production',
+            ENABLE_APIFY_MONITOR_CRON: 'true',
+            NEXT_PUBLIC_APP_URL: 'https://autoshorts.abishekabishek6660.workers.dev',
+          }
+        ),
+      ]);
+
+      const results = [resA, resB];
+      const winner = results.find((r) => r.executed === true);
+      const locked = results.find((r) => r.executed === false && r.gateCode === 'LOCKED');
+
+      const retryJobAfter = await Repository.getUploadJobByShortcode('RetryDrive01');
+      const freshJobAfter = await Repository.getUploadJobByShortcode('FreshQueue02');
+      const backlogJobAfter = await Repository.getUploadJobByShortcode('BacklogHeld03');
+      const automationAfter = await Repository.getAutomationSettings();
+
+      const test10Pass =
+        Boolean(winner) &&
+        Boolean(locked) &&
+        winner?.autoTick?.advancedCount === 1 &&
+        winner?.bridgeSummary?.bridgedCount === 0 &&
+        igOrCdnFetches === 0 &&
+        driveUploadStarts === 0 &&
+        ytUploads === 1 &&
+        retryJobAfter?.status === 'COMPLETED' &&
+        retryJobAfter?.youtube_video_id === 'yt_retry_drv_1' &&
+        freshJobAfter?.status === 'RECEIVED' &&
+        !backlogJobAfter &&
+        !automationAfter.is_running;
+      if (!test10Pass) {
+        console.error('TEST 10 DIAGNOSTIC:', {
+          winnerExecuted: winner?.executed,
+          winnerMode: winner?.mode,
+          winnerGate: winner?.gateCode,
+          winnerAutoTick: winner?.autoTick,
+          winnerBridge: winner?.bridgeSummary,
+          lockedFound: Boolean(locked),
+          lockedGate: locked?.gateCode,
+          igOrCdnFetches,
+          driveUploadStarts,
+          ytUploads,
+          retryStatus: retryJobAfter?.status,
+          retryError: retryJobAfter?.error_details,
+          retryLastErr: retryJobAfter?.last_error_message,
+          freshStatus: freshJobAfter?.status,
+          backlogExists: Boolean(backlogJobAfter),
+          isRunning: automationAfter.is_running,
+        });
+      }
+      check(
+        test10Pass,
+        'Concurrent cron enforces atomic D1 LOCKED guard, processes 1 Drive-archived FAILED_RETRYING job without IG/Drive re-upload, keeps backlog <= 2, and releases lock'
+      );
+
+      // 3) Verify wrangler.jsonc Production & Staging crons have no redundant 30 6,13 * * * trigger
+      const wranglerRaw = fs.readFileSync(path.join(__dirname, '..', 'wrangler.jsonc'), 'utf8');
+      const wrangler = JSON.parse(wranglerRaw);
+      check(
+        Array.isArray(wrangler.triggers?.crons) &&
+          wrangler.triggers.crons.length === 1 &&
+          wrangler.triggers.crons[0] === '*/30 * * * *' &&
+          !wrangler.triggers.crons.includes('30 6,13 * * *') &&
+          Array.isArray(wrangler.env?.staging?.triggers?.crons) &&
+          wrangler.env.staging.triggers.crons.length === 1 &&
+          wrangler.env.staging.triggers.crons[0] === '*/30 * * * *',
+        'wrangler.jsonc Production and Staging triggers.crons contain only ["*/30 * * * *"] (no overlapping 30 6,13 * * *)'
+      );
+    } finally {
+      globalThis.fetch = origFetch;
+    }
+  }
+
+  console.log(`\n🎉 ALL PHASE 11L.1A + 11L.3B + 11L.6A + 11L.7A CHECKS PASSED (${passed} assertions).`);
 }
 
 runTests().catch((err) => {

@@ -12,7 +12,7 @@
  * 7. Zero plain-text token leakage (all tokens masked in logs and DTOs).
  */
 
-import { sanitizeErrorMessage } from '@/lib/security';
+import { resolveSafeFetch, sanitizeErrorMessage } from '@/lib/security';
 
 export interface ApifyUserIdentity {
   id: string;
@@ -106,16 +106,17 @@ export class ApifyService {
    */
   static async validateToken(
     token: string,
-    fetchFn: typeof fetch = fetch
+    fetchFn?: typeof fetch
   ): Promise<ApifyTokenValidationResult> {
     if (!token || typeof token !== 'string' || token.trim().length === 0) {
       return { valid: false, error: 'Apify API token cannot be empty.' };
     }
 
     const cleanToken = token.trim();
+    const safeFetch = resolveSafeFetch(fetchFn);
 
     try {
-      const response = await fetchFn(`${this.API_BASE}/users/me`, {
+      const response = await safeFetch(`${this.API_BASE}/users/me`, {
         method: 'GET',
         headers: {
           Authorization: `Bearer ${cleanToken}`,
@@ -177,7 +178,8 @@ export class ApifyService {
       fetchFn?: typeof fetch;
     } = {}
   ): Promise<ApifyRunResult> {
-    const { memoryMbytes = 2048, timeoutSecs = 300, webhookUrl, fetchFn = fetch } = options;
+    const { memoryMbytes = 2048, timeoutSecs = 300, webhookUrl, fetchFn } = options;
+    const safeFetch = resolveSafeFetch(fetchFn);
     const cleanToken = token.trim();
     const cleanActor = encodeURIComponent(actorId.trim());
 
@@ -198,7 +200,7 @@ export class ApifyService {
 
     const url = `${this.API_BASE}/acts/${cleanActor}/runs?${queryParams.toString()}`;
 
-    const response = await fetchFn(url, {
+    const response = await safeFetch(url, {
       method: 'POST',
       headers: {
         Authorization: `Bearer ${cleanToken}`,
@@ -234,12 +236,13 @@ export class ApifyService {
   static async getRunStatus(
     token: string,
     runId: string,
-    fetchFn: typeof fetch = fetch
+    fetchFn?: typeof fetch
   ): Promise<ApifyRunResult> {
     const cleanToken = token.trim();
     const cleanRunId = encodeURIComponent(runId.trim());
+    const safeFetch = resolveSafeFetch(fetchFn);
 
-    const response = await fetchFn(`${this.API_BASE}/actor-runs/${cleanRunId}`, {
+    const response = await safeFetch(`${this.API_BASE}/actor-runs/${cleanRunId}`, {
       method: 'GET',
       headers: {
         Authorization: `Bearer ${cleanToken}`,
@@ -281,13 +284,14 @@ export class ApifyService {
       fetchFn?: typeof fetch;
     } = {}
   ): Promise<ApifyDatasetItem[]> {
-    const { limit = 100, offset = 0, fetchFn = fetch } = options;
+    const { limit = 100, offset = 0, fetchFn } = options;
     const cleanToken = token.trim();
     const cleanDatasetId = encodeURIComponent(datasetId.trim());
+    const safeFetch = resolveSafeFetch(fetchFn);
 
     const url = `${this.API_BASE}/datasets/${cleanDatasetId}/items?clean=true&format=json&limit=${limit}&offset=${offset}`;
 
-    const response = await fetchFn(url, {
+    const response = await safeFetch(url, {
       method: 'GET',
       headers: {
         Authorization: `Bearer ${cleanToken}`,

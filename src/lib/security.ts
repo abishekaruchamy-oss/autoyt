@@ -9,6 +9,17 @@ export const NO_STORE_HEADERS: Record<string, string> = {
 };
 
 /**
+ * Ensures `fetch` is never invoked with a detached/object `this` binding
+ * (prevents Cloudflare Workers `TypeError: Illegal invocation: function called with incorrect this reference`).
+ */
+export function resolveSafeFetch(customFetch?: typeof fetch): typeof fetch {
+  if (!customFetch || customFetch === globalThis.fetch) {
+    return (input: RequestInfo | URL, init?: RequestInit) => globalThis.fetch(input, init);
+  }
+  return (input: RequestInfo | URL, init?: RequestInit) => customFetch.call(globalThis, input, init);
+}
+
+/**
  * Returns true when running in production environment/mode where test/sandbox/mock bypasses are forbidden.
  */
 export function isProductionRuntime(): boolean {

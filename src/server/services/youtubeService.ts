@@ -1,3 +1,4 @@
+import { resolveSafeFetch } from '@/lib/security';
 import { formatCaptionForYouTube } from '../monitoring/adapter';
 import {
   isPermittedVideoContentType,
@@ -582,7 +583,8 @@ export class YouTubeService {
     }, timeoutMs);
 
     try {
-      return await fetchFn(url, {
+      const safeFetch = resolveSafeFetch(fetchFn);
+      return await safeFetch(url, {
         ...init,
         signal: controller.signal,
       });
@@ -635,7 +637,7 @@ export class YouTubeService {
     fileVideoStreams: Array<{ codec?: string; widthPixels?: number; heightPixels?: number; frameRateFps?: number; bitrateBps?: string }>;
     fileAudioStreams: Array<{ codec?: string; channelCount?: number; bitrateBps?: string }>;
   }> {
-    const fetchFn = options?.fetchFn ?? fetch;
+    const fetchFn = resolveSafeFetch(options?.fetchFn);
     const totalTimeoutMs = Math.max(100, Math.min(options?.timeoutMs ?? 8000, 20000));
     const startedAt = Date.now();
     const deadlineMs = startedAt + totalTimeoutMs;

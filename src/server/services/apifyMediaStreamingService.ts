@@ -17,6 +17,7 @@ import { GoogleDriveService } from './googleDriveService';
 import { ApifyService } from './apifyService';
 import { NewReelMonitorService } from './newReelMonitorService';
 import { decryptToken } from '@/lib/crypto';
+import { resolveSafeFetch } from '@/lib/security';
 import { MasterReel, InstagramSource, ApifyAccount, DriveQueueItem } from '@/types';
 
 export interface ArchiveReelResult {
@@ -55,10 +56,11 @@ export class ApifyMediaStreamingService {
    */
   static async probeMediaUrl(
     videoUrl: string,
-    fetchFn: typeof fetch = fetch
+    fetchFn?: typeof fetch
   ): Promise<{ active: boolean; httpStatus: number; error?: string }> {
+    const safeFetch = resolveSafeFetch(fetchFn);
     try {
-      const res = await fetchFn(videoUrl, {
+      const res = await safeFetch(videoUrl, {
         method: 'GET',
         headers: { Range: 'bytes=0-1023' },
         redirect: 'error',
@@ -85,7 +87,7 @@ export class ApifyMediaStreamingService {
     shortcode: string,
     source: InstagramSource,
     account: ApifyAccount,
-    fetchFn: typeof fetch = fetch,
+    fetchFn?: typeof fetch,
     options: RecoverCdnOptions = {}
   ): Promise<{
     success: boolean;
@@ -96,6 +98,7 @@ export class ApifyMediaStreamingService {
     timedOut?: boolean;
     error?: string;
   }> {
+    const safeFetch = resolveSafeFetch(fetchFn);
     const cleanShortcode = shortcode.trim();
     const idempotencyKey =
       options.idempotencyKey?.trim() || `cdn_rec_${cleanShortcode}_${randomUUID()}`;
@@ -185,11 +188,11 @@ export class ApifyMediaStreamingService {
 
       try {
         const plainToken = decryptToken(account.encrypted_api_token);
-        const run = await ApifyService.startActorRun(plainToken, actorId, input, { fetchFn });
+        const run = await ApifyService.startActorRun(plainToken, actorId, input, { fetchFn: safeFetch });
         startedRunId = run.runId;
         datasetId = run.defaultDatasetId;
 
-        let runStatus = await ApifyService.getRunStatus(plainToken, startedRunId, fetchFn);
+        let runStatus = await ApifyService.getRunStatus(plainToken, startedRunId, safeFetch);
         let attempts = 0;
         while (
           (runStatus.status === 'RUNNING' || runStatus.status === 'READY') &&
@@ -198,7 +201,7 @@ export class ApifyMediaStreamingService {
           if (pollIntervalMs > 0) {
             await new Promise((r) => setTimeout(r, pollIntervalMs));
           }
-          runStatus = await ApifyService.getRunStatus(plainToken, startedRunId, fetchFn);
+          runStatus = await ApifyService.getRunStatus(plainToken, startedRunId, safeFetch);
           attempts++;
         }
 
@@ -247,7 +250,7 @@ export class ApifyMediaStreamingService {
         const resolvedDatasetId = runStatus.defaultDatasetId || datasetId;
         const items = await ApifyService.getDatasetItems(plainToken, resolvedDatasetId, {
           limit: 1,
-          fetchFn,
+          fetchFn: safeFetch,
         });
 
         await settleReservation(
@@ -329,7 +332,8 @@ export class ApifyMediaStreamingService {
       fetchFn?: typeof fetch;
     } = {}
   ): Promise<ArchiveReelResult> {
-    const { fetchFn = fetch, folderName = 'Instagram Reels Backup' } = options;
+    const { fetchFn, folderName = 'Instagram Reels Backup' } = options;
+    const safeFetch = resolveSafeFetch(fetchFn);
 
     // Check if already archived
     if (reel.acquisition_status === 'ARCHIVED' && reel.drive_file_id) {
@@ -348,7 +352,7 @@ export class ApifyMediaStreamingService {
     // 1. Validate / Probe existing URL
     let isReachable = false;
     if (activeVideoUrl && NewReelMonitorService.isPermittedMetaCdnUrl(activeVideoUrl)) {
-      const probe = await this.probeMediaUrl(activeVideoUrl, fetchFn);
+      const probe = await this.probeMediaUrl(activeVideoUrl, safeFetch);
       isReachable = probe.active;
     }
 
@@ -367,7 +371,7 @@ export class ApifyMediaStreamingService {
           reel.shortcode,
           source,
           apifyAccount,
-          fetchFn
+          safeFetch
         );
         if (refreshResult.success && refreshResult.freshUrl) {
           activeVideoUrl = refreshResult.freshUrl;
