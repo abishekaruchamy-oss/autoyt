@@ -366,9 +366,9 @@ export function DriveQueueOverview() {
           <div className="grid grid-cols-2 sm:grid-cols-5 gap-2.5">
             {scheduler?.slots?.map((slotItem, index) => {
               const isPaused = scheduler?.reason === 'PAUSED' || scheduler?.settings?.is_enabled === false;
-              const isCurrent = !isPaused && scheduler.currentDueSlot === slotItem.slot;
               const displayStatus =
                 isPaused && slotItem.status !== 'PUBLISHED' ? 'PAUSED' : slotItem.status;
+              const isCurrent = !isPaused && displayStatus === 'PENDING';
               let badgeColor = 'bg-zinc-900 border-zinc-800 text-zinc-500';
 
               if (displayStatus === 'PUBLISHED') {

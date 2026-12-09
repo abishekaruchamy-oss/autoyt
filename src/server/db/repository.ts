@@ -405,55 +405,163 @@ export class Repository {
     return new Date(nowMs + Math.round(baseMs * jitterMultiplier)).toISOString();
   }
 
+  private static pickLatestIsoTimestamp(
+    ...candidates: Array<string | null | undefined>
+  ): string | null {
+    let bestIso: string | null = null;
+    let bestMs = -Infinity;
+    for (const raw of candidates) {
+      if (!raw || typeof raw !== 'string') continue;
+      const ms = Date.parse(raw);
+      if (Number.isFinite(ms) && ms > bestMs) {
+        bestMs = ms;
+        bestIso = raw;
+      }
+    }
+    return bestIso;
+  }
+
+  private static reconcileProfileWithSources(
+    profile: MonitoredProfile,
+    sources: InstagramSource[]
+  ): MonitoredProfile {
+    const cleanUser = profile.username.toLowerCase();
+    const linkedSource =
+      sources.find((s) => profile.linked_instagram_source_id && s.id === profile.linked_instagram_source_id) ||
+      sources.find((s) => s.monitored_profile_id && s.monitored_profile_id === profile.id) ||
+      sources.find((s) => s.username.toLowerCase() === cleanUser);
+
+    if (!linkedSource) {
+      return profile;
+    }
+
+    const lastAttempted = this.pickLatestIsoTimestamp(
+      profile.last_attempted_check_at,
+      profile.last_checked_at,
+      linkedSource.last_attempted_at,
+      linkedSource.last_monitored_at
+    );
+    const lastSuccessful = this.pickLatestIsoTimestamp(
+      profile.last_successful_check_at,
+      linkedSource.last_successful_at
+    );
+    const lastChecked =
+      this.pickLatestIsoTimestamp(
+        profile.last_checked_at,
+        linkedSource.last_monitored_at,
+        linkedSource.last_successful_at,
+        linkedSource.last_attempted_at
+      ) ?? profile.last_checked_at;
+    const reelsCount = Math.max(
+      profile.reels_detected_count || 0,
+      linkedSource.total_reels_discovered || 0
+    );
+
+    const linkedPatch: MonitoredProfile = {
+      ...profile,
+      linked_instagram_source_id: profile.linked_instagram_source_id || linkedSource.id,
+      current_provider: profile.current_provider || 'APIFY_MONITOR',
+      account_privacy:
+        linkedSource.account_privacy && linkedSource.account_privacy !== 'UNKNOWN'
+          ? linkedSource.account_privacy
+          : profile.account_privacy,
+      privacy_source: linkedSource.privacy_source ?? profile.privacy_source,
+      last_attempted_check_at: lastAttempted,
+      last_successful_check_at: lastSuccessful,
+      last_checked_at: lastChecked,
+      reels_detected_count: reelsCount,
+    };
+
+    if (profile.status !== 'PAUSED' && linkedSource.is_monitoring_enabled) {
+      const hasRepeatedFailure =
+        (linkedSource.consecutive_failures || 0) >= 5 && Boolean(linkedSource.last_error);
+      return {
+        ...linkedPatch,
+        status: hasRepeatedFailure ? 'ERROR' : 'ACTIVE',
+        current_provider: 'APIFY_MONITOR',
+        provider_access_status: hasRepeatedFailure ? 'TRANSIENT_ERROR' : 'APIFY_FALLBACK_ACTIVE',
+        last_provider_error: linkedSource.last_error || null,
+        status_reason: linkedSource.last_error
+          ? `Apify monitoring alert: ${linkedSource.last_error}`
+          : `Actively monitored via linked Apify source (@${linkedSource.username}).`,
+        consecutive_failures: linkedSource.consecutive_failures || 0,
+        next_retry_at: linkedSource.next_retry_at ?? null,
+      };
+    }
+
+    return {
+      ...linkedPatch,
+      provider_access_status:
+        linkedPatch.provider_access_status === 'LOGIN_GATED'
+          ? 'APIFY_FALLBACK_ACTIVE'
+          : linkedPatch.provider_access_status,
+    };
+  }
+
   static async getMonitoredProfiles(): Promise<MonitoredProfile[]> {
     const d1 = getD1Database();
+    const sources = await this.listInstagramSources().catch(() => [] as InstagramSource[]);
     if (d1) {
       const res = await d1
         .prepare(
           'SELECT * FROM monitored_profiles ORDER BY is_active_source DESC, created_at DESC'
         )
         .all<any>();
-      return res.results.map((r) => this.mapRowToMonitoredProfile(r));
+      return res.results.map((r) =>
+        this.reconcileProfileWithSources(this.mapRowToMonitoredProfile(r), sources)
+      );
     }
 
-    return [...store.profiles].sort((a, b) => {
-      if (a.is_active_source && !b.is_active_source) return -1;
-      if (!a.is_active_source && b.is_active_source) return 1;
-      return new Date(b.created_at).getTime() - new Date(a.created_at).getTime();
-    });
+    return [...store.profiles]
+      .sort((a, b) => {
+        if (a.is_active_source && !b.is_active_source) return -1;
+        if (!a.is_active_source && b.is_active_source) return 1;
+        return new Date(b.created_at).getTime() - new Date(a.created_at).getTime();
+      })
+      .map((p) => this.reconcileProfileWithSources({ ...p }, sources));
   }
 
-  static async getMonitoredProfileById(id: string): Promise<MonitoredProfile | null> {
+  private static async getRawMonitoredProfileById(id: string): Promise<MonitoredProfile | null> {
     const d1 = getD1Database();
     if (d1) {
       const r = await d1
         .prepare('SELECT * FROM monitored_profiles WHERE id = ?')
         .bind(id)
         .first<any>();
-      if (!r) return null;
-      return this.mapRowToMonitoredProfile(r);
+      return r ? this.mapRowToMonitoredProfile(r) : null;
     }
 
     return store.profiles.find((p) => p.id === id) || null;
   }
 
+  static async getMonitoredProfileById(id: string): Promise<MonitoredProfile | null> {
+    const [rawProfile, sources] = await Promise.all([
+      this.getRawMonitoredProfileById(id),
+      this.listInstagramSources().catch(() => [] as InstagramSource[]),
+    ]);
+    if (!rawProfile) return null;
+    return this.reconcileProfileWithSources({ ...rawProfile }, sources);
+  }
+
   static async getActiveMonitoredProfile(): Promise<MonitoredProfile | null> {
     const d1 = getD1Database();
+    const sources = await this.listInstagramSources().catch(() => [] as InstagramSource[]);
     if (d1) {
       const r = await d1
         .prepare('SELECT * FROM monitored_profiles WHERE is_active_source = 1 LIMIT 1')
         .first<any>();
       if (r) {
-        return this.mapRowToMonitoredProfile(r, true);
+        return this.reconcileProfileWithSources(this.mapRowToMonitoredProfile(r, true), sources);
       }
       const first = await d1
         .prepare('SELECT * FROM monitored_profiles ORDER BY created_at ASC LIMIT 1')
         .first<any>();
       if (!first) return null;
-      return this.mapRowToMonitoredProfile(first);
+      return this.reconcileProfileWithSources(this.mapRowToMonitoredProfile(first), sources);
     }
 
-    return store.profiles.find((p) => p.is_active_source) || store.profiles[0] || null;
+    const active = store.profiles.find((p) => p.is_active_source) || store.profiles[0] || null;
+    return active ? this.reconcileProfileWithSources({ ...active }, sources) : null;
   }
 
   static async setActiveMonitoredProfile(profileId: string): Promise<MonitoredProfile | null> {
@@ -852,7 +960,7 @@ export class Repository {
     id: string,
     updates: Partial<MonitoredProfile>
   ): Promise<MonitoredProfile | null> {
-    const profile = await this.getMonitoredProfileById(id);
+    const profile = await this.getRawMonitoredProfileById(id);
     if (!profile) return null;
 
     const now = new Date().toISOString();
@@ -1197,12 +1305,18 @@ export class Repository {
           ? Number(row.polling_interval_minutes)
           : 30;
 
+      const sources = await this.listInstagramSources().catch(() => [] as InstagramSource[]);
+      const latestSourcePoll = this.pickLatestIsoTimestamp(
+        row.last_successful_check,
+        ...sources.flatMap((s) => [s.last_monitored_at, s.last_successful_at, s.last_attempted_at])
+      );
+
       return {
         id: row.id,
         is_enabled: isPassive ? false : Boolean(row.is_enabled),
         active_account_id: row.active_profile_id || null,
         polling_interval_minutes: isPassive ? 0 : rawInterval,
-        last_successful_check: row.last_successful_check,
+        last_successful_check: latestSourcePoll,
         is_running: isPassive ? false : Boolean(row.is_running),
         lock_acquired_at: row.lock_acquired_at,
         max_uploads_per_day: Number(row.max_uploads_per_day || 2),
@@ -1222,12 +1336,22 @@ export class Repository {
       process.env.ENVIRONMENT === 'staging' ||
       process.env.POLLING_INTERVAL_MINUTES === '0';
 
+    const latestSourcePoll = this.pickLatestIsoTimestamp(
+      store.automation.last_successful_check,
+      ...store.instagramSources.flatMap((s) => [
+        s.last_monitored_at,
+        s.last_successful_at,
+        s.last_attempted_at,
+      ])
+    );
+
     if (isPassive) {
       return {
         ...store.automation,
         is_enabled: false,
         is_running: false,
         polling_interval_minutes: 0,
+        last_successful_check: latestSourcePoll,
         manual_publish_enabled: Boolean(store.automation.manual_publish_enabled),
         manual_publish_updated_at: store.automation.manual_publish_updated_at ?? null,
       };
@@ -1235,6 +1359,7 @@ export class Repository {
 
     return {
       ...store.automation,
+      last_successful_check: latestSourcePoll,
       manual_publish_enabled: Boolean(store.automation.manual_publish_enabled),
       manual_publish_updated_at: store.automation.manual_publish_updated_at ?? null,
     };
@@ -3882,6 +4007,14 @@ export class Repository {
     const activeLegacyAccount = activeProfile
       ? await this.getAccountById(activeProfile.id)
       : null;
+    if (activeLegacyAccount) {
+      activeLegacyAccount.last_synced_at = this.pickLatestIsoTimestamp(
+        activeLegacyAccount.last_synced_at,
+        automation.last_successful_check,
+        activeProfile?.last_successful_check_at,
+        activeProfile?.last_attempted_check_at
+      );
+    }
 
     const activeProfilesCount = profiles.filter((p) => p.status === 'ACTIVE').length;
     const driveConnected = readiness.google_drive_connected;

@@ -1301,6 +1301,8 @@ export interface UnifiedIngestionOverview {
     unconfirmedJobsCount: number;
     pendingReviewCount?: number;
     rejectedRightsCount?: number;
+    legacyUnconfirmedJobsCount?: number;
+    waitingAuthorizationJobsCount?: number;
   };
   apifyBudget: {
     hardMonthlyCeilingUsd: number;

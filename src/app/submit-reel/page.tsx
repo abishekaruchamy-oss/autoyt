@@ -29,7 +29,7 @@ import {
   PublishingVisibility,
   MediaAcquisitionProviderChoice,
 } from '@/types';
-import { getJobStatusBadge, formatRelativeTime, formatHumanReadableJobError } from '@/lib/utils';
+import { formatApifyUsd, getJobStatusBadge, formatRelativeTime, formatHumanReadableJobError } from '@/lib/utils';
 import { extractReelShortcode } from '@/lib/instagramUrl';
 import { fetchJsonWithTimeout } from '@/lib/apiClient';
 import { authFetch } from '@/lib/clientAuthFetch';
@@ -638,7 +638,7 @@ export default function SubmitReelPage() {
                   </span>
                   {apifyRemainingUsd !== null && (
                     <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-purple-500/10 text-purple-300 border border-purple-500/20 font-medium">
-                      Apify Remaining: ${apifyRemainingUsd.toFixed(2)} / ${apifyCeilingUsd.toFixed(2)}
+                      Apify Remaining: {formatApifyUsd(apifyRemainingUsd)} / ${apifyCeilingUsd.toFixed(2)}
                     </span>
                   )}
                 </div>

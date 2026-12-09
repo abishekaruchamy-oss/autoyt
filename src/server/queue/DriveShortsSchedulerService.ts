@@ -369,6 +369,53 @@ export class DriveShortsSchedulerService {
   }
 
   /**
+   * Computes chronological daily slot statuses ('PUBLISHED' | 'PENDING' | 'WAITING' | 'OVERDUE')
+   * in the schedule timezone so an earlier missed slot is never marked PENDING while a later
+   * slot on the same day is marked OVERDUE.
+   */
+  static computeDailySlotStatuses(
+    slots: string[],
+    publishedToday: number,
+    timeInMinutes: number,
+    graceWindowMinutes: number = 120
+  ): {
+    slot: PublishingSlot;
+    status: 'PUBLISHED' | 'PENDING' | 'WAITING' | 'OVERDUE';
+  }[] {
+    let lastPastIndex = -1;
+    const slotMinutesList = slots.map((slot, idx) => {
+      const mins = this.slotToMinutes(slot);
+      if (mins <= timeInMinutes) {
+        lastPastIndex = idx;
+      }
+      return mins;
+    });
+
+    return slots.map((slot, index) => {
+      const slotMin = slotMinutesList[index];
+      const isPast = slotMin <= timeInMinutes;
+
+      let status: 'PUBLISHED' | 'PENDING' | 'WAITING' | 'OVERDUE';
+      if (index < publishedToday) {
+        status = 'PUBLISHED';
+      } else if (!isPast) {
+        status = 'WAITING';
+      } else if (index < lastPastIndex) {
+        // An earlier slot has been superseded by a later reached slot on the same day.
+        status = 'OVERDUE';
+      } else {
+        // Latest reached slot today: PENDING during its active window (or until the next slot arrives),
+        // and OVERDUE once late into the day past the final slot's grace window.
+        const isLastSlot = index === slots.length - 1;
+        const overdueFinalSlot = isLastSlot && timeInMinutes - slotMin > graceWindowMinutes;
+        status = overdueFinalSlot ? 'OVERDUE' : 'PENDING';
+      }
+
+      return { slot, status };
+    });
+  }
+
+  /**
    * Retrieves full scheduling status including unified cross-pipeline quota and next scheduled slot.
    */
   static async getSchedulerStatus(nowMs: number = Date.now()): Promise<{
@@ -392,21 +439,11 @@ export class DriveShortsSchedulerService {
     const publishedToday = gate.publishedToday;
     const evalRes = this.evaluateSlotDue(nowMs, publishedToday, settings);
 
-    const slotDetails = (settings.slots as string[]).map((slot: string, index: number) => {
-      const slotMin = this.slotToMinutes(slot);
-      const isPast = slotMin <= ctx.timeInMinutes;
-
-      let status: 'PUBLISHED' | 'PENDING' | 'WAITING' | 'OVERDUE';
-      if (index < publishedToday) {
-        status = 'PUBLISHED';
-      } else if (isPast) {
-        status = index === publishedToday ? 'PENDING' : 'OVERDUE';
-      } else {
-        status = 'WAITING';
-      }
-
-      return { slot, status };
-    });
+    const slotDetails = this.computeDailySlotStatuses(
+      settings.slots as string[],
+      publishedToday,
+      ctx.timeInMinutes
+    );
 
     return {
       istDate: ctx.istDate,

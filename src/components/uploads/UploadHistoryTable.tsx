@@ -397,17 +397,17 @@ export function UploadHistoryTable({
       </div>
 
       {/* Desktop Table View */}
-      <div className="hidden lg:block bg-zinc-900/60 border border-zinc-800 rounded-2xl overflow-hidden">
-        <div className="overflow-x-auto">
+      <div className="hidden lg:block bg-zinc-900/60 border border-zinc-800 rounded-2xl">
+        <div className="overflow-x-auto rounded-2xl">
           <table className="w-full text-left text-xs text-zinc-300">
             <thead className="bg-zinc-950/80 text-[11px] uppercase tracking-wider text-zinc-400 border-b border-zinc-800">
               <tr>
-                <th className="py-3.5 px-4 font-semibold">Reel Video</th>
-                <th className="py-3.5 px-4 font-semibold">Source Account</th>
-                <th className="py-3.5 px-4 font-semibold">Pipeline Status</th>
-                <th className="py-3.5 px-4 font-semibold">Google Drive File</th>
-                <th className="py-3.5 px-4 font-semibold">YouTube Shorts Link</th>
-                <th className="py-3.5 px-4 font-semibold text-right">Actions</th>
+                <th className="py-3 px-3 font-semibold">Reel Video</th>
+                <th className="py-3 px-3 font-semibold whitespace-nowrap">Account</th>
+                <th className="py-3 px-3 font-semibold whitespace-nowrap">Pipeline Status</th>
+                <th className="py-3 px-3 font-semibold whitespace-nowrap">Drive File</th>
+                <th className="py-3 px-3 font-semibold whitespace-nowrap">YouTube Short</th>
+                <th className="py-3 px-3 font-semibold text-right whitespace-nowrap w-[1%]">Actions</th>
               </tr>
             </thead>
             <tbody className="divide-y divide-zinc-800/80">
@@ -427,8 +427,8 @@ export function UploadHistoryTable({
                   return (
                     <tr key={job.id} className="hover:bg-zinc-800/30 transition-colors">
                       {/* Reel Thumbnail & Caption */}
-                      <td className="py-4 px-4">
-                        <div className="flex items-center gap-3 max-w-sm">
+                      <td className="py-3.5 px-3">
+                        <div className="flex items-center gap-2.5 max-w-[250px] xl:max-w-sm">
                           <div className="relative w-12 h-16 rounded-lg overflow-hidden bg-zinc-950 shrink-0 border border-zinc-800">
                             <ThumbnailImage
                               src={job.thumbnail_url}
@@ -481,7 +481,7 @@ export function UploadHistoryTable({
                       </td>
 
                       {/* Source Account */}
-                      <td className="py-4 px-4 whitespace-nowrap">
+                      <td className="py-3.5 px-3 whitespace-nowrap">
                         <span className="font-semibold text-zinc-200">
                           @{job.account_username}
                         </span>
@@ -491,7 +491,7 @@ export function UploadHistoryTable({
                       </td>
 
                       {/* Pipeline Status */}
-                      <td className="py-4 px-4 whitespace-nowrap">
+                      <td className="py-3.5 px-3 whitespace-nowrap">
                         <span
                           className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-[11px] font-semibold border ${badge.bg} ${badge.text} ${badge.border}`}
                         >
@@ -510,7 +510,7 @@ export function UploadHistoryTable({
                           const readable = formatHumanReadableJobError(job.error_details);
                           return (
                             <p
-                              className={`text-[10px] mt-1 max-w-[200px] truncate ${
+                              className={`text-[10px] mt-1 max-w-[155px] xl:max-w-[200px] truncate ${
                                 job.status === 'MEDIA_AVAILABLE'
                                   ? 'text-amber-300/90'
                                   : 'text-rose-400/90'
@@ -524,17 +524,17 @@ export function UploadHistoryTable({
                       </td>
 
                       {/* Google Drive Link */}
-                      <td className="py-4 px-4 whitespace-nowrap">
+                      <td className="py-3.5 px-3 whitespace-nowrap">
                         {job.drive_file_url ? (
                           <a
                             href={job.drive_file_url}
                             target="_blank"
                             rel="noreferrer"
-                            className="inline-flex items-center gap-1.5 text-xs text-cyan-400 hover:text-cyan-300 font-medium"
+                            className="inline-flex items-center gap-1 text-xs text-cyan-400 hover:text-cyan-300 font-medium"
                           >
-                            <HardDrive className="w-3.5 h-3.5" />
-                            <span>View in Drive</span>
-                            <ExternalLink className="w-2.5 h-2.5" />
+                            <HardDrive className="w-3.5 h-3.5 shrink-0" />
+                            <span>Drive</span>
+                            <ExternalLink className="w-2.5 h-2.5 shrink-0" />
                           </a>
                         ) : (
                           <span className="text-zinc-500 text-[11px]">—</span>
@@ -542,18 +542,18 @@ export function UploadHistoryTable({
                       </td>
 
                       {/* YouTube Shorts Link */}
-                      <td className="py-4 px-4 whitespace-nowrap">
+                      <td className="py-3.5 px-3 whitespace-nowrap">
                         {job.youtube_video_url ? (
-                          <div className="flex flex-wrap items-center gap-1.5">
+                          <div className="flex flex-wrap items-center gap-1">
                             <a
                               href={job.youtube_video_url}
                               target="_blank"
                               rel="noreferrer"
-                              className="inline-flex items-center gap-1.5 text-xs text-red-400 hover:text-red-300 font-semibold"
+                              className="inline-flex items-center gap-1 text-xs text-red-400 hover:text-red-300 font-semibold"
                             >
-                              <UploadCloud className="w-3.5 h-3.5" />
-                              <span>YouTube Short</span>
-                              <ExternalLink className="w-2.5 h-2.5" />
+                              <UploadCloud className="w-3.5 h-3.5 shrink-0" />
+                              <span>Short</span>
+                              <ExternalLink className="w-2.5 h-2.5 shrink-0" />
                             </a>
                             {ytVisibility && (
                               <span
@@ -575,7 +575,7 @@ export function UploadHistoryTable({
                       </td>
 
                       {/* Actions */}
-                      <td className="py-4 px-4 whitespace-nowrap text-right">
+                      <td className="py-3.5 px-3 whitespace-nowrap text-right">
                         <div className="flex items-center justify-end gap-1.5">
                           {job.status === 'WAITING_FOR_AUTHORIZATION' && (
                             <>

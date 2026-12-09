@@ -16,6 +16,7 @@ import {
 } from 'lucide-react';
 import { ApifyAccountPublicDto } from '@/types';
 import { fetchJsonWithTimeout } from '@/lib/apiClient';
+import { formatApifyUsd } from '@/lib/utils';
 
 export function ApifyAccountsSection() {
   const [accounts, setAccounts] = useState<ApifyAccountPublicDto[]>([]);
@@ -249,13 +250,13 @@ export function ApifyAccountsSection() {
         <div className="flex items-center justify-between sm:block">
           <span className="text-zinc-400 block">Monthly Hard Budget Cap</span>
           <span className="font-bold text-white mt-0.5 block">
-            ${(budgetSummary?.monthlySpentUsd ?? 0).toFixed(2)} / ${(budgetSummary?.hardMonthlyCeilingUsd ?? 5).toFixed(2)} USD
+            {formatApifyUsd(budgetSummary?.monthlySpentUsd ?? 0)} / ${(budgetSummary?.hardMonthlyCeilingUsd ?? 5).toFixed(2)} USD
           </span>
         </div>
         <div className="flex items-center justify-between sm:block">
           <span className="text-zinc-400 block">Remaining Budget</span>
           <span className="font-bold text-emerald-400 mt-0.5 block">
-            ${(budgetSummary?.monthlyRemainingUsd ?? 5).toFixed(2)} USD
+            {formatApifyUsd(budgetSummary?.monthlyRemainingUsd ?? 5)} USD
           </span>
         </div>
         <div className="flex items-center justify-between sm:block">

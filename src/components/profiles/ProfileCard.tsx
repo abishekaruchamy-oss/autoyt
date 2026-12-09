@@ -26,7 +26,10 @@ interface ProfileCardProps {
   onRemove: (id: string) => Promise<void>;
 }
 
-function getStatusBadge(status: ProfileMonitoringStatus): {
+function getStatusBadge(
+  status: ProfileMonitoringStatus,
+  currentProvider?: string | null
+): {
   bg: string;
   text: string;
   border: string;
@@ -38,7 +41,10 @@ function getStatusBadge(status: ProfileMonitoringStatus): {
         bg: 'bg-emerald-500/10',
         text: 'text-emerald-400',
         border: 'border-emerald-500/20',
-        label: 'Profile Accessible',
+        label:
+          currentProvider === 'APIFY_MONITOR'
+            ? 'Apify Monitoring Active'
+            : 'Profile Accessible',
       };
     case 'PAUSED':
       return {
@@ -82,7 +88,7 @@ export function ProfileCard({
   const [loading, setLoading] = useState(false);
   const [checking, setChecking] = useState(false);
   const [copied, setCopied] = useState(false);
-  const badge = getStatusBadge(profile.status);
+  const badge = getStatusBadge(profile.status, profile.current_provider);
 
   const handleCopyUrl = () => {
     navigator.clipboard.writeText(profile.profile_url);
@@ -242,7 +248,14 @@ export function ProfileCard({
             </div>
             <div className="flex items-center justify-between gap-2">
               <span className="text-zinc-500">Provider Access:</span>
-              <span className="font-mono text-[10px] text-amber-300">
+              <span
+                className={`font-mono text-[10px] ${
+                  profile.provider_access_status === 'APIFY_FALLBACK_ACTIVE' ||
+                  profile.provider_access_status === 'ACCESSIBLE'
+                    ? 'text-emerald-300'
+                    : 'text-amber-300'
+                }`}
+              >
                 {profile.provider_access_status || 'ACCESSIBLE'}
               </span>
             </div>

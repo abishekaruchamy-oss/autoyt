@@ -27,6 +27,7 @@ import {
   UnifiedIngestionJob,
 } from '@/types';
 import {
+  formatApifyUsd,
   formatRelativeTime,
   formatHumanReadableJobError,
   formatAcquisitionStatusLabel,
@@ -249,10 +250,10 @@ export function UnifiedIngestionPanel({
             }`}
           >
             <DollarSign className="w-3.5 h-3.5 text-emerald-400" />
-            Apify: ${apifyBudget.monthlySpentUsd.toFixed(2)} / ${apifyBudget.hardMonthlyCeilingUsd.toFixed(2)}
+            Apify: {formatApifyUsd(apifyBudget.monthlySpentUsd)} / ${apifyBudget.hardMonthlyCeilingUsd.toFixed(2)}
             {' • '}
             <span className="text-emerald-300">
-              ${apifyBudget.monthlyRemainingUsd.toFixed(2)} left
+              {formatApifyUsd(apifyBudget.monthlyRemainingUsd)} left
             </span>
           </span>
         </div>
@@ -466,7 +467,16 @@ export function UnifiedIngestionPanel({
                 >
                   <div className="flex items-center justify-between gap-2">
                     <span className="font-semibold text-zinc-200">@{prof.username}</span>
-                    <span className="font-mono text-amber-300">{prof.providerAccessStatus}</span>
+                    <span
+                      className={`font-mono ${
+                        prof.providerAccessStatus === 'APIFY_FALLBACK_ACTIVE' ||
+                        prof.providerAccessStatus === 'ACCESSIBLE'
+                          ? 'text-emerald-300'
+                          : 'text-amber-300'
+                      }`}
+                    >
+                      {prof.providerAccessStatus}
+                    </span>
                   </div>
                   <div className="text-zinc-400 flex flex-wrap gap-x-2 gap-y-0.5">
                     <span>
@@ -591,10 +601,10 @@ export function UnifiedIngestionPanel({
             <div className="flex items-center justify-between text-xs">
               <span className="text-zinc-400">
                 Spent this month:{' '}
-                <strong className="text-white">${apifyBudget.monthlySpentUsd.toFixed(2)}</strong>
+                <strong className="text-white">{formatApifyUsd(apifyBudget.monthlySpentUsd)}</strong>
               </span>
               <span className="text-emerald-300 font-semibold">
-                Remaining: ${apifyBudget.monthlyRemainingUsd.toFixed(2)} / $
+                Remaining: {formatApifyUsd(apifyBudget.monthlyRemainingUsd)} / $
                 {apifyBudget.hardMonthlyCeilingUsd.toFixed(2)}
               </span>
             </div>
@@ -611,13 +621,21 @@ export function UnifiedIngestionPanel({
               />
             </div>
           </div>
-          <div className="flex items-center justify-between text-[11px] text-zinc-400 pt-1 border-t border-zinc-800/80">
+          <div className="flex items-center justify-between gap-2 text-[11px] text-zinc-400 pt-1 border-t border-zinc-800/80">
             <span>
               Rights Confirmed Jobs:{' '}
               <strong className="text-emerald-300">{rights.confirmedJobsCount}</strong>
-              {rights.unconfirmedJobsCount > 0 ? ` (${rights.unconfirmedJobsCount} unconfirmed)` : ''}
+              {(() => {
+                const activeWaiting = rights.waitingAuthorizationJobsCount ?? 0;
+                const legacyUnconfirmed =
+                  rights.legacyUnconfirmedJobsCount ?? rights.unconfirmedJobsCount;
+                const parts: string[] = [];
+                if (activeWaiting > 0) parts.push(`${activeWaiting} awaiting auth`);
+                if (legacyUnconfirmed > 0) parts.push(`${legacyUnconfirmed} legacy pre-11K`);
+                return parts.length > 0 ? ` (${parts.join(', ')})` : '';
+              })()}
             </span>
-            <span>Accounts: {apifyBudget.activeAccountsCount}</span>
+            <span className="shrink-0">Accounts: {apifyBudget.activeAccountsCount}</span>
           </div>
         </div>
       </div>

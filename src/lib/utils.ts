@@ -11,6 +11,14 @@ export function formatBytes(bytes: number, decimals: number = 2): string {
 }
 
 /**
+ * Formats Apify USD spend/remaining amounts consistently across UI views (default 3 decimal places, e.g. $0.050).
+ */
+export function formatApifyUsd(amount?: number | null, digits: number = 3): string {
+  const numeric = typeof amount === 'number' && Number.isFinite(amount) ? Math.max(0, amount) : 0;
+  return `$${numeric.toFixed(digits)}`;
+}
+
+/**
  * Returns human readable relative time (e.g. "2 hours ago", "just now")
  */
 export function formatRelativeTime(dateString: string | null): string {
@@ -383,13 +391,6 @@ export function getJobStatusBadge(status: string, errorDetails?: string | null):
         text: 'text-purple-400',
         border: 'border-purple-500/20',
         label: 'Reel Detected',
-      };
-    case 'RETRYING':
-      return {
-        bg: 'bg-amber-500/10',
-        text: 'text-amber-400',
-        border: 'border-amber-500/20',
-        label: 'Retrying',
       };
     case 'AMBIGUOUS_UPLOAD':
       return {

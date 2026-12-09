@@ -843,8 +843,19 @@ export class UnifiedIngestionService {
           configuredSources: sources.length,
           enabledSources: sources.filter((s) => s.is_monitoring_enabled).length,
           pausedSources: sources.filter((s) => !s.is_monitoring_enabled).length,
-          totalReelsDiscovered: sources.reduce((sum, s) => sum + (s.total_reels_discovered || 0), 0) +
-            profiles.reduce((sum, p) => sum + (p.reels_detected_count || 0), 0),
+          totalReelsDiscovered: (() => {
+            const linkedSourceIds = new Set(sources.map((s) => s.id));
+            const sourceUsernames = new Set(sources.map((s) => s.username.toLowerCase()));
+            const sourceTotal = sources.reduce((sum, s) => sum + (s.total_reels_discovered || 0), 0);
+            const unlinkedProfilesTotal = profiles
+              .filter(
+                (p) =>
+                  (!p.linked_instagram_source_id || !linkedSourceIds.has(p.linked_instagram_source_id)) &&
+                  !sourceUsernames.has(p.username.toLowerCase())
+              )
+              .reduce((sum, p) => sum + (p.reels_detected_count || 0), 0);
+            return sourceTotal + unlinkedProfilesTotal;
+          })(),
           apifyConnected: activeApifyAccounts.length > 0,
           profiles: profiles.map((p) => ({
             id: p.id,
@@ -890,17 +901,31 @@ export class UnifiedIngestionService {
         awaitingMediaCount: stageJobs.filter((j) => j.stage === 'BLOCKED_OR_WAITING').length,
         ambiguousCount: stageJobs.filter((j) => j.stage === 'AMBIGUOUS').length,
       },
-      rights: {
-        standingActive: rightsActive,
-        policyVersion: rightsDecl?.policy_version || null,
-        declaredAt: rightsDecl?.declared_at || null,
-        confirmedJobsCount: allJobs.filter((j) => j.rightsConfirmed).length,
-        unconfirmedJobsCount: allJobs.filter((j) => !j.rightsConfirmed).length,
-        pendingReviewCount: allJobs.filter(
-          (j) => (j.rightsStatus || 'PENDING_RIGHTS_REVIEW') === 'PENDING_RIGHTS_REVIEW'
-        ).length,
-        rejectedRightsCount: allJobs.filter((j) => j.rightsStatus === 'RIGHTS_REJECTED').length,
-      },
+      rights: (() => {
+        const unconfirmedJobs = allJobs.filter((j) => !j.rightsConfirmed);
+        const waitingAuthCount = uploadJobs.filter(
+          (j) =>
+            j.status === 'WAITING_FOR_AUTHORIZATION' ||
+            (!j.rights_confirmed &&
+              j.status !== 'COMPLETED' &&
+              j.status !== 'FAILED' &&
+              j.status !== 'PERMANENTLY_FAILED')
+        ).length;
+        const legacyUnconfirmedCount = Math.max(0, unconfirmedJobs.length - waitingAuthCount);
+        return {
+          standingActive: rightsActive,
+          policyVersion: rightsDecl?.policy_version || null,
+          declaredAt: rightsDecl?.declared_at || null,
+          confirmedJobsCount: allJobs.filter((j) => j.rightsConfirmed).length,
+          unconfirmedJobsCount: unconfirmedJobs.length,
+          pendingReviewCount: allJobs.filter(
+            (j) => (j.rightsStatus || 'PENDING_RIGHTS_REVIEW') === 'PENDING_RIGHTS_REVIEW'
+          ).length,
+          rejectedRightsCount: allJobs.filter((j) => j.rightsStatus === 'RIGHTS_REJECTED').length,
+          legacyUnconfirmedJobsCount: legacyUnconfirmedCount,
+          waitingAuthorizationJobsCount: waitingAuthCount,
+        };
+      })(),
       apifyBudget: {
         hardMonthlyCeilingUsd: hardLimit,
         monthlySpentUsd: spent,

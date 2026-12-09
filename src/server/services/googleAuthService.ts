@@ -1034,11 +1034,80 @@ function buildServiceHealthSummary(
   };
 }
 
+/**
+ * Clears or reconciles stale Scheduled OAuth Monitor failure records when both Drive and
+ * YouTube are currently healthy and either:
+ * 1) Both services have a grant/refresh timestamp newer than the recorded failure alert, or
+ * 2) The stale alert was specifically an expired/revoked token failure while both services
+ *    now hold connected, non-expired tokens.
+ */
+export function reconcileStaleOAuthMonitorCheck(
+  drive: GoogleOAuthServiceHealth,
+  youtube: GoogleOAuthServiceHealth,
+  lastMonitorCheck: GoogleOAuthHealthSummary['lastMonitorCheck']
+): GoogleOAuthHealthSummary['lastMonitorCheck'] {
+  if (!lastMonitorCheck || lastMonitorCheck.ok !== false) {
+    return lastMonitorCheck ?? null;
+  }
+
+  const bothHealthyGrants =
+    drive.connected &&
+    youtube.connected &&
+    drive.hasRefreshToken &&
+    youtube.hasRefreshToken &&
+    drive.testingModeStatus !== 'EXPIRED' &&
+    youtube.testingModeStatus !== 'EXPIRED' &&
+    drive.diagnosticStatus !== 'INVALID_GRANT' &&
+    youtube.diagnosticStatus !== 'INVALID_GRANT';
+
+  if (!bothHealthyGrants) {
+    return lastMonitorCheck;
+  }
+
+  const failMs = Date.parse(lastMonitorCheck.checkedAt);
+  const driveLatestMs = Math.max(
+    Date.parse(drive.lastAuthorizedAt || '') || 0,
+    Date.parse(drive.lastTokenRefreshAt || '') || 0
+  );
+  const ytLatestMs = Math.max(
+    Date.parse(youtube.lastAuthorizedAt || '') || 0,
+    Date.parse(youtube.lastTokenRefreshAt || '') || 0
+  );
+  const bothUpdatedSinceAlert =
+    Number.isFinite(failMs) && driveLatestMs > failMs && ytLatestMs > failMs;
+
+  const isExpiredOrRevokedAlert =
+    /(expired|revoked|invalid_grant|reauthoriz|re-authoriz)/i.test(
+      lastMonitorCheck.error || ''
+    );
+  const bothAccessTokensValid = !drive.accessTokenExpired && !youtube.accessTokenExpired;
+
+  if (bothUpdatedSinceAlert || (isExpiredOrRevokedAlert && bothAccessTokensValid)) {
+    const verifiedAtMs = Math.max(
+      Number.isFinite(failMs) ? failMs : 0,
+      driveLatestMs,
+      ytLatestMs
+    );
+    return {
+      checkedAt: new Date(verifiedAtMs || Date.now()).toISOString(),
+      ok: true,
+      error: null,
+    };
+  }
+
+  return lastMonitorCheck;
+}
+
 function buildHealthSummaryFromServices(
   drive: GoogleOAuthServiceHealth,
   youtube: GoogleOAuthServiceHealth,
   lastMonitorCheck: GoogleOAuthHealthSummary['lastMonitorCheck']
 ): GoogleOAuthHealthSummary {
+  const reconciledMonitorCheck = reconcileStaleOAuthMonitorCheck(
+    drive,
+    youtube,
+    lastMonitorCheck
+  );
   const hasExpiringSoon =
     drive.testingModeStatus === 'EXPIRING_SOON' ||
     youtube.testingModeStatus === 'EXPIRING_SOON';
@@ -1068,7 +1137,7 @@ function buildHealthSummaryFromServices(
     hasExpiringSoon,
     hasExpired,
     needsReauthorization,
-    lastMonitorCheck: lastMonitorCheck ?? null,
+    lastMonitorCheck: reconciledMonitorCheck ?? null,
   };
 }
 
