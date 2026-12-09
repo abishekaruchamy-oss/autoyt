@@ -1084,7 +1084,383 @@ async function runTests() {
     );
   }
 
-  console.log(`\n🎉 ALL PHASE 11L.1A + 11L.3B CHECKS PASSED (${passed} assertions).`);
+  // ---------------------------------------------------------------------------
+  // TEST 9: Phase 11L.6A — Decouple Apify discovery & master_reels bridging from publish-slot hold
+  // ---------------------------------------------------------------------------
+  console.log('\n[Test 9] Phase 11L.6A discovery/bridge decoupled from BEFORE_FIRST_SLOT & DAILY_CAP_REACHED...');
+  {
+    makeFreshDb();
+    await seedGoogleCredsAndSettings({ automationEnabled: true, scheduleEnabled: true, dailyTarget: 2 });
+    const { source, apifyAccount } = await seedApifyAndSource({ maxBatchSize: 50 });
+
+    await Repository.upsertSourceAuthorization({
+      sourceHandleOrUrl: 'zackdfilms',
+      authorizationScope: 'EXPLICIT_SOURCE_HANDLE',
+      authorizationMethod: 'OPERATOR_ATTESTED_CATALOG_SCOPE',
+      operatorIdentity: 'operator-admin',
+      auditEvidence: 'Operator-confirmed explicit creator authorization for @zackdfilms.',
+      expiresAt: '2027-03-08T23:59:59.000Z',
+    });
+
+    // Seed 1 pending master_reels item to test bridging during BEFORE_FIRST_SLOT (22:30 UTC = 04:00 IST)
+    await NewReelMonitorService.processDatasetItems(
+      [
+        {
+          shortcode: 'PreSlotBridge01',
+          url: 'https://www.instagram.com/reel/PreSlotBridge01/',
+          caption: 'Overnight pre-slot discovery reel',
+          timestamp: '2026-12-08T22:00:00.000Z',
+          duration: 21,
+          videoUrl: 'https://instagram.fmaa12-3.fna.fbcdn.net/o1/v/t2/PreSlotBridge01.mp4?oe=6B999999',
+        },
+      ],
+      {
+        source,
+        apifyAccountId: apifyAccount.id,
+        runId: 'run_preslot_seed',
+        datasetId: 'ds_preslot_seed',
+      }
+    );
+
+    let apifyCalls = 0;
+    let publishCalls = 0;
+    const origFetch = globalThis.fetch;
+    globalThis.fetch = (async (url: string | URL) => {
+      const u = String(url);
+      if (u.includes('googleapis.com/drive/v3/about') || u.includes('googleapis.com/youtube/v3/channels')) {
+        return new Response(JSON.stringify({ items: [{ id: 'UC_TEST_11L1' }], storageQuota: {} }), { status: 200 });
+      }
+      if (u.includes('api.apify.com/v2/acts/') && u.includes('/runs')) {
+        apifyCalls++;
+        return new Response(
+          JSON.stringify({
+            data: {
+              id: `run_11l6a_${apifyCalls}`,
+              actId: 'apify/instagram-scraper',
+              status: 'RUNNING',
+              defaultDatasetId: `ds_11l6a_${apifyCalls}`,
+            },
+          }),
+          { status: 200 }
+        );
+      }
+      if (u.includes('www.googleapis.com/upload/') || u.includes('instagram.fmaa12-3.fna.fbcdn.net')) {
+        publishCalls++;
+        return new Response('{}', { status: 500 });
+      }
+      return new Response('{}', { status: 200 });
+    }) as typeof fetch;
+
+    try {
+      // 1) BEFORE_FIRST_SLOT (2026-12-08T22:30:00Z = 2026-12-09 04:00 AM IST):
+      //    Discovery & bridging MUST run, while publishing remains HELD_GATE (0 publish calls).
+      const preSlotMs = Date.parse('2026-12-08T22:30:00.000Z');
+      const preSlotRes = await ScheduledCronService.executeScheduledEvent(
+        { cron: '*/30 * * * *', type: 'scheduled', scheduledTime: preSlotMs },
+        {
+          ENVIRONMENT: 'production',
+          ENABLE_APIFY_MONITOR_CRON: 'true',
+          NEXT_PUBLIC_APP_URL: 'https://autoshorts.abishekabishek6660.workers.dev',
+        }
+      );
+      const bridgedPreSlot = await Repository.getUploadJobByShortcode('PreSlotBridge01');
+      check(
+        preSlotRes.mode === 'HELD_GATE' &&
+          !preSlotRes.executed &&
+          preSlotRes.gateCode === 'BEFORE_FIRST_SLOT' &&
+          apifyCalls === 1 &&
+          preSlotRes.apifyPollSummary?.triggered === 1 &&
+          preSlotRes.bridgeSummary?.bridgedCount === 1 &&
+          bridgedPreSlot?.status === 'RECEIVED' &&
+          bridgedPreSlot?.rights_confirmed === false &&
+          publishCalls === 0,
+        'BEFORE_FIRST_SLOT runs Apify discovery + <=2 bridging while holding Drive/YouTube publishing (0 publish calls)'
+      );
+
+      // 2) DAILY_CAP_REACHED: discovery & bridging still run (with 0 publish calls)
+      await Repository.updateInstagramSource(source.id, { last_monitored_at: null });
+      await NewReelMonitorService.processDatasetItems(
+        [
+          {
+            shortcode: 'DailyCapBridge01',
+            url: 'https://www.instagram.com/reel/DailyCapBridge01/',
+            caption: 'Post daily cap reel',
+            timestamp: '2026-12-09T14:00:00.000Z',
+            duration: 19,
+            videoUrl: 'https://instagram.fmaa12-3.fna.fbcdn.net/o1/v/t2/DailyCapBridge01.mp4?oe=6B999999',
+          },
+        ],
+        {
+          source,
+          apifyAccountId: apifyAccount.id,
+          runId: 'run_cap_seed',
+          datasetId: 'ds_cap_seed',
+        }
+      );
+      await Repository.addUploadJob({
+        reel_id: 'reel_CapPub01',
+        shortcode: 'CapPub01',
+        original_reel_url: 'https://www.instagram.com/reel/CapPub01/',
+        caption: 'Cap slot 1',
+        account_username: 'zackdfilms',
+        status: 'COMPLETED',
+        rights_confirmed: true,
+        rights_status: 'CONFIRMED',
+        youtube_video_id: 'yt_cap_1',
+        completed_at: '2026-12-09T06:35:00.000Z',
+      });
+      await Repository.addUploadJob({
+        reel_id: 'reel_CapPub02',
+        shortcode: 'CapPub02',
+        original_reel_url: 'https://www.instagram.com/reel/CapPub02/',
+        caption: 'Cap slot 2',
+        account_username: 'zackdfilms',
+        status: 'COMPLETED',
+        rights_confirmed: true,
+        rights_status: 'CONFIRMED',
+        youtube_video_id: 'yt_cap_2',
+        completed_at: '2026-12-09T13:05:00.000Z',
+      });
+      const dailyCapRes = await ScheduledCronService.executeScheduledEvent(
+        { cron: '*/30 * * * *', type: 'scheduled', scheduledTime: Date.parse('2026-12-09T15:00:00.000Z') },
+        {
+          ENVIRONMENT: 'production',
+          ENABLE_APIFY_MONITOR_CRON: 'true',
+          NEXT_PUBLIC_APP_URL: 'https://autoshorts.abishekabishek6660.workers.dev',
+        }
+      );
+      const bridgedCap = await Repository.getUploadJobByShortcode('DailyCapBridge01');
+      check(
+        dailyCapRes.mode === 'HELD_GATE' &&
+          !dailyCapRes.executed &&
+          dailyCapRes.gateCode === 'DAILY_CAP_REACHED' &&
+          apifyCalls === 2 &&
+          dailyCapRes.bridgeSummary?.bridgedCount === 1 &&
+          bridgedCap?.status === 'RECEIVED' &&
+          publishCalls === 0,
+        'DAILY_CAP_REACHED still executes due Apify discovery + bridging while keeping 0 publish calls'
+      );
+
+      // 3) Hard kill-switches (is_enabled=0, PASSIVE_STAGING_MODE=true, DISABLE_SCHEDULED_POLLING=true) block ALL 3 phases
+      await Repository.updateInstagramSource(source.id, { last_monitored_at: null });
+      await NewReelMonitorService.processDatasetItems(
+        [
+          {
+            shortcode: 'KillSwitchReel01',
+            url: 'https://www.instagram.com/reel/KillSwitchReel01/',
+            timestamp: '2026-12-09T15:10:00.000Z',
+            duration: 18,
+            videoUrl: 'https://instagram.fmaa12-3.fna.fbcdn.net/o1/v/t2/KillSwitchReel01.mp4?oe=6B999999',
+          },
+        ],
+        { source, apifyAccountId: apifyAccount.id, runId: 'run_ks', datasetId: 'ds_ks' }
+      );
+
+      await Repository.updateAutomationSettings({ is_enabled: false });
+      const autoDisabledRes = await ScheduledCronService.executeScheduledEvent(
+        { cron: '*/30 * * * *', type: 'scheduled', scheduledTime: Date.parse('2026-12-09T15:30:00.000Z') },
+        {
+          ENVIRONMENT: 'production',
+          ENABLE_APIFY_MONITOR_CRON: 'true',
+          NEXT_PUBLIC_APP_URL: 'https://autoshorts.abishekabishek6660.workers.dev',
+        }
+      );
+      check(
+        apifyCalls === 2 &&
+          autoDisabledRes.apifyPollSummary === undefined &&
+          autoDisabledRes.bridgeSummary === undefined &&
+          !(await Repository.getUploadJobByShortcode('KillSwitchReel01')) &&
+          publishCalls === 0,
+        'automation_settings.is_enabled=0 blocks discovery, bridging, and publishing'
+      );
+
+      await Repository.updateAutomationSettings({ is_enabled: true });
+      const disablePollingRes = await ScheduledCronService.executeScheduledEvent(
+        { cron: '*/30 * * * *', type: 'scheduled', scheduledTime: Date.parse('2026-12-09T16:00:00.000Z') },
+        {
+          ENVIRONMENT: 'production',
+          DISABLE_SCHEDULED_POLLING: 'true',
+          PASSIVE_STAGING_MODE: 'true',
+          DISABLE_AUTOMATIC_UPLOADS: 'true',
+          ENABLE_APIFY_MONITOR_CRON: 'true',
+        }
+      );
+      check(
+        disablePollingRes.mode === 'STAGING_PASSIVE' &&
+          !disablePollingRes.executed &&
+          apifyCalls === 2 &&
+          !(await Repository.getUploadJobByShortcode('KillSwitchReel01')) &&
+          publishCalls === 0,
+        'PASSIVE_STAGING_MODE / DISABLE_SCHEDULED_POLLING blocks discovery, bridging, and publishing'
+      );
+    } finally {
+      globalThis.fetch = origFetch;
+    }
+
+    // 4) Allowed slot (12:05 IST on fresh day) runs discovery, bridging, AND end-to-end Drive/YouTube publishing
+    makeFreshDb();
+    await seedGoogleCredsAndSettings({ automationEnabled: true, scheduleEnabled: true, dailyTarget: 2 });
+    const { source: s4, apifyAccount: a4 } = await seedApifyAndSource({ maxBatchSize: 50 });
+    await Repository.upsertSourceAuthorization({
+      sourceHandleOrUrl: 'zackdfilms',
+      authorizationScope: 'EXPLICIT_SOURCE_HANDLE',
+      authorizationMethod: 'OPERATOR_ATTESTED_CATALOG_SCOPE',
+      operatorIdentity: 'operator-admin',
+      auditEvidence: 'Operator-confirmed explicit creator authorization for @zackdfilms.',
+      expiresAt: '2027-03-08T23:59:59.000Z',
+    });
+    await NewReelMonitorService.processDatasetItems(
+      [
+        {
+          shortcode: 'AllowedSlotReel01',
+          url: 'https://www.instagram.com/reel/AllowedSlotReel01/',
+          caption: 'Slot 1 full flow test',
+          timestamp: '2026-12-09T06:00:00.000Z',
+          duration: 18,
+          videoUrl: 'https://instagram.fmaa12-3.fna.fbcdn.net/o1/v/t2/AllowedSlotReel01.mp4?oe=6B999999',
+        },
+      ],
+      { source: s4, apifyAccountId: a4.id, runId: 'run_slot1_full', datasetId: 'ds_slot1_full' }
+    );
+
+    let slot1Apify = 0;
+    let slot1Yt = 0;
+    globalThis.fetch = (async (url: string | URL, init?: RequestInit) => {
+      const u = String(url);
+      if (u.includes('api.apify.com/v2/acts/') && u.includes('/runs')) {
+        slot1Apify++;
+        return new Response(
+          JSON.stringify({ data: { id: 'run_slot1_poll', actId: 'apify/instagram-scraper', status: 'RUNNING', defaultDatasetId: 'ds_slot1_poll' } }),
+          { status: 200 }
+        );
+      }
+      if (u.includes('fbcdn.net')) {
+        if (init?.method === 'HEAD') {
+          return new Response(null, { status: 200, headers: { 'Content-Type': 'video/mp4', 'Content-Length': String(validMp4.length) } });
+        }
+        const range = (init?.headers as Record<string, string> | undefined)?.Range || '';
+        return new Response(validMp4, {
+          status: range ? 206 : 200,
+          headers: {
+            'Content-Type': 'video/mp4',
+            'Content-Length': String(validMp4.length),
+            ...(range ? { 'Content-Range': `bytes 0-${validMp4.length - 1}/${validMp4.length}` } : {}),
+          },
+        });
+      }
+      if (u.includes('googleapis.com/drive/v3/files') && (!init?.method || init.method === 'GET' || init.method === 'HEAD')) {
+        if (u.includes('alt=media')) {
+          if (init?.method === 'HEAD') {
+            return new Response(null, { status: 200, headers: { 'Content-Type': 'video/mp4', 'Content-Length': String(validMp4.length) } });
+          }
+          return new Response(validMp4, { status: 200, headers: { 'Content-Type': 'video/mp4', 'Content-Length': String(validMp4.length) } });
+        }
+        if (u.includes('vnd.google-apps.folder')) {
+          return new Response(JSON.stringify({ files: [{ id: 'folder_11l1', name: 'Instagram Reels Backup' }] }), { status: 200 });
+        }
+        return new Response(JSON.stringify({ id: 'drv_11l6a_1', name: 'reel.mp4', mimeType: 'video/mp4', size: String(validMp4.length), trashed: false }), { status: 200 });
+      }
+      if (u.includes('googleapis.com/upload/drive/v3/files')) {
+        return new Response(null, { status: 200, headers: { Location: 'https://upload.drive.test/s11l6a' } });
+      }
+      if (u.startsWith('https://upload.drive.test/')) {
+        return new Response(JSON.stringify({ id: 'drv_11l6a_1', webViewLink: 'https://drive.google.com/file/d/drv_11l6a_1/view', size: String(validMp4.length) }), { status: 200 });
+      }
+      if (u.includes('generativelanguage.googleapis.com/upload/v1beta/files')) {
+        return new Response(null, { status: 200, headers: { 'X-Goog-Upload-URL': 'https://upload.gemini.test/f11l6a' } });
+      }
+      if (u.startsWith('https://upload.gemini.test/')) {
+        return new Response(
+          JSON.stringify({ file: { name: 'files/mock_11l6a', uri: 'https://generativelanguage.googleapis.com/v1beta/files/mock_11l6a', mimeType: 'video/mp4', state: 'ACTIVE' } }),
+          { status: 200 }
+        );
+      }
+      if (u.includes('generativelanguage.googleapis.com/v1beta/files/mock_11l6a')) {
+        return new Response(
+          JSON.stringify({ name: 'files/mock_11l6a', uri: 'https://generativelanguage.googleapis.com/v1beta/files/mock_11l6a', mimeType: 'video/mp4', state: 'ACTIVE' }),
+          { status: 200 }
+        );
+      }
+      if (u.includes('generativelanguage.googleapis.com')) {
+        return new Response(
+          JSON.stringify({
+            candidates: [
+              {
+                content: {
+                  parts: [
+                    {
+                      text: JSON.stringify({
+                        title: 'Allowed Slot Physics Short #shorts',
+                        caption: 'Pressure physics explained visually',
+                        description: 'Original educational commentary exploring liquid mechanics in clear visual detail. #shorts #science',
+                        hashtags: ['#shorts', '#science', '#facts'],
+                        keywords: ['science', 'physics', 'shorts', 'facts', 'learning'],
+                        category: 'Science & Technology',
+                        categoryId: '28',
+                      }),
+                    },
+                  ],
+                },
+              },
+            ],
+          }),
+          { status: 200 }
+        );
+      }
+      if (u.includes('googleapis.com/upload/youtube/v3/videos')) {
+        return new Response(null, { status: 200, headers: { Location: 'https://upload.youtube.test/yt11l6a' } });
+      }
+      if (u.startsWith('https://upload.youtube.test/')) {
+        slot1Yt++;
+        return new Response(JSON.stringify({ id: 'yt_11l6a_1' }), { status: 200 });
+      }
+      if (u.includes('youtube/v3/videos')) {
+        return new Response(
+          JSON.stringify({
+            items: [
+              {
+                id: 'yt_11l6a_1',
+                status: { uploadStatus: 'processed', privacyStatus: 'public' },
+                processingDetails: { processingStatus: 'succeeded' },
+                contentDetails: { duration: 'PT18S' },
+              },
+            ],
+          }),
+          { status: 200 }
+        );
+      }
+      if (u.includes('googleapis.com/drive/v3/about') || u.includes('googleapis.com/youtube/v3/channels')) {
+        return new Response(JSON.stringify({ items: [{ id: 'UC_TEST_11L1' }], storageQuota: {} }), { status: 200 });
+      }
+      return new Response('{}', { status: 200 });
+    }) as typeof fetch;
+
+    try {
+      const slot1Full = await ScheduledCronService.executeScheduledEvent(
+        { cron: '*/30 * * * *', type: 'scheduled', scheduledTime: Date.parse('2026-12-09T06:35:00.000Z') },
+        {
+          ENVIRONMENT: 'production',
+          ENABLE_APIFY_MONITOR_CRON: 'true',
+          NEXT_PUBLIC_APP_URL: 'https://autoshorts.abishekabishek6660.workers.dev',
+        }
+      );
+      const completed11l6a = await Repository.getUploadJobByShortcode('AllowedSlotReel01');
+      check(
+        slot1Full.mode === 'PRODUCTION_ACTIVE' &&
+          slot1Full.executed &&
+          slot1Apify === 1 &&
+          slot1Full.bridgeSummary?.bridgedCount === 1 &&
+          slot1Yt === 1 &&
+          completed11l6a?.status === 'COMPLETED' &&
+          completed11l6a?.youtube_video_id === 'yt_11l6a_1',
+        'Allowed Slot 1 executes discovery, bridging, AND Drive -> Gemini -> YouTube publish end-to-end'
+      );
+    } finally {
+      globalThis.fetch = origFetch;
+    }
+  }
+
+  console.log(`\n🎉 ALL PHASE 11L.1A + 11L.3B + 11L.6A CHECKS PASSED (${passed} assertions).`);
 }
 
 runTests().catch((err) => {

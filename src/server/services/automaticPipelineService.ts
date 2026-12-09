@@ -1092,10 +1092,11 @@ export class AutomaticPipelineService {
 
     const allowTestOverride = Boolean(options?.ignoreScheduleGateForTest && !isProductionRuntime());
     const gate = allowTestOverride
-      ? { allowed: true, dailyLimit: 2, publishedToday: 0, reason: 'Explicit test override' }
+      ? { allowed: true, code: 'ALLOWED' as const, dailyLimit: 2, publishedToday: 0, reason: 'Explicit test override' }
       : await GlobalPublishingGateService.evaluatePublishGate({ nowMs });
 
-    if (!gate.allowed) {
+    // Allow pre-staging master_reels -> upload_jobs queueing during slot/cap holds while honoring explicit schedule PAUSED.
+    if (!gate.allowed && gate.code === 'PAUSED') {
       return {
         evaluatedCount: 0,
         bridgedCount: 0,
@@ -1106,8 +1107,7 @@ export class AutomaticPipelineService {
       };
     }
 
-    const remainingDaily = Math.max(0, gate.dailyLimit - gate.publishedToday);
-    const maxBridge = Math.min(2, Math.max(0, options?.maxPerTick ?? 2), remainingDaily);
+    const maxBridge = Math.min(2, Math.max(0, options?.maxPerTick ?? 2));
     if (maxBridge <= 0) {
       return {
         evaluatedCount: 0,

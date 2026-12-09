@@ -86,22 +86,21 @@ export class ScheduledCronService {
 
     const gate = await GlobalPublishingGateService.evaluatePublishGate({ nowMs });
 
-    // Hard global pause, daily/weekly cap, interval & slot boundary across every scheduled trigger
-    if (!gate.allowed) {
-      console.log(
-        `[Cloudflare Cron] Cron "${cronExpr}" held at ${gate.timeStr} (${gate.timezone}) [code=${gate.code}, published=${gate.publishedToday}/${gate.dailyLimit}, week=${gate.publishedThisWeek}/${gate.weeklyLimit}]: ${gate.reason}`
-      );
-      return {
-        executed: false,
-        mode: 'HELD_GATE',
-        gateCode: gate.code,
-      };
-    }
-
     if (isStagingPassive) {
       const disableAutoUploads =
         env.DISABLE_AUTOMATIC_UPLOADS === 'true' ||
         process.env.DISABLE_AUTOMATIC_UPLOADS === 'true';
+
+      if (!gate.allowed) {
+        console.log(
+          `[Cloudflare Cron] Staging cron "${cronExpr}" held at ${gate.timeStr} (${gate.timezone}) [code=${gate.code}]: ${gate.reason}`
+        );
+        return {
+          executed: false,
+          mode: 'STAGING_PASSIVE',
+          gateCode: gate.code,
+        };
+      }
 
       let autoTick: SchedulerTickSummary | undefined;
       if (!disableAutoUploads) {
@@ -149,19 +148,71 @@ export class ScheduledCronService {
     }
 
     // Production / Active Environment scheduled execution:
-    // 1. Bridge eligible NEW_REEL_MONITOR master_reels rows -> upload_jobs (bounded, fail-closed rights)
+    // Hard automation kill-switch: when automation_settings.is_enabled = 0, run zero discovery, bridging, or publishing.
     const automation = await Repository.getAutomationSettings();
+    if (!automation.is_enabled) {
+      console.log(
+        `[Cloudflare Cron] Automation disabled (is_enabled = 0); skipping discovery, bridging, and publishing for "${cronExpr}".`
+      );
+      return {
+        executed: false,
+        mode: 'HELD_GATE',
+        gateCode: gate.code,
+      };
+    }
+
+    // 1. Execute due Apify Instagram source monitoring polls independently of publish-slot timing
+    let apifyPollSummary: Awaited<ReturnType<typeof NewReelMonitorService.runDueMonitoringPolls>> | undefined;
+    if (enableApifyMonitorCron) {
+      try {
+        console.log(`[Cloudflare Cron] Checking due Apify Instagram Sources monitoring polls...`);
+        apifyPollSummary = await NewReelMonitorService.runDueMonitoringPolls({
+          webhookBaseUrl: env.NEXT_PUBLIC_APP_URL || process.env.NEXT_PUBLIC_APP_URL,
+          fetchFn: options?.fetchFn,
+          nowMs,
+        });
+        console.log(
+          `[Cloudflare Cron] Apify due-poll summary: evaluated=${apifyPollSummary.sourcesEvaluated}, triggered=${apifyPollSummary.triggered}, skipped=${apifyPollSummary.skippedPausedOrRecent}, failed=${apifyPollSummary.failed}`
+        );
+      } catch (pollErr) {
+        console.warn(
+          `[Cloudflare Cron] Apify due-poll error:`,
+          pollErr instanceof Error ? pollErr.message : String(pollErr)
+        );
+      }
+    }
+
+    // 2. Bridge eligible NEW_REEL_MONITOR master_reels rows -> upload_jobs (bounded <= 2/tick, fail-closed rights)
     let bridgeSummary: MasterReelsBridgeSummary | undefined;
-    if (automation.is_enabled) {
+    try {
       bridgeSummary = await AutomaticPipelineService.bridgeNewMasterReelsToJobs({ nowMs });
       if (bridgeSummary.bridgedCount > 0) {
         console.log(
           `[Cloudflare Cron] Bridged ${bridgeSummary.bridgedCount} master_reels row(s) into upload_jobs.`
         );
       }
+    } catch (bridgeErr) {
+      console.warn(
+        `[Cloudflare Cron] Master reels bridge error:`,
+        bridgeErr instanceof Error ? bridgeErr.message : String(bridgeErr)
+      );
     }
 
-    // 2. Advance queued/bridged/retryable upload_jobs via single AutomaticPipelineService path
+    // 3. Enforce strict YouTube/Drive publishing gate across slot boundaries, intervals, and daily/weekly caps
+    if (!gate.allowed) {
+      console.log(
+        `[Cloudflare Cron] Publishing HELD_GATE for "${cronExpr}" at ${gate.timeStr} (${gate.timezone}) [code=${gate.code}, published=${gate.publishedToday}/${gate.dailyLimit}, week=${gate.publishedThisWeek}/${gate.weeklyLimit}]; discovery/bridge phase ran (apifyTriggered=${apifyPollSummary?.triggered ?? 0}, bridged=${bridgeSummary?.bridgedCount ?? 0}): ${gate.reason}`
+      );
+      return {
+        executed: false,
+        mode: 'HELD_GATE',
+        gateCode: gate.code,
+        bridgeSummary,
+        apifyPollSummary,
+      };
+    }
+
+    // 4. Advance queued/bridged/retryable upload_jobs via single AutomaticPipelineService path
     const autoTick = await AutomaticPipelineService.processScheduledTick({ nowMs });
     console.log(
       `[Cloudflare Cron] Auto-pipeline tick (${cronExpr}): ${autoTick.status} (${autoTick.advancedCount} advanced, ${autoTick.completedCount} completed, ${autoTick.recoveredCount} auto-recovered)`
@@ -174,7 +225,7 @@ export class ScheduledCronService {
       );
     }
 
-    // 3. Restrict legacy batch/profile sync publishing strictly to dedicated slot triggers (never */30 * * * *)
+    // 5. Restrict legacy batch/profile sync publishing strictly to dedicated slot triggers (never */30 * * * *)
     if (cronExpr !== '*/30 * * * *') {
       const result = await PipelineService.runSync({ force: false });
       console.log(
@@ -184,20 +235,6 @@ export class ScheduledCronService {
       const schedulerResult = await SequentialSchedulerService.processBatchTick(undefined, { nowMs });
       console.log(
         `[Cloudflare Cron] Sequential scheduler tick (${cronExpr}): ${schedulerResult.status} (${schedulerResult.message})`
-      );
-    }
-
-    // 4. Execute due Apify Instagram source monitoring polls (respecting frequency & backoff)
-    let apifyPollSummary: Awaited<ReturnType<typeof NewReelMonitorService.runDueMonitoringPolls>> | undefined;
-    if (enableApifyMonitorCron && automation.is_enabled) {
-      console.log(`[Cloudflare Cron] Checking due Apify Instagram Sources monitoring polls...`);
-      apifyPollSummary = await NewReelMonitorService.runDueMonitoringPolls({
-        webhookBaseUrl: env.NEXT_PUBLIC_APP_URL || process.env.NEXT_PUBLIC_APP_URL,
-        fetchFn: options?.fetchFn,
-        nowMs,
-      });
-      console.log(
-        `[Cloudflare Cron] Apify due-poll summary: evaluated=${apifyPollSummary.sourcesEvaluated}, triggered=${apifyPollSummary.triggered}, skipped=${apifyPollSummary.skippedPausedOrRecent}, failed=${apifyPollSummary.failed}`
       );
     }
 
