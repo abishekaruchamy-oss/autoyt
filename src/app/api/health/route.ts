@@ -1,5 +1,6 @@
 import { NextResponse } from 'next/server';
 import { Repository } from '@/server/db/repository';
+import { getEffectiveDailyLimitFromSettings } from '@/lib/publishingSchedule';
 import {
   isDriveConnected,
   isYouTubeConnected,
@@ -9,14 +10,17 @@ import { NO_STORE_HEADERS, sanitizeErrorMessage } from '@/lib/security';
 
 export async function GET() {
   try {
-    const automation = await Repository.getAutomationSettings();
-    const profiles = await Repository.getMonitoredProfiles();
-    const [driveConnected, youtubeConnected, googleConnected, integrations] = await Promise.all([
-      isDriveConnected(),
-      isYouTubeConnected(),
-      isGoogleConnected(),
-      Repository.getIntegrations(),
-    ]);
+    const [automation, schedule, profiles, driveConnected, youtubeConnected, googleConnected, integrations] =
+      await Promise.all([
+        Repository.getAutomationSettings(),
+        Repository.getPublishingScheduleSettings(),
+        Repository.getMonitoredProfiles(),
+        isDriveConnected(),
+        isYouTubeConnected(),
+        isGoogleConnected(),
+        Repository.getIntegrations(),
+      ]);
+    const effectiveDailyLimit = getEffectiveDailyLimitFromSettings(schedule, automation);
 
     const uptime = process.uptime ? Math.round(process.uptime()) : 0;
     const memory = process.memoryUsage ? process.memoryUsage() : null;
@@ -60,6 +64,13 @@ export async function GET() {
           isRunning: isPassive ? false : automation.is_running,
           lastSuccessfulCheck: automation.last_successful_check,
           pollingIntervalMinutes: isPassive ? 0 : automation.polling_interval_minutes,
+          dailyTarget: effectiveDailyLimit,
+        },
+        publishing: {
+          scheduleEnabled: schedule.is_enabled,
+          dailyTarget: effectiveDailyLimit,
+          slots: schedule.slots,
+          minIntervalHours: schedule.min_interval_hours,
         },
       },
       {

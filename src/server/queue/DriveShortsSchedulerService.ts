@@ -29,6 +29,7 @@ import {
   DailyPublishingQuota,
   PublishingScheduleSettings,
 } from '@/types';
+export { buildScheduleForDailyTarget, isCronAlignedSlot } from '@/lib/publishingSchedule';
 
 export const PUBLISHING_SLOTS_IST = [
   '12:00',

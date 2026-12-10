@@ -20,6 +20,15 @@ import {
 import { PublishingScheduleSettings } from '@/types';
 import { authFetch } from '@/lib/clientAuthFetch';
 import { formatIstTimestamp } from '@/lib/utils';
+import {
+  buildScheduleForDailyTarget,
+  DAILY_TARGET_PRESETS,
+  isCronAlignedSlot,
+} from '@/lib/publishingSchedule';
+
+interface PublishingSchedulePanelProps {
+  onUpdate?: () => void;
+}
 
 interface PublishingSummary {
   scheduled_slots_count: number;
@@ -49,7 +58,7 @@ const COMMON_TIMEZONES = [
   { value: 'Asia/Singapore', label: 'Asia/Singapore (SGT, UTC+8)' },
 ];
 
-export function PublishingSchedulePanel() {
+export function PublishingSchedulePanel({ onUpdate }: PublishingSchedulePanelProps = {}) {
   const [settings, setSettings] = useState<PublishingScheduleSettings | null>(null);
   const [summary, setSummary] = useState<PublishingSummary | null>(null);
   const [loading, setLoading] = useState(true);
@@ -104,49 +113,16 @@ export function PublishingSchedulePanel() {
     loadData();
   }, []);
 
-  const handleAutoGenerateSlots = () => {
+  const applyDailyTargetPreset = (target: number) => {
     setFeedback(null);
-    if (dailyTarget <= 1) {
-      setSlots(['12:00']);
-      return;
-    }
-    if (dailyTarget === 2 && minInterval <= 6.5) {
-      setSlots(['12:00', '18:30']);
-      return;
-    }
-    const minStepMin = Math.max(15, Math.ceil((minInterval || 0) * 60));
-    const startMin = 9 * 60; // 09:00
-    const endMin = 23 * 60 + 45; // 23:45 max bound when min interval requires wide spacing
-    const preferredSpan = 21 * 60 - startMin;
-    const maxSpan = endMin - startMin;
-    const neededMin = (dailyTarget - 1) * minStepMin;
+    const built = buildScheduleForDailyTarget(target);
+    setDailyTarget(built.daily_target);
+    setSlots(built.slots);
+    setMinInterval(built.min_interval_hours);
+  };
 
-    if (neededMin > 23 * 60 + 45) {
-      setFeedback({
-        type: 'error',
-        message: `Cannot fit ${dailyTarget} slots per day with a ${minInterval}h minimum interval.`,
-      });
-      return;
-    }
-
-    const effectiveStart = neededMin > maxSpan ? 0 : startMin;
-    const availableSpan = neededMin > maxSpan ? 23 * 60 + 45 : neededMin > preferredSpan ? maxSpan : preferredSpan;
-    const step = Math.max(minStepMin, Math.floor(availableSpan / (dailyTarget - 1)));
-    const newSlots: string[] = [];
-    for (let i = 0; i < dailyTarget; i++) {
-      const totalMin = effectiveStart + i * step;
-      if (totalMin >= 24 * 60) {
-        setFeedback({
-          type: 'error',
-          message: `Cannot fit ${dailyTarget} slots per day with a ${minInterval}h minimum interval.`,
-        });
-        return;
-      }
-      const h = Math.floor(totalMin / 60);
-      const m = totalMin % 60;
-      newSlots.push(`${String(h).padStart(2, '0')}:${String(m).padStart(2, '0')}`);
-    }
-    setSlots(newSlots);
+  const handleAutoGenerateSlots = () => {
+    applyDailyTargetPreset(dailyTarget);
   };
 
   const handleSlotChange = (index: number, value: string) => {
@@ -191,6 +167,7 @@ export function PublishingSchedulePanel() {
       if (data.success) {
         setFeedback({ type: 'success', message: data.message });
         await loadData();
+        onUpdate?.();
       } else {
         setFeedback({ type: 'error', message: data.error || 'Failed to save settings.' });
       }
@@ -212,6 +189,7 @@ export function PublishingSchedulePanel() {
       if (data.success) {
         setFeedback({ type: 'success', message: data.message });
         await loadData();
+        onUpdate?.();
       } else {
         setFeedback({ type: 'error', message: data.error || 'Failed to update schedule status.' });
       }
@@ -231,6 +209,7 @@ export function PublishingSchedulePanel() {
       if (data.success) {
         setFeedback({ type: 'success', message: data.message });
         await loadData();
+        onUpdate?.();
       } else {
         setFeedback({ type: 'error', message: data.error || 'No failed items to retry.' });
       }
@@ -476,20 +455,41 @@ export function PublishingSchedulePanel() {
             <label className="text-xs font-semibold text-zinc-300 flex items-center gap-1.5">
               <Sliders className="w-3.5 h-3.5 text-rose-400" /> Daily Target (Shorts/day)
             </label>
+            <div className="flex flex-wrap gap-1.5 pb-1" role="group" aria-label="Daily target quick presets">
+              {DAILY_TARGET_PRESETS.map((preset) => {
+                const isSelected = Number(dailyTarget) === preset;
+                return (
+                  <button
+                    key={preset}
+                    type="button"
+                    onClick={() => applyDailyTargetPreset(preset)}
+                    className={`px-2.5 py-1 rounded-lg text-[11px] font-semibold border transition ${
+                      isSelected
+                        ? 'bg-rose-600 text-white border-rose-500 shadow-sm'
+                        : 'bg-zinc-950 hover:bg-zinc-800 text-zinc-300 border-zinc-700'
+                    }`}
+                  >
+                    {preset} / day
+                  </button>
+                );
+              })}
+            </div>
             <input
               type="number"
               min={1}
-              max={100}
+              max={48}
               value={dailyTarget}
               onChange={(e) => {
-                const val = parseInt(e.target.value, 10) || 1;
-                setDailyTarget(val);
+                const parsed = parseInt(e.target.value, 10);
+                if (Number.isFinite(parsed) && parsed >= 1) {
+                  applyDailyTargetPreset(Math.min(48, parsed));
+                }
               }}
               className="w-full bg-zinc-950 border border-zinc-700 rounded-xl px-3.5 py-2.5 text-sm text-white focus:outline-none focus:ring-2 focus:ring-rose-500/40"
               required
             />
             <span className="text-[11px] text-zinc-500 block">
-              Default: 2 Shorts/day (Weekly: {dailyTarget * 7} Shorts).
+              Selecting a target auto-adjusts cron-aligned slots and min interval (Weekly: {dailyTarget * 7} Shorts).
             </span>
           </div>
 
@@ -560,6 +560,14 @@ export function PublishingSchedulePanel() {
             </div>
           </div>
 
+          {slots.some((s) => !isCronAlignedSlot(s)) && (
+            <div className="text-[11px] px-3 py-1.5 rounded-xl bg-amber-500/10 border border-amber-500/20 text-amber-300">
+              Custom time note: Worker cron runs every 30 min (<code className="font-mono">:00</code> /{' '}
+              <code className="font-mono">:30</code>), so off-grid slots publish at the next{' '}
+              <code className="font-mono">:00</code>/<code className="font-mono">:30</code> tick.
+            </div>
+          )}
+
           <div className="grid grid-cols-2 sm:grid-cols-4 md:grid-cols-6 gap-2.5">
             {slots.map((slot, index) => (
               <div
@@ -567,8 +575,11 @@ export function PublishingSchedulePanel() {
                 className="bg-zinc-950/80 border border-zinc-800 rounded-xl p-2.5 flex items-center justify-between gap-1.5"
               >
                 <div className="flex-1">
-                  <span className="text-[10px] text-zinc-500 block font-mono">
-                    Slot {index + 1}
+                  <span className="text-[10px] text-zinc-500 flex items-center justify-between gap-1 font-mono">
+                    <span>Slot {index + 1}</span>
+                    {!isCronAlignedSlot(slot) && (
+                      <span className="text-[9px] text-amber-400">next :00/:30</span>
+                    )}
                   </span>
                   <input
                     type="time"

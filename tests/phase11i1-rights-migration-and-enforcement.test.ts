@@ -319,7 +319,7 @@ async function runTests() {
       },
     ]);
     const schedTick = await SequentialSchedulerService.processBatchTick('sched_rights_block_1', {
-      nowMs: Date.UTC(2026, 11, 10, 12, 5, 0),
+      nowMs: Date.UTC(2028, 0, 15, 12, 5, 0),
     });
     check(
       schedTick.status === 'FAILED' &&

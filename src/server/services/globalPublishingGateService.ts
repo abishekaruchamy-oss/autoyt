@@ -2,6 +2,7 @@ import { Repository } from '../db/repository';
 import { DriveShortsSchedulerService, PublishingSlot } from '../queue/DriveShortsSchedulerService';
 import { GlobalDuplicatePreventionService } from './globalDuplicatePreventionService';
 import { AutomationSettings, DailyPublishingQuota, PublishingScheduleSettings } from '../../types';
+import { getEffectiveDailyLimitFromSettings } from '../../lib/publishingSchedule';
 
 export type PublishingSource =
   | 'DRIVE_SCHEDULER'
@@ -342,9 +343,7 @@ export class GlobalPublishingGateService {
       Repository.getAutomationSettings(),
     ]);
 
-    const scheduleCap = Math.max(1, Number(schedule.daily_target || 2));
-    const automationCap = Math.max(1, Number(automation.max_uploads_per_day || 2));
-    let dailyLimit = Math.min(scheduleCap, automationCap);
+    let dailyLimit = getEffectiveDailyLimitFromSettings(schedule, automation);
 
     if (typeof maxDailyOverride === 'number' && maxDailyOverride > 0) {
       dailyLimit = Math.min(dailyLimit, Math.floor(maxDailyOverride));

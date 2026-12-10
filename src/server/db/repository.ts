@@ -112,6 +112,7 @@ import {
   StandardPublicWebAdapter,
 } from '../monitoring/adapter';
 import crypto from 'node:crypto';
+import { getEffectiveDailyLimitFromSettings } from '@/lib/publishingSchedule';
 import { getD1Database, setD1Database, isD1Connected, D1Database } from './d1Client';
 
 export interface StoredGoogleCredentials {
@@ -3828,10 +3829,10 @@ export class Repository {
       }
     }
 
-    if (
-      !Number.isInteger(automation.max_uploads_per_day) ||
-      automation.max_uploads_per_day < 1
-    ) {
+    const schedule = await this.getPublishingScheduleSettings();
+    const effectiveDailyLimit = getEffectiveDailyLimitFromSettings(schedule, automation);
+
+    if (effectiveDailyLimit < 1) {
       blockingReasons.push('Daily YouTube upload cap must be at least 1.');
     }
 
@@ -3857,13 +3858,9 @@ export class Repository {
       blockingReasons.push('YouTube channel OAuth integration is not connected in Settings.');
     }
 
-    if (
-      Number.isInteger(automation.max_uploads_per_day) &&
-      automation.max_uploads_per_day >= 1 &&
-      dailyUploadsUsed >= automation.max_uploads_per_day
-    ) {
+    if (effectiveDailyLimit >= 1 && dailyUploadsUsed >= effectiveDailyLimit) {
       blockingReasons.push(
-        `Daily upload limit reached (${dailyUploadsUsed}/${automation.max_uploads_per_day} today).`
+        `Daily upload limit reached (${dailyUploadsUsed}/${effectiveDailyLimit} today).`
       );
     }
 
@@ -3875,7 +3872,7 @@ export class Repository {
       active_profile_configured: activeProfileConfigured,
       automation_enabled: automation.is_enabled,
       daily_uploads_used: dailyUploadsUsed,
-      daily_upload_limit: automation.max_uploads_per_day,
+      daily_upload_limit: effectiveDailyLimit,
       blocking_reasons: blockingReasons,
     };
   }
@@ -5907,9 +5904,24 @@ export class Repository {
           updated.updated_at
         )
         .run();
+
+      if (updates.daily_target !== undefined) {
+        try {
+          await d1
+            .prepare(`UPDATE automation_settings SET max_uploads_per_day = ?, updated_at = ? WHERE id = 'default'`)
+            .bind(updated.daily_target, updated.updated_at)
+            .run();
+        } catch {
+          // Safe fallback if automation_settings is absent in isolated unit tests
+        }
+      }
     }
 
     store.publishingScheduleSettings = { ...updated };
+    if (updates.daily_target !== undefined) {
+      store.automation.max_uploads_per_day = updated.daily_target;
+      store.automation.updated_at = updated.updated_at;
+    }
     return updated;
   }
 

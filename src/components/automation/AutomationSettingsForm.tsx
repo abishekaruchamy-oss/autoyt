@@ -281,7 +281,7 @@ export function AutomationSettingsForm({
             className="w-full bg-zinc-950 border border-zinc-800 rounded-xl px-4 py-3 text-xs text-white focus:outline-none focus:border-rose-500"
           />
           <span className="text-[11px] text-zinc-400 block">
-            Protects YouTube API quota (Approved operating cap: 2 Shorts/day).
+            Synchronized with your active Publishing Schedule Daily Target ({automation.max_uploads_per_day} Shorts/day).
           </span>
         </div>
 

@@ -1,5 +1,6 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { requireAdminApi } from '@/lib/auth';
+import { getEffectiveDailyLimitFromSettings } from '@/lib/publishingSchedule';
 import { NO_STORE_HEADERS, sanitizeAccountForApi, sanitizeErrorMessage } from '@/lib/security';
 import { Repository } from '@/server/db/repository';
 import { AutomationSettings } from '@/types';
@@ -9,15 +10,19 @@ export async function GET(request: NextRequest) {
   if (authError) return authError;
 
   try {
-    const [automation, activeAccount, readiness] = await Promise.all([
+    const [automation, schedule, activeAccount, readiness] = await Promise.all([
       Repository.getAutomationSettings(),
+      Repository.getPublishingScheduleSettings(),
       Repository.getActiveAccount(),
       Repository.evaluateExecutionReadiness(),
     ]);
+    const effectiveDailyLimit = getEffectiveDailyLimitFromSettings(schedule, automation);
     return NextResponse.json(
       {
         success: true,
         automation,
+        publishing_schedule: schedule,
+        effective_daily_limit: effectiveDailyLimit,
         readiness,
         is_production: process.env.NODE_ENV === 'production',
         is_staging:

@@ -5,8 +5,8 @@ import { Repository } from '@/server/db/repository';
 import {
   DriveShortsSchedulerService,
   validatePublishingSchedule,
-  generatePublishingSlots,
 } from '@/server/queue/DriveShortsSchedulerService';
+import { buildScheduleForDailyTarget } from '@/lib/publishingSchedule';
 import { DriveFifoQueueService } from '@/server/queue/DriveFifoQueueService';
 
 export const runtime = 'nodejs';
@@ -84,16 +84,22 @@ export async function POST(request: NextRequest) {
       dailyTarget = Math.round(body.daily_target);
     }
 
+    const hasExplicitSlots = Array.isArray(body.slots) && body.slots.length > 0;
+    const shouldAutoBuild = !hasExplicitSlots && (Boolean(body.auto_generate_slots) || body.daily_target !== undefined);
+    const builtSchedule = shouldAutoBuild ? buildScheduleForDailyTarget(dailyTarget) : null;
+
     const minInterval =
       typeof body.min_interval_hours === 'number' && body.min_interval_hours >= 0
         ? body.min_interval_hours
+        : builtSchedule
+        ? builtSchedule.min_interval_hours
         : current.min_interval_hours;
 
     let slots = current.slots;
-    if (Array.isArray(body.slots) && body.slots.length > 0) {
-      slots = body.slots;
-    } else if (body.auto_generate_slots || body.daily_target !== undefined) {
-      slots = generatePublishingSlots(dailyTarget, 12, minInterval);
+    if (hasExplicitSlots) {
+      slots = body.slots as string[];
+    } else if (builtSchedule) {
+      slots = builtSchedule.slots;
     }
 
     // Validate slots count and schedule rules
@@ -159,11 +165,14 @@ export async function POST(request: NextRequest) {
         typeof body.apply_to_new === 'boolean' ? body.apply_to_new : current.apply_to_new,
     });
 
+    const readiness = await Repository.evaluateExecutionReadiness();
+
     return NextResponse.json(
       {
         success: true,
         message: `Publishing settings saved successfully. Daily target: ${updated.daily_target} Shorts (${updated.slots.join(', ')} ${updated.timezone}).`,
         settings: updated,
+        readiness,
       },
       { headers: NO_STORE_HEADERS }
     );

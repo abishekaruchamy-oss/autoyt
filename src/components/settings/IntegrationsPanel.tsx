@@ -896,7 +896,7 @@ export function IntegrationsPanel({
                 <span className="text-zinc-400">AutoShorts Daily Cap:</span>
                 <span className="font-semibold text-zinc-200">
                   {readiness ? `${readiness.daily_uploads_used} / ` : ''}
-                  {automation.max_uploads_per_day} uploads/day
+                  {readiness?.daily_upload_limit ?? automation.max_uploads_per_day} uploads/day
                 </span>
               </div>
               <div className="flex justify-between gap-2">

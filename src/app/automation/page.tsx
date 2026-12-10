@@ -107,7 +107,7 @@ export default function AutomationPage() {
       )}
 
       {/* Configurable Publishing Schedule Panel */}
-      <PublishingSchedulePanel />
+      <PublishingSchedulePanel onUpdate={fetchData} />
 
       {/* Settings Form */}
       <AutomationSettingsForm

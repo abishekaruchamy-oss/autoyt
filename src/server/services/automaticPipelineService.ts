@@ -1091,8 +1091,15 @@ export class AutomaticPipelineService {
     }
 
     const allowTestOverride = Boolean(options?.ignoreScheduleGateForTest && !isProductionRuntime());
+    const overrideSchedule = allowTestOverride ? await Repository.getPublishingScheduleSettings() : null;
     const gate = allowTestOverride
-      ? { allowed: true, code: 'ALLOWED' as const, dailyLimit: 2, publishedToday: 0, reason: 'Explicit test override' }
+      ? {
+          allowed: true,
+          code: 'ALLOWED' as const,
+          dailyLimit: Math.max(2, Number(overrideSchedule?.daily_target || 2)),
+          publishedToday: 0,
+          reason: 'Explicit test override',
+        }
       : await GlobalPublishingGateService.evaluatePublishGate({ nowMs });
 
     // Allow pre-staging master_reels -> upload_jobs queueing during slot/cap holds while honoring explicit schedule PAUSED.
@@ -1107,6 +1114,7 @@ export class AutomaticPipelineService {
       };
     }
 
+    const queueCapacity = Math.max(2, Number(gate.dailyLimit || 2));
     const existingJobs = await Repository.getUploadJobs();
     const activeNonTerminalCount = existingJobs.filter(
       (j) =>
@@ -1117,8 +1125,8 @@ export class AutomaticPipelineService {
         (j.status as string) !== 'DUPLICATE_SKIPPED' &&
         j.rights_status !== 'RIGHTS_REJECTED'
     ).length;
-    const availableQueueSlots = Math.max(0, 2 - activeNonTerminalCount);
-    const maxBridge = Math.min(2, Math.max(0, options?.maxPerTick ?? 2), availableQueueSlots);
+    const availableQueueSlots = Math.max(0, queueCapacity - activeNonTerminalCount);
+    const maxBridge = Math.min(queueCapacity, Math.max(0, options?.maxPerTick ?? queueCapacity), availableQueueSlots);
     if (maxBridge <= 0) {
       return {
         evaluatedCount: 0,
@@ -1126,7 +1134,7 @@ export class AutomaticPipelineService {
         skippedDuplicateCount: 0,
         skippedIneligibleCount: 0,
         bridgedJobIds: [],
-        reason: `Active non-terminal upload_jobs backlog cap reached (${activeNonTerminalCount}/2).`,
+        reason: `Active non-terminal upload_jobs backlog cap reached (${activeNonTerminalCount}/${queueCapacity}).`,
       };
     }
 
