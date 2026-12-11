@@ -145,27 +145,49 @@ export default function DashboardPage() {
         </div>
 
         {/* Execution Readiness Guard Banner */}
-        {!metrics.readiness.ready_for_live_upload && (
-          <div className="p-4 rounded-2xl bg-amber-500/10 border border-amber-500/20 flex flex-col sm:flex-row sm:items-center justify-between gap-3 text-xs">
-            <div className="flex items-start gap-2.5 text-amber-200">
-              <ShieldAlert className="w-4 h-4 text-amber-400 shrink-0 mt-0.5" />
-              <div>
-                <span className="font-semibold text-amber-300 block">
-                  Live Automated Uploads Blocked Until Integrations Are Ready
-                </span>
-                <span className="text-amber-200/80">
-                  {metrics.readiness.blocking_reasons.join(' ')}
-                </span>
+        {!metrics.readiness.ready_for_live_upload &&
+          (metrics.readiness.integrations_ready && metrics.readiness.daily_quota_reached ? (
+            <div className="p-4 rounded-2xl bg-cyan-500/10 border border-cyan-500/20 flex flex-col sm:flex-row sm:items-center justify-between gap-3 text-xs">
+              <div className="flex items-start gap-2.5 text-cyan-100">
+                <ShieldAlert className="w-4 h-4 text-cyan-400 shrink-0 mt-0.5" />
+                <div>
+                  <span className="font-semibold text-cyan-300 block">
+                    Daily Publishing Target Met ({metrics.readiness.daily_uploads_used}/
+                    {metrics.readiness.daily_upload_limit} today) — Integrations Healthy
+                  </span>
+                  <span className="text-cyan-100/80">
+                    All Google Drive, YouTube, Apify, and profile monitoring connections are healthy. Next scheduled Short publishes tomorrow.
+                  </span>
+                </div>
               </div>
+              <Link
+                href="/automation"
+                className="self-start sm:self-auto px-3 py-1.5 rounded-xl bg-zinc-900 hover:bg-zinc-800 text-zinc-200 border border-zinc-700 font-semibold shrink-0"
+              >
+                Review Schedule
+              </Link>
             </div>
-            <Link
-              href="/settings"
-              className="self-start sm:self-auto px-3 py-1.5 rounded-xl bg-zinc-900 hover:bg-zinc-800 text-zinc-200 border border-zinc-700 font-semibold shrink-0"
-            >
-              Review Integrations
-            </Link>
-          </div>
-        )}
+          ) : (
+            <div className="p-4 rounded-2xl bg-amber-500/10 border border-amber-500/20 flex flex-col sm:flex-row sm:items-center justify-between gap-3 text-xs">
+              <div className="flex items-start gap-2.5 text-amber-200">
+                <ShieldAlert className="w-4 h-4 text-amber-400 shrink-0 mt-0.5" />
+                <div>
+                  <span className="font-semibold text-amber-300 block">
+                    Live Automated Uploads Blocked Until Integrations Are Ready
+                  </span>
+                  <span className="text-amber-200/80">
+                    {metrics.readiness.blocking_reasons.join(' ')}
+                  </span>
+                </div>
+              </div>
+              <Link
+                href="/settings"
+                className="self-start sm:self-auto px-3 py-1.5 rounded-xl bg-zinc-900 hover:bg-zinc-800 text-zinc-200 border border-zinc-700 font-semibold shrink-0"
+              >
+                Review Integrations
+              </Link>
+            </div>
+          ))}
 
         {/* OAuth Testing-Mode Renewal Countdown & Monitor Warning Banner */}
         {metrics.oauth_health &&
@@ -267,6 +289,7 @@ export default function DashboardPage() {
         <ActiveSourceCard
           activeAccount={metrics.active_account}
           allAccounts={allAccounts}
+          lastApifyPollAt={metrics.last_apify_poll_at}
           onAccountSwitched={fetchData}
         />
 
@@ -274,6 +297,7 @@ export default function DashboardPage() {
         <QuickControls
           automation={metrics.automation}
           readiness={metrics.readiness}
+          lastApifyPollAt={metrics.last_apify_poll_at}
           onUpdate={fetchData}
           onNotice={setNotice}
         />

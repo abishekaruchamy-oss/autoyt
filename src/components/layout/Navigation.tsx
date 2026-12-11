@@ -69,7 +69,11 @@ export function Navigation() {
           {NAV_ITEMS.map((item) => {
             const Icon = item.icon;
             const isActive =
-              item.href === '/' ? pathname === '/' : pathname.startsWith(item.href);
+              item.href === '/'
+                ? pathname === '/'
+                : item.href === '/accounts'
+                ? pathname.startsWith('/accounts') || pathname.startsWith('/profiles')
+                : pathname.startsWith(item.href);
 
             return (
               <Link

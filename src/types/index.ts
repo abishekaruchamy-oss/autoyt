@@ -343,6 +343,8 @@ export interface StorageMetrics {
 
 export interface ExecutionReadiness {
   ready_for_live_upload: boolean;
+  integrations_ready?: boolean;
+  daily_quota_reached?: boolean;
   google_drive_connected: boolean;
   youtube_connected: boolean;
   google_oauth_tokens_available: boolean;
@@ -384,6 +386,7 @@ export interface DashboardMetrics {
   readiness: ExecutionReadiness;
   storage: StorageMetrics;
   automation: AutomationSettings;
+  last_apify_poll_at?: string | null;
   recent_activity: ActivityLog[];
   ingestion?: UnifiedIngestionOverview;
   oauth_health?: GoogleOAuthHealthSummary;
@@ -1205,6 +1208,8 @@ export interface UnifiedIngestionJob {
   primaryFailureStatus?: string | null;
   apifyRunId?: string | null;
   fallbackCostUsd?: number | null;
+  isCatalogBacklog?: boolean;
+  sourceAuthorized?: boolean;
 }
 
 export interface UnifiedIngestionDuplicateEvent {
@@ -1303,6 +1308,7 @@ export interface UnifiedIngestionOverview {
     rejectedRightsCount?: number;
     legacyUnconfirmedJobsCount?: number;
     waitingAuthorizationJobsCount?: number;
+    sourceAuthorizedBacklogCount?: number;
   };
   apifyBudget: {
     hardMonthlyCeilingUsd: number;

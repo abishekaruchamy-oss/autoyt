@@ -10,12 +10,14 @@ export async function GET(request: NextRequest) {
   if (authError) return authError;
 
   try {
-    const [automation, schedule, activeAccount, readiness] = await Promise.all([
+    const [automation, schedule, activeAccount, profiles, readiness] = await Promise.all([
       Repository.getAutomationSettings(),
       Repository.getPublishingScheduleSettings(),
       Repository.getActiveAccount(),
+      Repository.getMonitoredProfiles(),
       Repository.evaluateExecutionReadiness(),
     ]);
+    const activeProfile = profiles.find((p) => p.is_active_source) || profiles[0] || null;
     const effectiveDailyLimit = getEffectiveDailyLimitFromSettings(schedule, automation);
     return NextResponse.json(
       {
@@ -23,6 +25,10 @@ export async function GET(request: NextRequest) {
         automation,
         publishing_schedule: schedule,
         effective_daily_limit: effectiveDailyLimit,
+        last_apify_poll_at:
+          activeProfile?.last_successful_check_at ||
+          activeProfile?.last_attempted_check_at ||
+          null,
         readiness,
         is_production: process.env.NODE_ENV === 'production',
         is_staging:

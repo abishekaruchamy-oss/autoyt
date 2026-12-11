@@ -75,7 +75,7 @@ export class OldVideosManagerService {
       if (reel.acquisition_status === 'PENDING' || reel.acquisition_status === 'STREAMING') {
         archivePendingCount++;
       }
-      if (reel.acquisition_status === 'ARCHIVED') {
+      if (reel.acquisition_status === 'ARCHIVED' || Boolean(reel.drive_file_id)) {
         archivedCount++;
       }
       if (reel.publishing_status === 'PUBLISHED') {

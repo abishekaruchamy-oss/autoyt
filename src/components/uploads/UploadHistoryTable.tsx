@@ -35,16 +35,41 @@ interface UploadHistoryTableProps {
   onNotice?: (notice: { type: 'success' | 'error' | 'warning'; message: string }) => void;
 }
 
+function isLikelyExpiredCdnUrl(src: string): boolean {
+  try {
+    const parsed = new URL(src);
+    const host = parsed.hostname.toLowerCase();
+    const isMetaCdn =
+      host.includes('cdninstagram.com') ||
+      host.includes('fbcdn.net') ||
+      host.includes('instagram.f');
+    if (!isMetaCdn) return false;
+    const oeHex = parsed.searchParams.get('oe');
+    if (oeHex) {
+      const expiresSec = parseInt(oeHex, 16);
+      if (Number.isFinite(expiresSec) && expiresSec * 1000 < Date.now()) {
+        return true;
+      }
+    }
+    return false;
+  } catch {
+    return false;
+  }
+}
+
 function ThumbnailImage({
   src,
   alt,
+  skipExpiredCheck,
 }: {
   src?: string | null;
   alt: string;
+  skipExpiredCheck?: boolean;
 }) {
   const [failed, setFailed] = useState(false);
+  const preExpired = Boolean(src && !skipExpiredCheck && isLikelyExpiredCdnUrl(src));
 
-  if (!src || failed) {
+  if (!src || failed || preExpired) {
     return (
       <div
         role="img"

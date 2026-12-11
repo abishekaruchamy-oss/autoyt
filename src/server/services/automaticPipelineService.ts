@@ -1036,10 +1036,13 @@ export class AutomaticPipelineService {
       jobId: job.id,
     });
     await Repository.updateMasterReelStatus(shortcode, {
+      acquisition_status: 'ARCHIVED',
       publishing_status: 'PUBLISHED',
       youtube_video_id: params.videoId,
       youtube_video_url: effectiveUrl,
       drive_file_id: job.drive_file_id || undefined,
+      rights_confirmed: Boolean(job.rights_confirmed),
+      rights_status: job.rights_confirmed ? 'RIGHTS_CONFIRMED' : undefined,
       published_at: new Date(params.nowMs).toISOString(),
       last_error: null,
     }).catch(() => false);

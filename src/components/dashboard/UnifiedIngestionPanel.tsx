@@ -559,7 +559,11 @@ export function UnifiedIngestionPanel({
               { label: 'Accepted', value: stages.urlAccepted, color: 'text-zinc-200' },
               { label: 'Metadata', value: stages.metadataExtracted, color: 'text-blue-300' },
               { label: 'Retrieved', value: stages.mediaRetrieved, color: 'text-indigo-300' },
-              { label: 'Archived', value: stages.videoArchived + stages.readyForPublishing, color: 'text-cyan-300' },
+              {
+                label: 'Drive Staged',
+                value: stages.videoArchived + stages.readyForPublishing,
+                color: 'text-cyan-300',
+              },
               { label: 'Published', value: stages.published, color: 'text-emerald-400' },
             ].map((st) => (
               <div key={st.label} className="p-2 rounded-lg bg-zinc-900 border border-zinc-800">
@@ -627,10 +631,12 @@ export function UnifiedIngestionPanel({
               <strong className="text-emerald-300">{rights.confirmedJobsCount}</strong>
               {(() => {
                 const activeWaiting = rights.waitingAuthorizationJobsCount ?? 0;
+                const catalogBacklog = rights.sourceAuthorizedBacklogCount ?? 0;
                 const legacyUnconfirmed =
                   rights.legacyUnconfirmedJobsCount ?? rights.unconfirmedJobsCount;
                 const parts: string[] = [];
                 if (activeWaiting > 0) parts.push(`${activeWaiting} awaiting auth`);
+                if (catalogBacklog > 0) parts.push(`${catalogBacklog} source-authorized backlog`);
                 if (legacyUnconfirmed > 0) parts.push(`${legacyUnconfirmed} legacy pre-11K`);
                 return parts.length > 0 ? ` (${parts.join(', ')})` : '';
               })()}
@@ -694,7 +700,7 @@ export function UnifiedIngestionPanel({
                       <span
                         className={`px-2 py-0.5 rounded-full text-[10px] font-semibold border ${getStageBadgeClass(job)}`}
                       >
-                        {job.stage.replace(/_/g, ' ')}
+                        {job.isCatalogBacklog ? 'QUEUED BACKLOG' : job.stage.replace(/_/g, ' ')}
                       </span>
                       <span className="font-mono text-[11px] text-white truncate max-w-[180px]">
                         {job.contentIdentifier}
@@ -708,6 +714,10 @@ export function UnifiedIngestionPanel({
                       (job.rightsConfirmed && job.rightsStatus !== 'RIGHTS_REJECTED') ? (
                         <span className="text-[10px] text-emerald-400 font-medium">
                           ✓ Rights Confirmed
+                        </span>
+                      ) : job.sourceAuthorized && job.stage !== 'FAILED' ? (
+                        <span className="text-[10px] text-cyan-300 font-medium">
+                          ✓ Source Authorized (Auto-Confirmed On Run)
                         </span>
                       ) : job.rightsStatus === 'RIGHTS_REJECTED' ? (
                         <span className="text-[10px] text-rose-400 font-medium">
@@ -745,7 +755,7 @@ export function UnifiedIngestionPanel({
                           {job.publishingMode === 'MANUAL_IMMEDIATE' ? 'Manual Immediate' : 'Scheduled Auto'}
                         </span>
                       )}
-                      {job.retryCount > 0 && (
+                      {job.retryCount > 0 && job.stage !== 'PUBLISHED' && (
                         <span className="text-[10px] text-amber-300 font-mono">
                           Retries: {job.retryCount}/{job.maxRetries}
                         </span>

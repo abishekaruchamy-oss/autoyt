@@ -518,6 +518,10 @@ export class PipelineService {
           youtube_video_url: ytResult.videoUrl,
           youtube_privacy_status: verifiedPrivacy,
           encrypted_youtube_upload_session_uri: finalSession ? encryptToken(finalSession) : null,
+          next_retry_at: null,
+          last_error_code: null,
+          last_error_message: null,
+          permanent_failure_reason: null,
           completed_at: new Date(options.nowMs ?? Date.now()).toISOString(),
           error_details: null,
         });
@@ -1991,6 +1995,10 @@ export class PipelineService {
         youtube_privacy_status: verifiedPrivacy,
         publishing_mode: options?.controlledOneTimeUpload ? 'MANUAL_IMMEDIATE' : (freshJob.publishing_mode || 'SCHEDULED'),
         encrypted_youtube_upload_session_uri: finalSession ? encryptToken(finalSession) : null,
+        next_retry_at: null,
+        last_error_code: null,
+        last_error_message: null,
+        permanent_failure_reason: null,
         completed_at: new Date(options?.nowMs ?? Date.now()).toISOString(),
         error_details: null,
       });
@@ -2023,6 +2031,9 @@ export class PipelineService {
           youtube_video_id: ytResult.videoId,
           youtube_video_url: ytResult.videoUrl,
           youtube_privacy_status: verifiedPrivacy,
+          rights_confirmed: Boolean(finalJob?.rights_confirmed ?? job.rights_confirmed),
+          rights_status: (finalJob?.rights_confirmed ?? job.rights_confirmed) ? 'RIGHTS_CONFIRMED' : undefined,
+          last_error: null,
         });
       } catch {
         // Master reel update optional for non-master jobs

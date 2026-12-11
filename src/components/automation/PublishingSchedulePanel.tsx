@@ -39,6 +39,8 @@ interface PublishingSummary {
   processing_count: number;
   failed_count: number;
   total_in_queue: number;
+  queued_jobs_count?: number;
+  active_jobs_count?: number;
   is_enabled: boolean;
   timezone: string;
   min_interval_hours: number;
@@ -347,13 +349,19 @@ export function PublishingSchedulePanel({ onUpdate }: PublishingSchedulePanelPro
 
           <div className="bg-zinc-950/70 border border-zinc-800/80 rounded-xl p-3">
             <span className="text-[11px] text-zinc-400 block font-medium">Pending Queue</span>
-            <div className="text-lg font-bold text-cyan-400 mt-1">{summary.pending_count}</div>
-            <span className="text-[10px] text-zinc-500 mt-0.5 block">Archived in Drive</span>
+            <div className="text-lg font-bold text-cyan-400 mt-1">
+              {summary.pending_count + (summary.queued_jobs_count ?? 0)}
+            </div>
+            <span className="text-[10px] text-zinc-500 mt-0.5 block">
+              {summary.pending_count} Drive · {summary.queued_jobs_count ?? 0} Queued
+            </span>
           </div>
 
           <div className="bg-zinc-950/70 border border-zinc-800/80 rounded-xl p-3">
             <span className="text-[11px] text-zinc-400 block font-medium">Processing</span>
-            <div className="text-lg font-bold text-purple-400 mt-1">{summary.processing_count}</div>
+            <div className="text-lg font-bold text-purple-400 mt-1">
+              {summary.processing_count + (summary.active_jobs_count ?? 0)}
+            </div>
             <span className="text-[10px] text-zinc-500 mt-0.5 block">Active lease</span>
           </div>
 
@@ -530,7 +538,7 @@ export function PublishingSchedulePanel({ onUpdate }: PublishingSchedulePanelPro
               required
             />
             <span className="text-[11px] text-zinc-500 block">
-              Default: 6.0 hours between consecutive uploads.
+              Minimum {minInterval}h gap enforced between consecutive uploads (2/day default: 6h).
             </span>
           </div>
         </div>

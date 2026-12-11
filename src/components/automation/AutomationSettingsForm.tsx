@@ -19,6 +19,7 @@ import { authFetch } from '@/lib/clientAuthFetch';
 interface AutomationSettingsFormProps {
   automation: AutomationSettings;
   accounts: InstagramAccount[];
+  lastApifyPollAt?: string | null;
   isStaging?: boolean;
   onUpdate: () => void;
 }
@@ -35,6 +36,7 @@ const POLLING_OPTIONS = [
 export function AutomationSettingsForm({
   automation,
   accounts,
+  lastApifyPollAt,
   isStaging = false,
   onUpdate,
 }: AutomationSettingsFormProps) {
@@ -199,9 +201,12 @@ export function AutomationSettingsForm({
         <div className="flex items-center gap-2.5">
           <Clock className="w-4 h-4 text-purple-400 shrink-0" />
           <div>
-            <span className="text-zinc-400 block text-[10px] uppercase font-semibold">Last Polled</span>
-            <span className="text-zinc-200 font-bold">
+            <span className="text-zinc-400 block text-[10px] uppercase font-semibold">Last Cron Tick</span>
+            <span className="text-zinc-200 font-bold block">
               {formatRelativeTime(automation.last_successful_check)}
+            </span>
+            <span className="text-[10px] text-zinc-500 block">
+              Apify poll: {lastApifyPollAt ? formatRelativeTime(lastApifyPollAt) : 'Never'}
             </span>
           </div>
         </div>

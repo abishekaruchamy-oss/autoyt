@@ -25,6 +25,7 @@ export async function GET(request: NextRequest) {
       Repository.getAccounts(),
       Repository.evaluateExecutionReadiness(),
     ]);
+    integrations.youtube.default_visibility = automation.default_visibility;
 
     let driveQuotaError: string | null = null;
     if (integrations.google_drive.connected) {

@@ -17,6 +17,7 @@ import {
   DriveUploadRecord,
   MasterReel,
   OperatorRightsDeclaration,
+  SourceAuthorization,
   UnifiedAcquisitionStage,
   UnifiedIngestionDuplicateEvent,
   UnifiedIngestionJob,
@@ -28,7 +29,7 @@ import {
 import { Repository } from '../db/repository';
 import { GlobalDuplicatePreventionService } from '../services/globalDuplicatePreventionService';
 import { MAX_APIFY_MONTHLY_BUDGET_USD } from '../services/apifyService';
-import { evaluatePerReelRights } from '../services/rightsPolicyService';
+import { evaluatePerReelRights, evaluateSourceAuthorizationMatch } from '../services/rightsPolicyService';
 
 export interface SubmissionStageSummary {
   urlAccepted: boolean;
@@ -349,6 +350,7 @@ export function normalizeUploadJob(
   options: {
     profileUsernames: Set<string>;
     rightsDeclaration: OperatorRightsDeclaration | null;
+    sourceAuthorizations?: SourceAuthorization[];
   }
 ): UnifiedIngestionJob {
   const mapped = mapUploadJobStage(job);
@@ -363,12 +365,28 @@ export function normalizeUploadJob(
     : 'DIRECT_REEL_URL';
   const rightsEval = evaluatePerReelRights(job);
   const rightsConfirmed = rightsEval.allowed;
+  const sourceAuthMatch =
+    !rightsConfirmed &&
+    options.sourceAuthorizations &&
+    options.sourceAuthorizations.length > 0 &&
+    job.rights_status !== 'RIGHTS_REJECTED'
+      ? evaluateSourceAuthorizationMatch({
+          handle: job.account_username,
+          authorizations: options.sourceAuthorizations,
+        })
+      : { authorized: false };
+  const sourceAuthorized = Boolean(rightsConfirmed || sourceAuthMatch.authorized);
   const aiVerified =
     job.ai_generation_status === 'COMPLETED' && job.ai_originality_status === 'PASSED';
+  const isQueuedAwaitingTurn =
+    (job.status === 'RECEIVED' || job.status === 'VALIDATING_URL' || job.status === 'CHECKING_RIGHTS_POLICY') &&
+    sourceAuthorized;
   const publishingBlockers: string[] = [];
-  if (!job.drive_file_id) publishingBlockers.push('Drive archive missing');
-  if (!rightsConfirmed) publishingBlockers.push(rightsEval.code);
-  if (!aiVerified) publishingBlockers.push(`AI originality ${job.ai_originality_status || 'PENDING'}`);
+  if (!isQueuedAwaitingTurn) {
+    if (!job.drive_file_id) publishingBlockers.push('Drive archive missing');
+    if (!rightsConfirmed && !sourceAuthorized) publishingBlockers.push(rightsEval.code);
+    if (!aiVerified && job.drive_file_id) publishingBlockers.push(`AI originality ${job.ai_originality_status || 'PENDING'}`);
+  }
   if (job.youtube_video_id) publishingBlockers.push('Already published');
 
   let stageMeta: {
@@ -406,9 +424,12 @@ export function normalizeUploadJob(
     acquisitionStatus: mapped.acquisitionStatus,
     stage: mapped.stage,
     rightsConfirmed,
+    sourceAuthorized,
     rightsProvenance:
       rightsEval.code === 'RIGHTS_CONFIRMED'
         ? job.rights_evidence || 'Explicit per-Reel rights confirmed'
+        : sourceAuthorized
+        ? 'Source Authorized (Auto-confirmed on run)'
         : rightsEval.code === 'RIGHTS_REJECTED'
         ? 'Per-Reel rights rejected'
         : 'Pending explicit per-Reel rights review',
@@ -470,10 +491,34 @@ export function normalizeUploadJob(
 
 export function normalizeMasterReel(
   reel: MasterReel,
-  options: { rightsDeclaration: OperatorRightsDeclaration | null }
+  options: {
+    rightsDeclaration: OperatorRightsDeclaration | null;
+    sourceAuthorizations?: SourceAuthorization[];
+  }
 ): UnifiedIngestionJob {
+  const masterRightsEval = evaluatePerReelRights(reel);
+  const masterRightsConfirmed = masterRightsEval.allowed;
+  const sourceAuthMatch =
+    !masterRightsConfirmed &&
+    options.sourceAuthorizations &&
+    options.sourceAuthorizations.length > 0 &&
+    reel.rights_status !== 'RIGHTS_REJECTED'
+      ? evaluateSourceAuthorizationMatch({
+          handle: reel.source_username,
+          sourceId: reel.source_id,
+          authorizations: options.sourceAuthorizations,
+        })
+      : { authorized: false };
+  const sourceAuthorized = Boolean(masterRightsConfirmed || sourceAuthMatch.authorized);
+  const isUnqueuedPendingBacklog =
+    sourceAuthorized &&
+    reel.publishing_status === 'PENDING' &&
+    !reel.youtube_video_id &&
+    (reel.acquisition_status === 'PENDING' || reel.acquisition_status === 'URL_EXPIRED');
+
   let stage: UnifiedAcquisitionStage = 'METADATA_EXTRACTED';
   let processingStatus: UnifiedProcessingStatus = 'PENDING';
+  let acquisitionStatusLabel = `${reel.discovery_workflow}:${reel.acquisition_status}`;
 
   if (reel.publishing_status === 'PUBLISHED' && reel.youtube_video_id) {
     stage = 'PUBLISHED';
@@ -482,15 +527,19 @@ export function normalizeMasterReel(
     stage = 'BLOCKED_OR_WAITING';
     processingStatus = 'DUPLICATE_BLOCKED';
   } else if (reel.acquisition_status === 'ARCHIVED') {
-    stage =
-      reel.publishing_status === 'PROCESSING'
-        ? 'READY_FOR_PUBLISHING'
-        : 'READY_FOR_PUBLISHING';
+    stage = 'READY_FOR_PUBLISHING';
     processingStatus =
       reel.publishing_status === 'PROCESSING' ? 'PUBLISHING' : 'ARCHIVED_DRIVE';
   } else if (reel.acquisition_status === 'STREAMING') {
     stage = 'MEDIA_RETRIEVED';
     processingStatus = 'RESOLVING';
+  } else if (isUnqueuedPendingBacklog) {
+    stage = 'URL_ACCEPTED';
+    processingStatus = 'PENDING';
+    acquisitionStatusLabel =
+      reel.acquisition_status === 'URL_EXPIRED'
+        ? 'CATALOG_BACKLOG_URL_REFRESH'
+        : 'CATALOG_BACKLOG_QUEUED';
   } else if (reel.acquisition_status === 'URL_EXPIRED') {
     stage = 'BLOCKED_OR_WAITING';
     processingStatus = 'WAITING_MEDIA';
@@ -502,15 +551,14 @@ export function normalizeMasterReel(
     processingStatus = 'FAILED';
   }
 
-  const masterRightsEval = evaluatePerReelRights(reel);
-  const masterRightsConfirmed = masterRightsEval.allowed;
   const masterAiVerified =
     reel.ai_generation_status === 'COMPLETED' && reel.ai_originality_status === 'PASSED';
   const masterBlockers: string[] = [];
-  if (!reel.drive_file_id) masterBlockers.push('Drive archive missing');
-  if (!masterRightsConfirmed) masterBlockers.push(masterRightsEval.code);
-  if (!masterAiVerified) masterBlockers.push(`AI originality ${reel.ai_originality_status || 'PENDING'}`);
-  if (reel.youtube_video_id) masterBlockers.push('Already published');
+  if (!isUnqueuedPendingBacklog && !(reel.publishing_status === 'PUBLISHED' && reel.youtube_video_id)) {
+    if (!reel.drive_file_id) masterBlockers.push('Drive archive missing');
+    if (!masterRightsConfirmed && !sourceAuthorized) masterBlockers.push(masterRightsEval.code);
+    if (!masterAiVerified) masterBlockers.push(`AI originality ${reel.ai_originality_status || 'PENDING'}`);
+  }
 
   return {
     id: reel.id,
@@ -519,12 +567,16 @@ export function normalizeMasterReel(
     contentIdentifier: reel.shortcode,
     submittedAt: reel.created_at,
     updatedAt: reel.updated_at,
-    acquisitionStatus: `${reel.discovery_workflow}:${reel.acquisition_status}`,
+    acquisitionStatus: acquisitionStatusLabel,
     stage,
     rightsConfirmed: masterRightsConfirmed,
+    sourceAuthorized,
+    isCatalogBacklog: isUnqueuedPendingBacklog,
     rightsProvenance:
       masterRightsEval.code === 'RIGHTS_CONFIRMED'
         ? reel.rights_evidence || 'Explicit per-Reel rights confirmed'
+        : sourceAuthorized
+        ? 'Source Authorized (Auto-confirmed when queued)'
         : masterRightsEval.code === 'RIGHTS_REJECTED'
         ? 'Per-Reel rights rejected'
         : 'Pending explicit per-Reel rights review',
@@ -689,6 +741,7 @@ export class UnifiedIngestionService {
       activities,
       registryRecords,
       publishingSchedule,
+      sourceAuthorizations,
     ] = await Promise.all([
       Repository.getDriveQueueItems(),
       Repository.getDriveUploadRecords(),
@@ -704,6 +757,7 @@ export class UnifiedIngestionService {
       Repository.getActivityLogs(40),
       Repository.getUploadRegistryBridgeRecords(),
       Repository.getPublishingScheduleSettings(),
+      Repository.listSourceAuthorizations(),
     ]);
 
     const rightsActive = rightsDecl?.status === 'ACTIVE';
@@ -725,14 +779,23 @@ export class UnifiedIngestionService {
       })
     );
     const uploadNormalized = uploadJobs.map((job) =>
-      normalizeUploadJob(job, { profileUsernames, rightsDeclaration: rightsDecl })
+      normalizeUploadJob(job, {
+        profileUsernames,
+        rightsDeclaration: rightsDecl,
+        sourceAuthorizations,
+      })
     );
     const seenFingerprints = new Set<string>([
       ...driveNormalized.map((j) => j.duplicateFingerprint),
       ...uploadNormalized.map((j) => j.duplicateFingerprint),
     ]);
     const masterNormalized = masterReels
-      .map((reel) => normalizeMasterReel(reel, { rightsDeclaration: rightsDecl }))
+      .map((reel) =>
+        normalizeMasterReel(reel, {
+          rightsDeclaration: rightsDecl,
+          sourceAuthorizations,
+        })
+      )
       .filter((j) => !seenFingerprints.has(j.duplicateFingerprint));
 
     const allJobs = [...driveNormalized, ...uploadNormalized, ...masterNormalized].sort(
@@ -887,7 +950,9 @@ export class UnifiedIngestionService {
         waitingMedia: stageJobs.filter((j) => j.stage === 'BLOCKED_OR_WAITING').length,
         duplicateBlocked: duplicatesTotal,
         failed: stageJobs.filter((j) => j.stage === 'FAILED').length,
-        retrying: stageJobs.filter((j) => j.retryCount > 0 && !['PUBLISHED', 'SKIPPED'].includes(j.stage)).length,
+        retrying: stageJobs.filter(
+          (j) => j.retryCount > 0 && !['PUBLISHED', 'SKIPPED', 'FAILED'].includes(j.stage)
+        ).length,
         skipped: stageJobs.filter((j) => j.stage === 'SKIPPED').length,
         ambiguous: stageJobs.filter((j) => j.stage === 'AMBIGUOUS').length,
       },
@@ -897,21 +962,26 @@ export class UnifiedIngestionService {
       },
       failuresAndRetries: {
         failedCount: stageJobs.filter((j) => j.stage === 'FAILED').length,
-        retryingCount: stageJobs.filter((j) => j.retryCount > 0 && j.stage !== 'PUBLISHED').length,
+        retryingCount: stageJobs.filter(
+          (j) => j.retryCount > 0 && !['PUBLISHED', 'SKIPPED', 'FAILED'].includes(j.stage)
+        ).length,
         awaitingMediaCount: stageJobs.filter((j) => j.stage === 'BLOCKED_OR_WAITING').length,
         ambiguousCount: stageJobs.filter((j) => j.stage === 'AMBIGUOUS').length,
       },
       rights: (() => {
         const unconfirmedJobs = allJobs.filter((j) => !j.rightsConfirmed);
-        const waitingAuthCount = uploadJobs.filter(
-          (j) =>
-            j.status === 'WAITING_FOR_AUTHORIZATION' ||
-            (!j.rights_confirmed &&
-              j.status !== 'COMPLETED' &&
-              j.status !== 'FAILED' &&
-              j.status !== 'PERMANENTLY_FAILED')
+        const sourceAuthorizedBacklogCount = masterNormalized.filter(
+          (j) => Boolean(j.isCatalogBacklog && j.sourceAuthorized)
         ).length;
-        const legacyUnconfirmedCount = Math.max(0, unconfirmedJobs.length - waitingAuthCount);
+        const waitingAuthCount = uploadNormalized.filter(
+          (j) =>
+            !j.rightsConfirmed &&
+            !['PUBLISHED', 'FAILED', 'SKIPPED'].includes(j.stage) &&
+            !j.sourceAuthorized
+        ).length;
+        const legacyUnconfirmedCount = uploadNormalized.filter(
+          (j) => !j.rightsConfirmed && ['PUBLISHED', 'FAILED', 'SKIPPED'].includes(j.stage)
+        ).length;
         return {
           standingActive: rightsActive,
           policyVersion: rightsDecl?.policy_version || null,
@@ -924,6 +994,7 @@ export class UnifiedIngestionService {
           rejectedRightsCount: allJobs.filter((j) => j.rightsStatus === 'RIGHTS_REJECTED').length,
           legacyUnconfirmedJobsCount: legacyUnconfirmedCount,
           waitingAuthorizationJobsCount: waitingAuthCount,
+          sourceAuthorizedBacklogCount,
         };
       })(),
       apifyBudget: {

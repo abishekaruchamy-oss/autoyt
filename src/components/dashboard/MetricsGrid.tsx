@@ -86,11 +86,11 @@ export function MetricsGrid({ metrics }: MetricsGridProps) {
         </div>
       </div>
 
-      {/* 3. Total Reels Detected */}
+      {/* 3. Total Pipeline Jobs */}
       <div className="bg-zinc-900/60 border border-zinc-800 rounded-2xl p-5 hover:border-zinc-700 transition-all flex flex-col justify-between">
         <div className="flex items-center justify-between">
           <span className="text-xs font-semibold uppercase tracking-wider text-zinc-400">
-            Reels Detected
+            Pipeline Jobs
           </span>
           <div className="w-8 h-8 rounded-lg bg-purple-500/10 text-purple-400 flex items-center justify-center">
             <Film className="w-4 h-4" />
@@ -240,10 +240,10 @@ export function MetricsGrid({ metrics }: MetricsGridProps) {
               }}
             />
           </div>
-          <span className="text-[11px] text-zinc-400 mt-2 block truncate">
+          <span className="text-[11px] text-zinc-400 mt-2 block leading-snug">
             {!metrics.storage.connected
-              ? `Target: "${metrics.storage.folder_name}" • Stored videos: N/A`
-              : `Target: "${metrics.storage.folder_name}" (${metrics.storage.reels_stored ?? 0} videos stored)`}
+              ? `Folder: "${metrics.storage.folder_name}" • Stored videos: N/A`
+              : `Folder: "${metrics.storage.folder_name}" (${metrics.storage.reels_stored ?? 0} videos)`}
           </span>
         </div>
       </div>

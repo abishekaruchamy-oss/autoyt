@@ -19,12 +19,14 @@ import { formatRelativeTime } from '@/lib/utils';
 interface ActiveSourceCardProps {
   activeAccount: InstagramAccount | null;
   allAccounts: InstagramAccount[];
+  lastApifyPollAt?: string | null;
   onAccountSwitched: () => void;
 }
 
 export function ActiveSourceCard({
   activeAccount,
   allAccounts,
+  lastApifyPollAt,
   onAccountSwitched,
 }: ActiveSourceCardProps) {
   const [switching, setSwitching] = useState(false);
@@ -114,7 +116,9 @@ export function ActiveSourceCard({
             <div className="flex flex-wrap items-center gap-4 text-xs text-zinc-400">
               <div className="flex items-center gap-1 text-zinc-400">
                 <Clock className="w-3 h-3 text-zinc-500" />
-                <span>Last Polled: {formatRelativeTime(activeAccount.last_synced_at)}</span>
+                <span>
+                  Last Apify Poll: {formatRelativeTime(lastApifyPollAt || activeAccount.last_synced_at)}
+                </span>
               </div>
               <div className="flex items-center gap-1 text-emerald-400">
                 <ShieldCheck className="w-3.5 h-3.5" />

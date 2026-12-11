@@ -19,6 +19,7 @@ import {
   ShieldCheck,
 } from 'lucide-react';
 import { fetchJsonWithTimeout } from '@/lib/apiClient';
+import { formatApifyUsd } from '@/lib/utils';
 import {
   OldVideosDashboardSummary,
   OldVideosPublishingSettings,
@@ -28,6 +29,15 @@ import {
 
 function OldVideosContent() {
   const [summary, setSummary] = useState<OldVideosDashboardSummary | null>(null);
+  const [publishingSchedule, setPublishingSchedule] = useState<{
+    dailyTarget: number;
+    slots: string[];
+    timezone: string;
+  } | null>(null);
+  const [apifyBudget, setApifyBudget] = useState<{
+    monthlySpentUsd: number;
+    hardMonthlyCeilingUsd: number;
+  } | null>(null);
   const [sources, setSources] = useState<InstagramSource[]>([]);
   const [selectedSourceId, setSelectedSourceId] = useState<string>('');
   const [cursor, setCursor] = useState<HistoricalBackfillCursor | null>(null);
@@ -47,9 +57,13 @@ function OldVideosContent() {
     try {
       setLoading(true);
       const [sumRes, srcRes] = await Promise.all([
-        fetchJsonWithTimeout<{ success: boolean; summary?: OldVideosDashboardSummary; error?: string }>(
-          '/api/old-videos/summary'
-        ),
+        fetchJsonWithTimeout<{
+          success: boolean;
+          summary?: OldVideosDashboardSummary;
+          publishingSchedule?: { dailyTarget: number; slots: string[]; timezone: string };
+          apifyBudget?: { monthlySpentUsd: number; hardMonthlyCeilingUsd: number };
+          error?: string;
+        }>('/api/old-videos/summary'),
         fetchJsonWithTimeout<{ success: boolean; sources?: InstagramSource[]; error?: string }>(
           '/api/sources/instagram'
         ),
@@ -57,6 +71,12 @@ function OldVideosContent() {
 
       if (sumRes.ok && sumRes.data?.summary) {
         setSummary(sumRes.data.summary);
+        if (sumRes.data.publishingSchedule) {
+          setPublishingSchedule(sumRes.data.publishingSchedule);
+        }
+        if (sumRes.data.apifyBudget) {
+          setApifyBudget(sumRes.data.apifyBudget);
+        }
         const s = sumRes.data.summary.settings;
         setIsPublishingEnabled(s.is_historical_publishing_enabled);
         setStrategy(s.publishing_strategy);
@@ -391,10 +411,12 @@ function OldVideosContent() {
               <span className="text-zinc-400">Batches Processed:</span>
               <span className="text-zinc-200">{cursor?.current_batch_count || 0}</span>
             </div>
-            <div className="flex justify-between items-center">
-              <span className="text-zinc-400">Accumulated Cost:</span>
-              <span className="font-semibold text-amber-400">
-                ${(cursor?.accumulated_cost_usd || 0).toFixed(4)} / ${(cursor?.max_cost_limit_usd || 5.0).toFixed(2)}
+            <div className="flex justify-between items-center gap-2">
+              <span className="text-zinc-400">Backfill Cost / Account Total:</span>
+              <span className="font-semibold text-amber-400 text-right">
+                {formatApifyUsd(cursor?.accumulated_cost_usd || 0)} backfill •{' '}
+                {formatApifyUsd(apifyBudget?.monthlySpentUsd ?? 0)} / $
+                {(apifyBudget?.hardMonthlyCeilingUsd ?? cursor?.max_cost_limit_usd ?? 5.0).toFixed(2)}
               </span>
             </div>
           </div>
@@ -491,13 +513,25 @@ function OldVideosContent() {
               <input
                 type="number"
                 min="1"
-                max="2"
+                max={Math.max(2, publishingSchedule?.dailyTarget || 2)}
                 value={maxPerDay}
-                onChange={(e) => setMaxPerDay(Math.min(2, Math.max(1, parseInt(e.target.value, 10) || 1)))}
+                onChange={(e) =>
+                  setMaxPerDay(
+                    Math.min(
+                      Math.max(2, publishingSchedule?.dailyTarget || 2),
+                      Math.max(1, parseInt(e.target.value, 10) || 1)
+                    )
+                  )
+                }
                 className="w-full px-3.5 py-2.5 rounded-xl text-xs bg-zinc-950 border border-zinc-800 text-white focus:outline-none focus:border-rose-500"
               />
               <span className="text-[10px] text-zinc-500 mt-1 block">
-                Global publishing gate strictly enforces max 2 Shorts/day across all pipelines (12:00 &amp; 18:30 IST).
+                Global publishing gate enforces max {publishingSchedule?.dailyTarget ?? 2} Shorts/day across all pipelines (
+                {(publishingSchedule?.slots || ['12:00', '18:30']).join(', ')}{' '}
+                {publishingSchedule?.timezone === 'Asia/Kolkata' || !publishingSchedule?.timezone
+                  ? 'IST'
+                  : publishingSchedule.timezone}
+                ).
               </span>
             </div>
 

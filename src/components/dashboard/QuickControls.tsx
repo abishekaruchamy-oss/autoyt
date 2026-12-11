@@ -18,11 +18,18 @@ import { formatRelativeTime } from '@/lib/utils';
 interface QuickControlsProps {
   automation: AutomationSettings;
   readiness?: ExecutionReadiness;
+  lastApifyPollAt?: string | null;
   onUpdate: () => void;
   onNotice?: (notice: { type: 'success' | 'error' | 'warning'; message: string }) => void;
 }
 
-export function QuickControls({ automation, readiness, onUpdate, onNotice }: QuickControlsProps) {
+export function QuickControls({
+  automation,
+  readiness,
+  lastApifyPollAt,
+  onUpdate,
+  onNotice,
+}: QuickControlsProps) {
   const [toggling, setToggling] = useState(false);
   const [syncing, setSyncing] = useState(false);
 
@@ -164,10 +171,13 @@ export function QuickControls({ automation, readiness, onUpdate, onNotice }: Qui
         <div className="bg-zinc-950/60 border border-zinc-800/80 rounded-xl p-3.5 flex items-center justify-between">
           <div>
             <span className="text-[11px] font-semibold text-zinc-400 uppercase tracking-wider block">
-              Last Polled
+              Last Cron Tick
             </span>
-            <span className="text-xs text-zinc-300 font-medium">
+            <span className="text-xs text-zinc-300 font-medium block">
               {formatRelativeTime(automation.last_successful_check)}
+            </span>
+            <span className="text-[10px] text-zinc-500 block">
+              Apify poll: {lastApifyPollAt ? formatRelativeTime(lastApifyPollAt) : 'Never'}
             </span>
           </div>
           <button

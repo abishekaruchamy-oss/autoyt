@@ -453,10 +453,10 @@ export class Repository {
         linkedSource.last_successful_at,
         linkedSource.last_attempted_at
       ) ?? profile.last_checked_at;
-    const reelsCount = Math.max(
-      profile.reels_detected_count || 0,
-      linkedSource.total_reels_discovered || 0
-    );
+    const reelsCount =
+      linkedSource.total_reels_discovered > 0
+        ? linkedSource.total_reels_discovered
+        : profile.reels_detected_count || 0;
 
     const linkedPatch: MonitoredProfile = {
       ...profile,
@@ -3858,7 +3858,10 @@ export class Repository {
       blockingReasons.push('YouTube channel OAuth integration is not connected in Settings.');
     }
 
-    if (effectiveDailyLimit >= 1 && dailyUploadsUsed >= effectiveDailyLimit) {
+    const integrationsReady = blockingReasons.length === 0;
+    const dailyQuotaReached = effectiveDailyLimit >= 1 && dailyUploadsUsed >= effectiveDailyLimit;
+
+    if (dailyQuotaReached) {
       blockingReasons.push(
         `Daily upload limit reached (${dailyUploadsUsed}/${effectiveDailyLimit} today).`
       );
@@ -3866,6 +3869,8 @@ export class Repository {
 
     return {
       ready_for_live_upload: blockingReasons.length === 0,
+      integrations_ready: integrationsReady,
+      daily_quota_reached: dailyQuotaReached,
       google_drive_connected: googleDriveConnected,
       youtube_connected: youtubeConnected,
       google_oauth_tokens_available: googleTokensAvailable,
@@ -4060,6 +4065,10 @@ export class Repository {
           : 'Google Drive not connected. Connect Google OAuth in Settings.',
       },
       automation,
+      last_apify_poll_at:
+        activeProfile?.last_successful_check_at ||
+        activeProfile?.last_attempted_check_at ||
+        null,
       recent_activity: recentActivity,
     };
   }

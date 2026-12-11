@@ -527,6 +527,10 @@ export function formatAcquisitionStatusLabel(status?: string | null): string {
       return 'Retrieval Failed';
     case 'WAITING_FOR_MEDIA_URL':
       return 'Awaiting Media';
+    case 'CATALOG_BACKLOG_QUEUED':
+      return 'Awaiting Queue Slot';
+    case 'CATALOG_BACKLOG_URL_REFRESH':
+      return 'Awaiting Queue Slot (URL refreshes on turn)';
     case 'RECONCILIATION_REQUIRED':
       return 'Needs Reconciliation';
     case 'LOGIN_GATED':

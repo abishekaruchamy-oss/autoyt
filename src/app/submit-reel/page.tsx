@@ -1037,7 +1037,7 @@ export default function SubmitReelPage() {
                           Auto-Recovered
                         </span>
                       )}
-                      {job.retry_count > 0 && (
+                      {job.retry_count > 0 && job.status !== 'COMPLETED' && (
                         <span className="px-2 py-0.5 rounded bg-zinc-900 border border-zinc-700 text-amber-300 font-mono">
                           Retries: {job.retry_count}/{job.max_retries}
                           {job.next_retry_at ? ` • Next ${formatRelativeTime(job.next_retry_at)}` : ''}

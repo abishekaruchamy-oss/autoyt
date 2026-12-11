@@ -809,6 +809,10 @@ export function IntegrationsPanel({
                 <span className="px-2.5 py-1 rounded-full text-[10px] font-bold bg-emerald-500/10 text-emerald-400 border border-emerald-500/20 flex items-center gap-1">
                   <CheckCircle2 className="w-3 h-3" /> {isPassive ? 'Staging Ready' : 'Live Ready'}
                 </span>
+              ) : readiness?.integrations_ready && readiness?.daily_quota_reached ? (
+                <span className="px-2.5 py-1 rounded-full text-[10px] font-bold bg-cyan-500/10 text-cyan-300 border border-cyan-500/25 flex items-center gap-1 whitespace-nowrap">
+                  <CheckCircle2 className="w-3 h-3" /> Ready (Quota Met {readiness.daily_uploads_used}/{readiness.daily_upload_limit})
+                </span>
               ) : (
                 <span className="px-2.5 py-1 rounded-full text-[10px] font-bold bg-amber-500/10 text-amber-300 border border-amber-500/20 flex items-center gap-1">
                   <AlertCircle className="w-3 h-3" /> Setup Incomplete
@@ -842,8 +846,18 @@ export function IntegrationsPanel({
 
           <div className="pt-2 space-y-2">
             {readiness && !readiness.ready_for_live_upload && (
-              <div className="text-[11px] text-amber-300 bg-amber-500/10 border border-amber-500/20 rounded-xl px-3 py-2 leading-relaxed space-y-1">
-                <p>Readiness blocked: {readiness.blocking_reasons.join(' ')}</p>
+              <div
+                className={`text-[11px] rounded-xl px-3 py-2 leading-relaxed space-y-1 border ${
+                  readiness.integrations_ready && readiness.daily_quota_reached
+                    ? 'text-cyan-200 bg-cyan-500/10 border-cyan-500/20'
+                    : 'text-amber-300 bg-amber-500/10 border-amber-500/20'
+                }`}
+              >
+                <p>
+                  {readiness.integrations_ready && readiness.daily_quota_reached
+                    ? `Daily publishing target met (${readiness.daily_uploads_used}/${readiness.daily_upload_limit} today). Integrations & Cloudflare Workers are healthy.`
+                    : `Readiness blocked: ${readiness.blocking_reasons.join(' ')}`}
+                </p>
                 {readiness.google_drive_connected &&
                   readiness.youtube_connected &&
                   !readiness.active_profile_configured && (

@@ -145,13 +145,13 @@ export function ProfileCard({
       <div>
         {/* Top Header */}
         <div className="flex items-start justify-between gap-3 mb-3">
-          <div className="flex items-center gap-3">
-            <div className="relative">
+          <div className="flex items-center gap-3 min-w-0">
+            <div className="relative shrink-0">
               {/* eslint-disable-next-line @next/next/no-img-element */}
               <img
                 src={profile.avatar_url}
                 alt={profile.username}
-                className={`w-14 h-14 rounded-2xl object-cover ring-2 ${
+                className={`w-14 h-14 shrink-0 rounded-2xl object-cover ring-2 ${
                   profile.is_active_source ? 'ring-rose-500' : 'ring-zinc-700'
                 }`}
               />
@@ -167,14 +167,14 @@ export function ProfileCard({
                 </h4>
               </div>
               <p className="text-xs text-zinc-400 truncate">{profile.display_name}</p>
-              <div className="flex items-center gap-2 mt-1">
+              <div className="flex flex-wrap items-center gap-1.5 mt-1">
                 <span
-                  className={`px-2.5 py-0.5 rounded-full text-[10px] font-semibold border ${badge.bg} ${badge.text} ${badge.border}`}
+                  className={`px-2.5 py-0.5 rounded-full text-[10px] font-semibold border whitespace-nowrap shrink-0 ${badge.bg} ${badge.text} ${badge.border}`}
                 >
                   {badge.label}
                 </span>
                 {profile.is_active_source && (
-                  <span className="px-2 py-0.5 rounded-full text-[10px] font-bold bg-rose-500/15 text-rose-400 border border-rose-500/30 flex items-center gap-1">
+                  <span className="px-2 py-0.5 rounded-full text-[10px] font-bold bg-rose-500/15 text-rose-400 border border-rose-500/30 flex items-center gap-1 whitespace-nowrap shrink-0">
                     <span className="w-1.5 h-1.5 rounded-full bg-rose-400 animate-pulse" />
                     Active Source
                   </span>
@@ -279,7 +279,7 @@ export function ProfileCard({
 
           <div className="grid grid-cols-2 gap-1.5 pt-1.5 border-t border-zinc-800/80 text-[10px]">
             <div>
-              <span className="text-zinc-500 block">Reels Detected</span>
+              <span className="text-zinc-500 block">Apify Discovered</span>
               <span className="text-zinc-200 font-semibold">{profile.reels_detected_count}</span>
             </div>
             <div>

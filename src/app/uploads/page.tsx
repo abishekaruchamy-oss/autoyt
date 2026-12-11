@@ -73,12 +73,14 @@ export default function UploadsPage() {
   const waitingAuthCount = jobs.filter(
     (j) => j.status === 'WAITING_FOR_AUTHORIZATION'
   ).length;
+  const queuedCount = jobs.filter((j) => j.status === 'RECEIVED').length;
   const inProgressCount = jobs.filter(
     (j) =>
       j.status !== 'COMPLETED' &&
       j.status !== 'FAILED' &&
       j.status !== 'PERMANENTLY_FAILED' &&
-      j.status !== 'WAITING_FOR_AUTHORIZATION'
+      j.status !== 'WAITING_FOR_AUTHORIZATION' &&
+      j.status !== 'RECEIVED'
   ).length;
 
   if (loading) {
@@ -123,34 +125,40 @@ export default function UploadsPage() {
         </div>
 
         {/* Quick Stats Pills */}
-        <div className="flex flex-wrap items-center gap-2 text-xs">
+        <div className="flex flex-wrap items-center gap-2 text-xs shrink-0">
           <button
             type="button"
             onClick={fetchData}
             disabled={retrying}
-            className="px-3 py-1.5 rounded-xl bg-zinc-900 hover:bg-zinc-800 text-zinc-300 border border-zinc-800 font-medium flex items-center gap-1.5 disabled:opacity-50"
+            className="px-2.5 py-1 rounded-xl bg-zinc-900 hover:bg-zinc-800 text-zinc-300 border border-zinc-800 font-medium flex items-center gap-1.5 whitespace-nowrap disabled:opacity-50"
           >
             <RefreshCw className={`w-3.5 h-3.5 ${retrying ? 'animate-spin' : ''}`} />
             <span>Refresh</span>
           </button>
-          <span className="px-3 py-1.5 rounded-xl bg-emerald-500/10 text-emerald-400 border border-emerald-500/20 font-semibold flex items-center gap-1.5">
+          <span className="px-2.5 py-1 rounded-xl bg-emerald-500/10 text-emerald-400 border border-emerald-500/20 font-semibold flex items-center gap-1.5 whitespace-nowrap">
             <CheckCircle2 className="w-3.5 h-3.5" />
             <span>{completedCount} Live</span>
           </span>
+          {queuedCount > 0 && (
+            <span className="px-2.5 py-1 rounded-xl bg-cyan-500/10 text-cyan-300 border border-cyan-500/20 font-semibold flex items-center gap-1.5 whitespace-nowrap">
+              <Clock className="w-3.5 h-3.5" />
+              <span>{queuedCount} Queued</span>
+            </span>
+          )}
           {inProgressCount > 0 && (
-            <span className="px-3 py-1.5 rounded-xl bg-blue-500/10 text-blue-400 border border-blue-500/20 font-semibold flex items-center gap-1.5">
+            <span className="px-2.5 py-1 rounded-xl bg-blue-500/10 text-blue-400 border border-blue-500/20 font-semibold flex items-center gap-1.5 whitespace-nowrap">
               <Clock className="w-3.5 h-3.5" />
               <span>{inProgressCount} Processing</span>
             </span>
           )}
           {waitingAuthCount > 0 && (
-            <span className="px-3 py-1.5 rounded-xl bg-amber-500/10 text-amber-300 border border-amber-500/25 font-semibold flex items-center gap-1.5">
+            <span className="px-2.5 py-1 rounded-xl bg-amber-500/10 text-amber-300 border border-amber-500/25 font-semibold flex items-center gap-1.5 whitespace-nowrap">
               <AlertTriangle className="w-3.5 h-3.5" />
               <span>{waitingAuthCount} Needs Auth</span>
             </span>
           )}
           {failedCount > 0 && (
-            <span className="px-3 py-1.5 rounded-xl bg-rose-500/10 text-rose-400 border border-rose-500/20 font-semibold flex items-center gap-1.5">
+            <span className="px-2.5 py-1 rounded-xl bg-rose-500/10 text-rose-400 border border-rose-500/20 font-semibold flex items-center gap-1.5 whitespace-nowrap">
               <AlertTriangle className="w-3.5 h-3.5" />
               <span>{failedCount} Failed</span>
             </span>

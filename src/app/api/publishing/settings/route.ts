@@ -17,12 +17,23 @@ export async function GET(request: NextRequest) {
   if (authError) return authError;
 
   try {
-    const [settings, schedulerStatus, queueStats, automation] = await Promise.all([
+    const [settings, schedulerStatus, queueStats, automation, uploadJobs] = await Promise.all([
       Repository.getPublishingScheduleSettings(),
       DriveShortsSchedulerService.getSchedulerStatus(Date.now()),
       DriveFifoQueueService.getQueueStats(),
       Repository.getAutomationSettings(),
+      Repository.getUploadJobs(),
     ]);
+
+    const queuedJobsCount = uploadJobs.filter((j) => j.status === 'RECEIVED').length;
+    const activeJobsCount = uploadJobs.filter(
+      (j) =>
+        j.status !== 'RECEIVED' &&
+        j.status !== 'COMPLETED' &&
+        j.status !== 'FAILED' &&
+        j.status !== 'PERMANENTLY_FAILED' &&
+        j.status !== 'WAITING_FOR_AUTHORIZATION'
+    ).length;
 
     // Summary counts for dashboard
     const summary = {
@@ -34,6 +45,8 @@ export async function GET(request: NextRequest) {
       processing_count: queueStats.processing,
       failed_count: queueStats.failed,
       total_in_queue: queueStats.total,
+      queued_jobs_count: queuedJobsCount,
+      active_jobs_count: activeJobsCount,
       is_enabled: settings.is_enabled,
       timezone: settings.timezone,
       min_interval_hours: settings.min_interval_hours,
