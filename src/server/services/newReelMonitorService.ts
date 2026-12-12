@@ -359,10 +359,13 @@ export class NewReelMonitorService {
     // Update total count on the source (reconciled with master_reels to avoid drift)
     if (newlyDiscoveredCount > 0) {
       const counts = await Repository.getMasterReelCountsBySource();
+      const uname = (source.username || '').trim().toLowerCase().replace(/^@/, '');
+      const reconciledCount =
+        (counts.bySourceId[source.id] || 0) + (counts.byUnlinkedUsername[uname] || 0);
       await Repository.updateInstagramSource(source.id, {
         total_reels_discovered: Math.max(
           (source.total_reels_discovered || 0) + newlyDiscoveredCount,
-          counts[source.id] || 0
+          reconciledCount
         ),
       });
     }

@@ -8040,30 +8040,54 @@ export class Repository {
     }
   }
 
-  static async getMasterReelCountsBySource(): Promise<Record<string, number>> {
-    const counts: Record<string, number> = {};
+  static async getMasterReelCountsBySource(): Promise<{
+    bySourceId: Record<string, number>;
+    byUnlinkedUsername: Record<string, number>;
+  }> {
+    const bySourceId: Record<string, number> = {};
+    const byUnlinkedUsername: Record<string, number> = {};
     const d1 = getD1Database();
     if (d1) {
       try {
         const res = await d1
-          .prepare('SELECT source_id, COUNT(*) AS cnt FROM master_reels GROUP BY source_id')
+          .prepare(
+            `SELECT source_id, LOWER(TRIM(COALESCE(source_username, ''))) AS norm_user, COUNT(*) AS cnt
+             FROM master_reels
+             GROUP BY source_id, LOWER(TRIM(COALESCE(source_username, '')))`
+          )
           .all<any>();
         for (const row of res.results || []) {
+          const cnt = Number(row?.cnt || 0);
           if (row?.source_id) {
-            counts[String(row.source_id)] = Number(row.cnt || 0);
+            const sid = String(row.source_id);
+            bySourceId[sid] = (bySourceId[sid] || 0) + cnt;
+          } else if (row?.norm_user) {
+            const uname = String(row.norm_user).replace(/^@/, '');
+            byUnlinkedUsername[uname] = (byUnlinkedUsername[uname] || 0) + cnt;
           }
         }
       } catch {
         // Degrade gracefully when mock D1 omits master_reels
       }
-      return counts;
+      return { bySourceId, byUnlinkedUsername };
     }
     for (const r of store.masterReels) {
       if (r.source_id) {
-        counts[r.source_id] = (counts[r.source_id] || 0) + 1;
+        bySourceId[r.source_id] = (bySourceId[r.source_id] || 0) + 1;
+      } else if (r.source_username) {
+        const uname = r.source_username.trim().toLowerCase().replace(/^@/, '');
+        byUnlinkedUsername[uname] = (byUnlinkedUsername[uname] || 0) + 1;
       }
     }
-    return counts;
+    return { bySourceId, byUnlinkedUsername };
+  }
+
+  private static resolveMasterCountForSource(
+    counts: { bySourceId: Record<string, number>; byUnlinkedUsername: Record<string, number> },
+    source: Pick<InstagramSource, 'id' | 'username'>
+  ): number {
+    const uname = (source.username || '').trim().toLowerCase().replace(/^@/, '');
+    return (counts.bySourceId[source.id] || 0) + (counts.byUnlinkedUsername[uname] || 0);
   }
 
   static async getInstagramSource(id: string): Promise<InstagramSource | null> {
@@ -8075,7 +8099,7 @@ export class Repository {
       const counts = await this.getMasterReelCountsBySource();
       mapped.total_reels_discovered = Math.max(
         Number(mapped.total_reels_discovered || 0),
-        counts[mapped.id] || 0
+        this.resolveMasterCountForSource(counts, mapped)
       );
       return mapped;
     } else {
@@ -8086,7 +8110,7 @@ export class Repository {
         ...found,
         total_reels_discovered: Math.max(
           Number(found.total_reels_discovered || 0),
-          counts[found.id] || 0
+          this.resolveMasterCountForSource(counts, found)
         ),
       };
     }
@@ -8102,7 +8126,7 @@ export class Repository {
       const counts = await this.getMasterReelCountsBySource();
       mapped.total_reels_discovered = Math.max(
         Number(mapped.total_reels_discovered || 0),
-        counts[mapped.id] || 0
+        this.resolveMasterCountForSource(counts, mapped)
       );
       return mapped;
     } else {
@@ -8115,7 +8139,7 @@ export class Repository {
         ...found,
         total_reels_discovered: Math.max(
           Number(found.total_reels_discovered || 0),
-          counts[found.id] || 0
+          this.resolveMasterCountForSource(counts, found)
         ),
       };
     }
@@ -8130,7 +8154,7 @@ export class Repository {
         const mapped = this.mapRowToInstagramSource(r);
         mapped.total_reels_discovered = Math.max(
           Number(mapped.total_reels_discovered || 0),
-          counts[mapped.id] || 0
+          this.resolveMasterCountForSource(counts, mapped)
         );
         return mapped;
       });
@@ -8139,7 +8163,7 @@ export class Repository {
         ...s,
         total_reels_discovered: Math.max(
           Number(s.total_reels_discovered || 0),
-          counts[s.id] || 0
+          this.resolveMasterCountForSource(counts, s)
         ),
       }));
     }

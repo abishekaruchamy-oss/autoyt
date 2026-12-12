@@ -315,16 +315,16 @@ async function runTests() {
       const { account, source } = await seedSourceAndApify('t3');
       const nowIso = new Date().toISOString();
 
-      // Simulate source column reading 2 while master_reels actually has 3 rows for that source
+      // Simulate source column reading 2 while master_reels actually has 4 rows for that source (including 1 unlinked source_id=null)
       await Repository.updateInstagramSource(source.id, { total_reels_discovered: 2 });
-      for (let i = 1; i <= 3; i++) {
+      for (let i = 1; i <= 4; i++) {
         await Repository.addMasterReel({
           id: `reel_rec_${i}`,
           shortcode: `RecCode00${i}`,
-          source_id: source.id,
+          source_id: i === 4 ? null : source.id,
           source_username: source.username,
           canonical_url: `https://www.instagram.com/reel/RecCode00${i}/`,
-          discovery_workflow: i === 3 ? 'HISTORICAL_BACKFILL' : 'NEW_REEL_MONITOR',
+          discovery_workflow: i >= 3 ? 'HISTORICAL_BACKFILL' : 'NEW_REEL_MONITOR',
           apify_account_id: account.id,
           acquisition_status: 'PENDING',
           publishing_status: 'PENDING',
@@ -344,9 +344,9 @@ async function runTests() {
         OldVideosManagerService.getDashboardSummary(),
         InstagramSourceService.listSources(),
       ]);
-      assert.strictEqual(summary.discoveredCount, 3);
-      assert.strictEqual(sources[0].total_reels_discovered, 3, 'Dropdown count must match master_reels discovered count');
-      console.log('  ✓ Passed master_reels vs instagram_sources discovered count reconciliation (3 === 3).');
+      assert.strictEqual(summary.discoveredCount, 4);
+      assert.strictEqual(sources[0].total_reels_discovered, 4, 'Dropdown count must match master_reels discovered count (even when source_id is null)');
+      console.log('  ✓ Passed master_reels vs instagram_sources discovered count reconciliation (4 === 4).');
     }
 
     // -------------------------------------------------------------------------
