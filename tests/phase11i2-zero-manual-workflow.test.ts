@@ -160,7 +160,7 @@ async function seedTokensAndSchedule(scheduleEnabled: boolean, visibility: 'priv
     weekly_target: 20,
     min_interval_hours: 0,
     timezone: 'UTC',
-    slots: ['00:00', '04:00', '08:00', '12:00', '18:00'],
+    slots: ['00:00', '00:01', '00:02', '00:03', '00:04'],
   });
 }
 

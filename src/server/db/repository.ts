@@ -8040,15 +8040,55 @@ export class Repository {
     }
   }
 
+  static async getMasterReelCountsBySource(): Promise<Record<string, number>> {
+    const counts: Record<string, number> = {};
+    const d1 = getD1Database();
+    if (d1) {
+      try {
+        const res = await d1
+          .prepare('SELECT source_id, COUNT(*) AS cnt FROM master_reels GROUP BY source_id')
+          .all<any>();
+        for (const row of res.results || []) {
+          if (row?.source_id) {
+            counts[String(row.source_id)] = Number(row.cnt || 0);
+          }
+        }
+      } catch {
+        // Degrade gracefully when mock D1 omits master_reels
+      }
+      return counts;
+    }
+    for (const r of store.masterReels) {
+      if (r.source_id) {
+        counts[r.source_id] = (counts[r.source_id] || 0) + 1;
+      }
+    }
+    return counts;
+  }
+
   static async getInstagramSource(id: string): Promise<InstagramSource | null> {
     const d1 = getD1Database();
     if (d1) {
       const res = await d1.prepare('SELECT * FROM instagram_sources WHERE id = ?').bind(id).first<any>();
       if (!res) return null;
-      return this.mapRowToInstagramSource(res);
+      const mapped = this.mapRowToInstagramSource(res);
+      const counts = await this.getMasterReelCountsBySource();
+      mapped.total_reels_discovered = Math.max(
+        Number(mapped.total_reels_discovered || 0),
+        counts[mapped.id] || 0
+      );
+      return mapped;
     } else {
       const found = store.instagramSources.find((s) => s.id === id);
-      return found ? { ...found } : null;
+      if (!found) return null;
+      const counts = await this.getMasterReelCountsBySource();
+      return {
+        ...found,
+        total_reels_discovered: Math.max(
+          Number(found.total_reels_discovered || 0),
+          counts[found.id] || 0
+        ),
+      };
     }
   }
 
@@ -8058,22 +8098,50 @@ export class Repository {
     if (d1) {
       const res = await d1.prepare('SELECT * FROM instagram_sources WHERE username = ? COLLATE NOCASE').bind(cleanUsername).first<any>();
       if (!res) return null;
-      return this.mapRowToInstagramSource(res);
+      const mapped = this.mapRowToInstagramSource(res);
+      const counts = await this.getMasterReelCountsBySource();
+      mapped.total_reels_discovered = Math.max(
+        Number(mapped.total_reels_discovered || 0),
+        counts[mapped.id] || 0
+      );
+      return mapped;
     } else {
       const found = store.instagramSources.find(
         (s) => s.username.toLowerCase() === cleanUsername.toLowerCase()
       );
-      return found ? { ...found } : null;
+      if (!found) return null;
+      const counts = await this.getMasterReelCountsBySource();
+      return {
+        ...found,
+        total_reels_discovered: Math.max(
+          Number(found.total_reels_discovered || 0),
+          counts[found.id] || 0
+        ),
+      };
     }
   }
 
   static async listInstagramSources(): Promise<InstagramSource[]> {
     const d1 = getD1Database();
+    const counts = await this.getMasterReelCountsBySource();
     if (d1) {
       const res = await d1.prepare('SELECT * FROM instagram_sources ORDER BY created_at ASC').all<any>();
-      return res.results.map((r) => this.mapRowToInstagramSource(r));
+      return res.results.map((r) => {
+        const mapped = this.mapRowToInstagramSource(r);
+        mapped.total_reels_discovered = Math.max(
+          Number(mapped.total_reels_discovered || 0),
+          counts[mapped.id] || 0
+        );
+        return mapped;
+      });
     } else {
-      return store.instagramSources.map((s) => ({ ...s }));
+      return store.instagramSources.map((s) => ({
+        ...s,
+        total_reels_discovered: Math.max(
+          Number(s.total_reels_discovered || 0),
+          counts[s.id] || 0
+        ),
+      }));
     }
   }
 
@@ -8524,6 +8592,122 @@ export class Repository {
       store.historicalBackfillCursors.set(cursor.source_id, { ...cursor });
       return true;
     }
+  }
+
+  /**
+   * Atomically transitions a backfill cursor into RUNNING state when not already RUNNING or PAUSED.
+   * Returns true only to the caller that acquired the start lock.
+   */
+  static async tryClaimBackfillStart(sourceId: string, nowIso: string): Promise<boolean> {
+    const d1 = getD1Database();
+    if (d1) {
+      const res = await d1
+        .prepare(
+          `UPDATE historical_backfill_cursor
+           SET status = 'RUNNING', last_run_at = ?, last_error = NULL, updated_at = ?
+           WHERE source_id = ? AND status NOT IN ('RUNNING', 'PAUSED')`
+        )
+        .bind(nowIso, nowIso, sourceId)
+        .run();
+      return (res.meta?.changes ?? 0) > 0;
+    }
+    const existing = store.historicalBackfillCursors.get(sourceId);
+    if (!existing || existing.status === 'RUNNING' || existing.status === 'PAUSED') {
+      return false;
+    }
+    store.historicalBackfillCursors.set(sourceId, {
+      ...existing,
+      status: 'RUNNING',
+      last_run_at: nowIso,
+      last_error: null,
+      updated_at: nowIso,
+    });
+    return true;
+  }
+
+  /**
+   * Looks up the latest active (PENDING) historical backfill run tracked in apify_webhook_events.
+   */
+  static async getActiveHistoricalBackfillEvent(sourceId: string): Promise<ApifyWebhookEvent | null> {
+    const d1 = getD1Database();
+    const matchesSource = (payloadJson?: string | null): boolean => {
+      if (!payloadJson) return false;
+      try {
+        const parsed = JSON.parse(payloadJson);
+        return parsed?.sourceId === sourceId;
+      } catch {
+        return false;
+      }
+    };
+
+    if (d1) {
+      const rows = await d1
+        .prepare(
+          `SELECT * FROM apify_webhook_events
+           WHERE event_type = 'HISTORICAL_BACKFILL_ACTIVE'
+             AND processing_status = 'PENDING'
+             AND payload_json LIKE ?
+           ORDER BY received_at DESC
+           LIMIT 5`
+        )
+        .bind(`%"sourceId":"${sourceId}"%`)
+        .all<any>();
+      for (const row of rows.results || []) {
+        if (matchesSource(row.payload_json)) {
+          return {
+            id: row.id,
+            event_id: row.event_id,
+            apify_account_id: row.apify_account_id,
+            event_type: row.event_type,
+            run_id: row.run_id,
+            actor_id: row.actor_id,
+            dataset_id: row.dataset_id,
+            payload_json: row.payload_json,
+            processing_status: row.processing_status,
+            reels_discovered_count: row.reels_discovered_count,
+            error_details: row.error_details,
+            received_at: row.received_at,
+            processed_at: row.processed_at,
+          };
+        }
+      }
+      return null;
+    }
+
+    const candidates = store.apifyWebhookEvents
+      .filter(
+        (e) =>
+          e.event_type === 'HISTORICAL_BACKFILL_ACTIVE' &&
+          e.processing_status === 'PENDING' &&
+          matchesSource(e.payload_json)
+      )
+      .sort((a, b) => (b.received_at || '').localeCompare(a.received_at || ''));
+    return candidates[0] ? { ...candidates[0] } : null;
+  }
+
+  /**
+   * Atomically claims a PENDING backfill run event for completion so concurrent polls never ingest twice.
+   */
+  static async claimPendingBackfillEvent(eventId: string, nowIso: string = new Date().toISOString()): Promise<boolean> {
+    const d1 = getD1Database();
+    if (d1) {
+      const res = await d1
+        .prepare(
+          `UPDATE apify_webhook_events
+           SET processing_status = 'PROCESSED', processed_at = ?
+           WHERE event_id = ? AND processing_status = 'PENDING'`
+        )
+        .bind(nowIso, eventId)
+        .run();
+      return (res.meta?.changes ?? 0) > 0;
+    }
+    const evt = store.apifyWebhookEvents.find(
+      (e) => e.event_id === eventId && e.processing_status === 'PENDING'
+    );
+    if (!evt) return false;
+    evt.processing_status = 'PROCESSED';
+    evt.processed_at = nowIso;
+    return true;
   }
 
   // --- Apify Webhook Events ---

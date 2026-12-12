@@ -7,7 +7,8 @@ export const runtime = 'nodejs';
 
 /**
  * GET /api/sources/instagram/[id]/backfill
- * Returns the current historical backfill cursor status, counts, and cost telemetry.
+ * Without ?runId: returns cursor status (recovering stale RUNNING states automatically).
+ * With ?runId=...: polls Apify run status and completes ingestion once SUCCEEDED.
  */
 export async function GET(
   req: NextRequest,
@@ -18,7 +19,17 @@ export async function GET(
 
   try {
     const { id } = await params;
-    const cursor = await HistoricalBackfillService.getOrCreateCursor(id);
+    const runId = req.nextUrl.searchParams.get('runId')?.trim();
+
+    if (runId) {
+      const poll = await HistoricalBackfillService.pollBackfillRun(id, { runId });
+      return NextResponse.json(poll, {
+        status: poll.success || poll.status === 'RUNNING' ? 200 : 400,
+        headers: NO_STORE_HEADERS,
+      });
+    }
+
+    const cursor = await HistoricalBackfillService.getCursorWithRecovery(id);
     return NextResponse.json({ success: true, cursor }, { headers: NO_STORE_HEADERS });
   } catch (err: unknown) {
     return NextResponse.json(
@@ -30,7 +41,8 @@ export async function GET(
 
 /**
  * POST /api/sources/instagram/[id]/backfill
- * Executes a historical backfill batch for the specified Instagram source.
+ * Worker-safe async starter: launches Apify actor run (or reuses active run) and returns
+ * immediately (< 3s) with `{ status: 'STARTED', runId }` so clients poll cleanly.
  */
 export async function POST(
   req: NextRequest,
@@ -50,7 +62,7 @@ export async function POST(
 
     const { batchSize, maxCostLimitUsd, untilDate } = body;
 
-    const result = await HistoricalBackfillService.executeBackfillBatch(id, {
+    const result = await HistoricalBackfillService.startBackfillBatch(id, {
       batchSize: batchSize ? Number(batchSize) : undefined,
       maxCostLimitUsd: maxCostLimitUsd ? Number(maxCostLimitUsd) : undefined,
       untilDate,
@@ -62,7 +74,7 @@ export async function POST(
     });
   } catch (err: unknown) {
     return NextResponse.json(
-      { success: false, error: sanitizeErrorMessage(err, 'Backfill batch execution failed') },
+      { success: false, error: sanitizeErrorMessage(err, 'Failed to start historical backfill batch') },
       { status: 500, headers: NO_STORE_HEADERS }
     );
   }

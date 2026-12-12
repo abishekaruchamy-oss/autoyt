@@ -1002,6 +1002,9 @@ export interface HistoricalBackfillCursor {
   accumulated_cost_usd: number;
   last_error?: string | null;
   last_run_at?: string | null;
+  active_run_id?: string | null;
+  started_at?: string | null;
+  stale_recovered?: boolean;
   created_at: string;
   updated_at: string;
 }

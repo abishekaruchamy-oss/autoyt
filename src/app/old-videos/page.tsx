@@ -1,6 +1,6 @@
 'use client';
 
-import React, { useState, useEffect, useCallback, Suspense } from 'react';
+import React, { useState, useEffect, useCallback, useRef, Suspense } from 'react';
 import {
   Film,
   Calendar,
@@ -43,7 +43,19 @@ function OldVideosContent() {
   const [cursor, setCursor] = useState<HistoricalBackfillCursor | null>(null);
   const [loading, setLoading] = useState(true);
   const [actionLoading, setActionLoading] = useState<string | null>(null);
+  const [activePollingRunId, setActivePollingRunId] = useState<string | null>(null);
+  const [scrapeElapsedSecs, setScrapeElapsedSecs] = useState(0);
   const [statusMessage, setStatusMessage] = useState<{ type: 'success' | 'error'; text: string } | null>(null);
+  const isMountedRef = useRef(true);
+  const pollLoopIdRef = useRef(0);
+
+  useEffect(() => {
+    isMountedRef.current = true;
+    return () => {
+      isMountedRef.current = false;
+      pollLoopIdRef.current += 1;
+    };
+  }, []);
 
   // Editable Form Settings
   const [isPublishingEnabled, setIsPublishingEnabled] = useState(false);
@@ -163,28 +175,140 @@ function OldVideosContent() {
     }
   };
 
+  const pollUntilComplete = useCallback(
+    async (sourceId: string, runId: string, startedAtIso?: string | null) => {
+      const loopToken = ++pollLoopIdRef.current;
+      const startMs = startedAtIso ? Math.max(0, Date.parse(startedAtIso) || Date.now()) : Date.now();
+      setActivePollingRunId(runId);
+      setActionLoading('run_batch');
+      setScrapeElapsedSecs(Math.max(0, Math.floor((Date.now() - startMs) / 1000)));
+
+      const pollDeadlineMs = Date.now() + 90_000;
+      const elapsedTimer = setInterval(() => {
+        if (!isMountedRef.current || pollLoopIdRef.current !== loopToken) return;
+        setScrapeElapsedSecs(Math.max(0, Math.floor((Date.now() - startMs) / 1000)));
+      }, 1000);
+
+      try {
+        while (Date.now() < pollDeadlineMs) {
+          if (!isMountedRef.current || pollLoopIdRef.current !== loopToken) return;
+
+          const elapsedNow = Math.max(0, Math.floor((Date.now() - startMs) / 1000));
+          setScrapeElapsedSecs(elapsedNow);
+
+          const pollRes = await fetchJsonWithTimeout<{
+            success: boolean;
+            status: 'RUNNING' | 'COMPLETED' | 'FAILED' | 'IDLE' | 'PAUSED';
+            discoveredCount?: number;
+            batchesProcessed?: number;
+            cursor?: HistoricalBackfillCursor;
+            error?: string;
+          }>(
+            `/api/sources/instagram/${sourceId}/backfill/poll`,
+            {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({ runId }),
+            },
+            10000
+          );
+
+          if (!isMountedRef.current || pollLoopIdRef.current !== loopToken) return;
+
+          if (pollRes.data?.cursor) {
+            setCursor(pollRes.data.cursor);
+          }
+
+          if (pollRes.data?.status === 'COMPLETED') {
+            setStatusMessage({
+              type: 'success',
+              text: `Backfill batch finished. ${pollRes.data.discoveredCount || 0} new Reels discovered (Total batches: ${pollRes.data.batchesProcessed ?? 0}).`,
+            });
+            await Promise.all([fetchCursor(sourceId), fetchData()]);
+            return;
+          }
+
+          if (pollRes.data?.status === 'FAILED' || pollRes.data?.status === 'PAUSED' || pollRes.data?.status === 'IDLE' || !pollRes.ok) {
+            const errMsg = pollRes.error || pollRes.data?.error || 'Historical backfill batch failed.';
+            setStatusMessage({ type: 'error', text: errMsg });
+            await fetchCursor(sourceId);
+            return;
+          }
+
+          // Still RUNNING or READY: wait 3.5s cleanly before next lightweight poll
+          await new Promise((resolve) => setTimeout(resolve, 3500));
+        }
+
+        if (isMountedRef.current && pollLoopIdRef.current === loopToken) {
+          setStatusMessage({
+            type: 'error',
+            text: `Apify run ${runId} is still running after 90s. Refresh later to sync completion without starting a duplicate run.`,
+          });
+          await fetchCursor(sourceId);
+        }
+      } finally {
+        clearInterval(elapsedTimer);
+        if (isMountedRef.current && pollLoopIdRef.current === loopToken) {
+          setActivePollingRunId(null);
+          setActionLoading((prev) => (prev === 'run_batch' ? null : prev));
+        }
+      }
+    },
+    [fetchCursor, fetchData]
+  );
+
+  useEffect(() => {
+    if (
+      selectedSourceId &&
+      cursor?.status === 'RUNNING' &&
+      cursor.active_run_id &&
+      !activePollingRunId &&
+      actionLoading !== 'run_batch'
+    ) {
+      void pollUntilComplete(selectedSourceId, cursor.active_run_id, cursor.started_at);
+    }
+  }, [selectedSourceId, cursor, activePollingRunId, actionLoading, pollUntilComplete]);
+
   const handleRunBatch = async () => {
-    if (!selectedSourceId) return;
+    if (!selectedSourceId || actionLoading === 'run_batch' || activePollingRunId) return;
     try {
       setActionLoading('run_batch');
+      setScrapeElapsedSecs(0);
       setStatusMessage(null);
-      const res = await fetchJsonWithTimeout<{ success: boolean; newlyDiscoveredCount?: number; error?: string }>(
+      const startRes = await fetchJsonWithTimeout<{
+        success: boolean;
+        status?: 'STARTED' | 'PAUSED' | 'FAILED';
+        runId?: string;
+        startedAt?: string;
+        cursor?: HistoricalBackfillCursor;
+        error?: string;
+      }>(
         `/api/sources/instagram/${selectedSourceId}/backfill`,
-        { method: 'POST', body: JSON.stringify({ batchSize: 50 }) }
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ batchSize: 50 }),
+        },
+        10000
       );
 
-      if (res.ok && res.data?.success) {
+      if (startRes.data?.cursor) {
+        setCursor(startRes.data.cursor);
+      }
+
+      if (startRes.ok && startRes.data?.success && startRes.data.runId) {
+        await pollUntilComplete(selectedSourceId, startRes.data.runId, startRes.data.startedAt);
+      } else {
         setStatusMessage({
-          type: 'success',
-          text: `Backfill batch finished. ${res.data.newlyDiscoveredCount || 0} new Reels discovered.`,
+          type: 'error',
+          text: startRes.error || startRes.data?.error || 'Failed to start historical backfill batch.',
         });
         await fetchCursor(selectedSourceId);
-        await fetchData();
-      } else {
-        setStatusMessage({ type: 'error', text: res.error || res.data?.error || 'Backfill batch failed' });
       }
     } finally {
-      setActionLoading(null);
+      if (isMountedRef.current) {
+        setActionLoading(null);
+      }
     }
   };
 
@@ -419,17 +543,45 @@ function OldVideosContent() {
                 {(apifyBudget?.hardMonthlyCeilingUsd ?? cursor?.max_cost_limit_usd ?? 5.0).toFixed(2)}
               </span>
             </div>
+            {(actionLoading === 'run_batch' || activePollingRunId || cursor?.status === 'RUNNING') && (
+              <div className="flex items-center justify-between pt-2 border-t border-zinc-800/80 text-[11px] text-cyan-400">
+                <span className="flex items-center gap-1.5 font-medium">
+                  <RefreshCw className="w-3 h-3 animate-spin" />
+                  Scraping older Reels via Apify... (elapsed {scrapeElapsedSecs}s)
+                </span>
+                {(activePollingRunId || cursor?.active_run_id) && (
+                  <span className="font-mono text-zinc-400">
+                    Run: {(activePollingRunId || cursor?.active_run_id || '').slice(0, 10)}
+                  </span>
+                )}
+              </div>
+            )}
+
+            {cursor?.last_error && (
+              <div className="pt-2 border-t border-zinc-800/80 text-[11px] text-amber-400 break-words">
+                {cursor.last_error}
+              </div>
+            )}
           </div>
 
           {/* Action Buttons */}
           <div className="flex items-center gap-3 pt-2">
             <button
               onClick={handleRunBatch}
-              disabled={actionLoading === 'run_batch' || cursor?.status === 'PAUSED'}
-              className="flex-1 py-2.5 rounded-xl text-xs font-bold bg-purple-600 hover:bg-purple-500 text-white flex items-center justify-center gap-2 transition-all shadow-md shadow-purple-600/30"
+              disabled={actionLoading === 'run_batch' || Boolean(activePollingRunId) || cursor?.status === 'PAUSED'}
+              className="flex-1 py-2.5 rounded-xl text-xs font-bold bg-purple-600 hover:bg-purple-500 disabled:opacity-60 disabled:cursor-not-allowed text-white flex items-center justify-center gap-2 transition-all shadow-md shadow-purple-600/30"
             >
-              {actionLoading === 'run_batch' ? <RefreshCw className="w-3.5 h-3.5 animate-spin" /> : <Play className="w-3.5 h-3.5 fill-white" />}
-              <span>Scrape Next Batch</span>
+              {actionLoading === 'run_batch' || activePollingRunId ? (
+                <>
+                  <RefreshCw className="w-3.5 h-3.5 animate-spin" />
+                  <span>Scraping... ({scrapeElapsedSecs}s)</span>
+                </>
+              ) : (
+                <>
+                  <Play className="w-3.5 h-3.5 fill-white" />
+                  <span>Scrape Next Batch</span>
+                </>
+              )}
             </button>
 
             {cursor?.status === 'PAUSED' ? (
